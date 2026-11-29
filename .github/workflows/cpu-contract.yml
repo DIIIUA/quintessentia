@@ -18,7 +18,6 @@ jobs:
       PYTORCH_NVML_BASED_CUDA_CHECK: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       HF_HUB_OFFLINE: "1"
-      QUINTESSENTIA_TOKEN_LEDGER_DIR: "${{ runner.temp }}/quintessentia-sessions"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,5 +32,7 @@ jobs:
       - name: CLI smoke check
         run: python -B quintessentia.py --help
       - name: Run CPU tests
+        env:
+          QUINTESSENTIA_TOKEN_LEDGER_DIR: "${{ runner.temp }}/quintessentia-sessions"
         # GPU and local-model tests skip on this runner; this is not a GPU or performance certification.
         run: python -B -m pytest tests -p no:cacheprovider -q

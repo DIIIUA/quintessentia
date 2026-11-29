@@ -162,24 +162,26 @@ class UDPLANBeacon:
     def _loop(self) -> None:
         targets = _subnet_broadcast_targets(self.lan_ips)
         next_bcast = 0.0
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            return
         while not self._stop.is_set():
             now = time.monotonic()
             if now >= next_bcast:
                 pkt = self._encode_packet()
                 for tgt in targets:
                     try:
-                        self._sock.sendto(pkt, (tgt, self.beacon_port))
+                        sock.sendto(pkt, (tgt, self.beacon_port))
                         self.packets_sent += 1
                     except OSError:
                         pass
                 next_bcast = now + self.interval_s
 
             try:
-                msg, addr = self._sock.recvfrom(4096)
+                msg, addr = sock.recvfrom(4096)
                 if msg.strip().startswith(DISCOVER_MAGIC):
                     pkt = self._encode_packet()
-                    self._sock.sendto(pkt, addr)
+                    sock.sendto(pkt, addr)
                     self.discoveries_answered += 1
             except socket.timeout:
                 continue

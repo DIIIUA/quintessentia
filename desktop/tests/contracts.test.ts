@@ -6,7 +6,7 @@ import { streamChat } from "../src/api";
 import { prepareWorkflow } from "../src/media";
 import { contrast, validatePalette } from "../src/themes";
 import { safeUrl } from "../src/transport";
-import { executeNative } from "../src/agentHost";
+import { executeNative, askApproval } from "../src/agentHost";
 const options = () => structuredClone({ ...DEFAULT_OPTIONS, workspace: "/test" });
 const call = (id = "c1", name = "read_file", args = '{"path":"a.txt"}') => ({ id, type: "function" as const, function: { name, arguments: args } });
 const response = (calls: any[] = [], answer = "done") => ({ answer, thinking: "", toolCalls: calls, usage: { completion_tokens: 3 }, metrics: { decode_s: .1 } });
@@ -78,4 +78,17 @@ test("Native cancellation returns promptly even when an external tool cannot imm
   try { const controller = new AbortController(); const operation = executeNative("run", "/test", call(), {}, controller.signal); const timer = setTimeout(() => controller.abort(), 5);
     await assert.rejects(operation, { name: "AbortError" }); clearTimeout(timer); assert.equal(cancelCalls, 1); finish?.({ done: true });
   } finally { if (previous === undefined) delete (globalThis as any).window; else (globalThis as any).window = previous; }
+});
+test("Always-allow is restricted to one folder/tool and an interrupted dialog grants nothing", async () => {
+  const previousWindow = (globalThis as any).window;
+  const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage"); const values = new Map<string,string>();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => values.get(key) || null, setItem: (key: string, value: string) => values.set(key, value) } });
+  (globalThis as any).window = { dispatchEvent: () => {} };
+  try {
+    let pending: any; let shown = 0; const show = (value: any) => { pending = value; if (value) shown++; };
+    const first = askApproval("read_file", { path: "a" }, "/one", new AbortController().signal, show); pending.decide("always"); assert.equal(await first, "always");
+    assert.equal(await askApproval("read_file", { path: "b" }, "/one", new AbortController().signal, show), "always"); assert.equal(shown, 1);
+    const controller = new AbortController(); const otherFolder = askApproval("read_file", { path: "a" }, "/two", controller.signal, show); assert.equal(shown, 2); controller.abort(); await assert.rejects(otherFolder, { name: "AbortError" }); assert.equal(pending, null);
+    const otherTool = askApproval("run_shell", { command: "echo test" }, "/one", new AbortController().signal, show); assert.equal(shown, 3); pending.decide("deny"); assert.equal(await otherTool, "deny");
+  } finally { if (storageDescriptor) Object.defineProperty(globalThis, "localStorage", storageDescriptor); else delete (globalThis as any).localStorage; if (previousWindow === undefined) delete (globalThis as any).window; else (globalThis as any).window = previousWindow; }
 });

@@ -810,6 +810,23 @@ def _cuda_startup_reservation(device, *, bytes_limit=None):
         torch.cuda.empty_cache()
 
 
+def _probe_cpu_workspace(pool):
+    """A locked grant must accommodate a useful bounded I/O workspace.
+
+    A default Linux memlock limit can let the descending search pin just one
+    4 KiB page. Publishing that as the engine arena breaks even a tiny lm_head.
+    CPU auto mode can use the existing bounded pageable/disk executor when no
+    usable locked grant is available; explicit fixed pools remain strict.
+    """
+    buffer = None
+    try:
+        buffer = pool.buffer(MiB, tag='auto_cpu_probe')
+        return dict(bounded_io_workspace_bytes=MiB, physically_locked_bytes=pool.capacity)
+    finally:
+        buffer = None
+        pool.reclaim()
+
+
 def _probe_cuda_workspace(pool, device):
     """Check DMA and lazy kernel/host-staging allocations before admitting RAM.
 
@@ -818,6 +835,7 @@ def _probe_cuda_workspace(pool, device):
     responsibility. This probe checks the failure actually seen at tensor.item.
     """
     import torch
+    io_evidence = _probe_cpu_workspace(pool)
     source = destination = copied = matrix = product = None
     size = min(16*MiB, pool.capacity//4)
     try:
@@ -838,6 +856,7 @@ def _probe_cuda_workspace(pool, device):
         if not torch.equal(source,destination):
             raise RuntimeError('CUDA host-pool round trip changed data')
         return dict(host_dma_tested_bytes=size, scalar_readback=True, matrix_multiply=True,
+                    bounded_io_workspace_bytes=io_evidence['bounded_io_workspace_bytes'],
                     physically_locked_bytes=pool.capacity,
                     scope='DMA and representative kernels; model VRAM planning remains separate')
     except RuntimeError as exc:
@@ -892,7 +911,7 @@ def with_host_pool(init):
                                         plan['guest_overhead_reserve_bytes'], plan['host_runtime_commit_reserve_bytes'])
                                 self._host_memory_pool_status.update(plan)
                         if mode == 'auto':
-                            validate = (lambda p: _probe_cuda_workspace(p, cuda_device)) if use_cuda else None
+                            validate = (lambda p: _probe_cuda_workspace(p, cuda_device)) if use_cuda else _probe_cpu_workspace
                             if use_cuda and plan.get('budget_authority') != 'linux_guest':
                                 with _cuda_startup_reservation(cuda_device) as backing:
                                     # This debit is already present in the live host reading.

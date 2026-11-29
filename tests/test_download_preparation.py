@@ -52,6 +52,54 @@ def test_complete_cache_needs_no_network_and_missing_shard_is_not_complete(tmp_p
     assert all(c["local"] for c in calls)
 
 
+def test_auto_rejects_unusable_locked_grant_and_still_generates_on_cpu(tmp_path, monkeypatch):
+    from test_cpu_independence import tiny_checkpoint
+    from quintessentia_cli import host_memory_pool as pools
+    from quintessentia_cli.unified_runtime import QuintessentiaUnifiedEngine
+    tiny_checkpoint(tmp_path)
+    original_factory = pools.HostMemoryPool
+    # Exercise native Linux's low-memlock case even when the test host is WSL.
+    # WSL production still refuses guest-only mlock as a host-lock guarantee.
+    monkeypatch.setattr(pools, 'is_wsl', lambda: False)
+    created = []
+    def limited(size, **kwargs):
+        if size > 4096:
+            raise MemoryError('simulated default memlock limit')
+        pool = original_factory(size, **kwargs)
+        created.append(pool)
+        return pool
+    original_plan = pools.plan_pool
+    def small_plan(value, memory):
+        plan = original_plan(value, memory)
+        plan['requested_bytes'] = 128*1024
+        return plan
+    monkeypatch.setattr(pools, 'HostMemoryPool', limited)
+    monkeypatch.setattr(pools, 'plan_pool', small_plan)
+    with QuintessentiaUnifiedEngine(tmp_path, device='cpu', weight_format='q6', ram_pool='auto',
+                                   verbose=False, max_context_tokens=128, prefill_chunk_tokens=4) as engine:
+        assert engine._host_memory_pool is None
+        assert 'No usable physically locked RAM pool' in engine._host_memory_pool_status['reservation_error']
+        events = list(engine.stream_chat([{'role':'user','content':'Hi'}],max_new_tokens=2,
+                                        enable_thinking=False,stop_on_eos=False))
+        assert events[-1]['metrics']['generated_tokens']==2
+    assert created and pools.active_pool() is None
+
+
+def test_cuda_admission_rejects_a_page_only_pool_before_gpu_work():
+    from quintessentia_cli.host_memory_pool import _probe_cuda_workspace
+    class TinyPool:
+        capacity=4096
+        reclaimed=False
+        def buffer(self,size,**kwargs):
+            assert size==1024*1024
+            raise MemoryError('locked grant cannot hold one I/O buffer')
+        def reclaim(self):self.reclaimed=True
+    pool=TinyPool()
+    with pytest.raises(MemoryError,match='one I/O buffer'):
+        _probe_cuda_workspace(pool,'cuda')
+    assert pool.reclaimed
+
+
 def test_gguf_selection_fetches_exact_split_and_not_other_quantizations(tmp_path, monkeypatch):
     partial, full = tmp_path/"partial", tmp_path/"full"
     partial.mkdir(); (full/"sub").mkdir(parents=True)

@@ -63,6 +63,20 @@ def test_background_request_does_not_preempt_foreground():
     with coordinator.gpu(background):assert coordinator.snapshot()['active_request']=='title'
 
 
+def test_beacon_shutdown_during_packet_build_does_not_dereference_a_cleared_socket():
+    from quintessentia_cli.lan_server import UDPLANBeacon
+    class ClosingSocket:
+        def sendto(self,*args):raise OSError('closed during stop')
+        def recvfrom(self,*args):raise OSError('closed during stop')
+    def payload():
+        beacon._sock=None
+        beacon._stop.set()
+        return {'service':'fixture'}
+    beacon=UDPLANBeacon(payload,['127.0.0.1'],interval_s=60)
+    beacon._sock=ClosingSocket()
+    beacon._loop()
+
+
 def test_text_runtime_rejects_images_before_loading_or_generating(tmp_path):
     import http.client
     engine=SimpleNamespace(status_snapshot=lambda:{'model_id':'fixture'})

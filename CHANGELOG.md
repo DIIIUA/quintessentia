@@ -8,6 +8,7 @@
 - Engine/Desktop contract: cached lazy GPU probe on Windows/Linux/WSL, advertised LAN host, authenticated HUD, exact SSE token counters, calibration, Harmony reasoning/final channels. Per-port telemetry replaces the shared-file collision; plaintext answer previews are opt-in.
 - Integrates post-2.2.0 engine work: measured cache budgets, reusable host RAM pool, shared VRAM storage and prefetch corrections, memory-pressure handling, MTP/graph diagnostics and quality-reference protocol. Original-model quality and acceleration consistency remain separate tests. Historical speed figures are not new benchmarks.
 - Support and independent-original evidence: see MODEL_SUPPORT.md and QUALITY_REFERENCE_PROTOCOL_RU.md. No blanket claim that every model or precision has passed. Native Windows GPU inference and all external Desktop providers were not re-benchmarked for this release.
+- Release validation corrections: reject unusable page-only auto RAM grants before model loading; retain strict manual pool requests. Fix LAN-beacon shutdown races. Cancel media requests/downloads promptly and remove incomplete files, including task teardown; stopping speech prevents late audio playback.
 
 ## 2.2.0 — 2026-11-27
 

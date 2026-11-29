@@ -6,6 +6,17 @@ use std::fs;
 use std::io::{Read,Write};
 use std::time::Duration;
 use tauri::Manager;
+use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
+struct Transfer { cancelled:AtomicBool, notify:tokio::sync::Notify }
+impl Transfer {
+    fn new()->Self{Self{cancelled:AtomicBool::new(false),notify:tokio::sync::Notify::new()}}
+    fn cancel(&self){self.cancelled.store(true,Ordering::Relaxed);self.notify.notify_one();}
+    fn check(&self)->Result<(),String>{if self.cancelled.load(Ordering::Relaxed){Err("Media download cancelled".into())}else{Ok(())}}
+}
+#[derive(Default)]
+pub struct HttpState(Mutex<HashMap<String,Arc<Transfer>>>);
+struct Artifact { path:std::path::PathBuf, file:Option<fs::File>, complete:bool }
+impl Drop for Artifact {fn drop(&mut self){drop(self.file.take());if !self.complete{let _=fs::remove_file(&self.path);}}}
 
 pub fn client() -> Result<Client,String> {
     Client::builder().connect_timeout(Duration::from_secs(15))
@@ -30,11 +41,27 @@ pub fn fetch_text(value:&str) -> Result<Value,String> {
 }
 
 #[tauri::command]
-pub async fn download_asset(app:tauri::AppHandle,url:String,headers:Option<HashMap<String,String>>) -> Result<Value,String> {
-    tauri::async_runtime::spawn_blocking(move||{
-        let mut request=client()?.get(self::url(&url)?).timeout(Duration::from_secs(600));
-        for (name,value) in headers.unwrap_or_default(){request=request.header(name,value);}
-        let mut response=request.send().map_err(|e|e.without_url().to_string())?;
+pub async fn download_asset(app:tauri::AppHandle,url:String,headers:Option<HashMap<String,String>>,id:Option<String>,state:tauri::State<'_,HttpState>) -> Result<Value,String> {
+    let id=id.unwrap_or_else(||uuid::Uuid::new_v4().to_string());
+    if id.len()>128{return Err("Invalid transfer ID".into());}
+    let directory=app.path().app_data_dir().map_err(|e|e.to_string())?.join("artifacts");
+    let transfer=Arc::new(Transfer::new());
+    {
+        let mut transfers=state.0.lock().map_err(|e|e.to_string())?;
+        if let Some(prior)=transfers.get(&id){prior.check()?;return Err("Duplicate media transfer ID".into());}
+        transfers.insert(id.clone(),transfer.clone());
+    }
+    let result=download_to(directory,url,headers.unwrap_or_default(),transfer).await;
+    state.0.lock().map_err(|e|e.to_string())?.remove(&id);
+    result
+}
+async fn download_to(dir:std::path::PathBuf,url:String,headers:HashMap<String,String>,transfer:Arc<Transfer>)->Result<Value,String>{
+        transfer.check()?;
+        let client=reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::limited(5)).build().map_err(|e|e.to_string())?;
+        let mut request=client.get(self::url(&url)?).timeout(Duration::from_secs(600));
+        for (name,value) in headers{request=request.header(name,value);}
+        let mut response=tokio::select!{response=request.send()=>response.map_err(|e|e.without_url().to_string())?,_=transfer.notify.notified()=>return Err("Media download cancelled".into())};
+        transfer.check()?;
         if !response.status().is_success(){return Err(format!("Media download returned HTTP {}",response.status()));}
         let content_type=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|h|h.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").to_string();
         let ext=match content_type.as_str(){
@@ -43,21 +70,63 @@ pub async fn download_asset(app:tauri::AppHandle,url:String,headers:Option<HashM
             "audio/wav"|"audio/x-wav"=>"wav","audio/mpeg"=>"mp3","audio/ogg"=>"ogg","audio/flac"=>"flac",
             _=>return Err(format!("Unsupported media content type: {content_type}")),
         };
-        let dir=app.path().app_data_dir().map_err(|e|e.to_string())?.join("artifacts");
         fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
         let path=dir.join(format!("{}.{}",uuid::Uuid::new_v4(),ext));
         let limit=512u64*1024*1024;
         if response.content_length().is_some_and(|n|n>limit){return Err("Media exceeds the 512 MiB download limit".into());}
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
-        let mut buffer=[0u8;65536];let mut total=0u64;
-        let copied=(||->Result<(),String>{loop{
-            let n=response.read(&mut buffer).map_err(|e|e.to_string())?;
-            if n==0{break;}total+=n as u64;
+        let file=fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
+        let mut artifact=Artifact{path:path.clone(),file:Some(file),complete:false};
+        let mut total=0u64;
+        let copied=async {loop{
+            transfer.check()?;
+            let chunk=tokio::select!{chunk=response.chunk()=>chunk.map_err(|e|e.without_url().to_string())?,_=transfer.notify.notified()=>return Err("Media download cancelled".into())};
+            let Some(bytes)=chunk else{break;};total+=bytes.len() as u64;
             if total>limit{return Err("Media exceeds the 512 MiB download limit".into());}
-            file.write_all(&buffer[..n]).map_err(|e|e.to_string())?;
-        }file.sync_all().map_err(|e|e.to_string())?;Ok(())})();
-        drop(file);
-        if let Err(e)=copied{let _=fs::remove_file(&path);return Err(e);}
+            artifact.file.as_mut().ok_or("Media file closed")?.write_all(&bytes).map_err(|e|e.to_string())?;
+        }artifact.file.as_mut().ok_or("Media file closed")?.sync_all().map_err(|e|e.to_string())?;Ok::<(),String>(())}.await;
+        copied?;artifact.complete=true;drop(artifact.file.take());
         Ok(json!({"path":path.to_string_lossy(),"mime":content_type,"bytes":total}))
-    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+pub fn cancel_download(id:String,state:tauri::State<'_,HttpState>)->Result<(),String>{
+    if id.len()>128{return Err("Invalid transfer ID".into());}
+    let mut transfers=state.0.lock().map_err(|e|e.to_string())?;
+    // Preserve a bounded cancellation tombstone if IPC cancellation arrives before startup.
+    if transfers.len()>=256 {transfers.retain(|_,t|!t.cancelled.load(Ordering::Relaxed));}
+    transfers.entry(id).or_insert_with(||Arc::new(Transfer::new())).cancel();Ok(())
+}
+pub fn stop_all(state:&HttpState){if let Ok(mut transfers)=state.0.lock(){for transfer in transfers.values(){transfer.cancel();}transfers.clear();}}
+
+#[cfg(test)]mod tests{
+    use super::*;
+    use std::io::{BufRead,BufReader};
+    fn fixture(delay:bool)->(String,std::thread::JoinHandle<()>) {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        let thread=std::thread::spawn(move||{let(mut socket,_)=listener.accept().unwrap();let mut input=BufReader::new(socket.try_clone().unwrap());
+            loop{let mut line=String::new();input.read_line(&mut line).unwrap();if line=="\r\n"||line.is_empty(){break;}}
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 11\r\nConnection: close\r\n\r\n").unwrap();
+            if delay{std::thread::sleep(Duration::from_millis(200));}let _=socket.write_all(b"png-fixture");
+        });(format!("http://{address}/image"),thread)
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn download_copies_exact_bytes_into_owned_artifact(){
+        let root=std::env::temp_dir().join(format!("quint-download-{}",uuid::Uuid::new_v4()));let(url,server)=fixture(false);
+        let result=download_to(root.clone(),url,HashMap::new(),Arc::new(Transfer::new())).await.unwrap();
+        let path=std::path::Path::new(result["path"].as_str().unwrap());assert!(path.starts_with(&root));assert_eq!(result["bytes"],11);assert_eq!(fs::read(path).unwrap(),b"png-fixture");
+        server.join().unwrap();fs::remove_file(path).unwrap();fs::remove_dir(root).unwrap();
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn cancellation_aborts_stalled_body_and_removes_partial_file(){
+        let root=std::env::temp_dir().join(format!("quint-download-{}",uuid::Uuid::new_v4()));let(url,server)=fixture(true);let transfer=Arc::new(Transfer::new());let cancelled=transfer.clone();
+        tokio::spawn(async move{tokio::time::sleep(Duration::from_millis(50)).await;cancelled.cancel();});
+        assert!(download_to(root.clone(),url,HashMap::new(),transfer).await.unwrap_err().contains("cancelled"));
+        if root.exists(){assert_eq!(fs::read_dir(&root).unwrap().count(),0);fs::remove_dir(root).unwrap();}server.join().unwrap();
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn dropping_download_task_also_removes_partial_file(){
+        let root=std::env::temp_dir().join(format!("quint-download-{}",uuid::Uuid::new_v4()));let(url,server)=fixture(true);
+        let task=tokio::spawn(download_to(root.clone(),url,HashMap::new(),Arc::new(Transfer::new())));
+        for _ in 0..15{if root.exists()&&fs::read_dir(&root).unwrap().count()>0{break;}tokio::time::sleep(Duration::from_millis(5)).await;}
+        assert!(root.exists());task.abort();assert!(task.await.is_err());assert_eq!(fs::read_dir(&root).unwrap().count(),0);fs::remove_dir(root).unwrap();server.join().unwrap();
+    }
 }

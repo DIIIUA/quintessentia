@@ -135,19 +135,30 @@ pub fn store_backups(app:tauri::AppHandle)->Result<Vec<serde_json::Value>,String
 #[tauri::command]
 pub async fn store_restore_backup(app:tauri::AppHandle,id:String)->Result<(),String>{
     tauri::async_runtime::spawn_blocking(move||{let _lock=WRITES.lock().map_err(|e|e.to_string())?;
-        let base=backup_root(&app)?;let source=fs::canonicalize(base.join(safe(&id)?)).map_err(|e|e.to_string())?;
+        restore_in(&root(&app)?,&backup_root(&app)?,&id)
+    }).await.map_err(|e|e.to_string())?
+}
+fn restore_in(destination:&std::path::Path,base:&std::path::Path,id:&str)->Result<(),String>{
+        let source=fs::canonicalize(base.join(safe(id)?)).map_err(|e|e.to_string())?;
         if !source.starts_with(fs::canonicalize(&base).map_err(|e|e.to_string())?){return Err("Invalid backup path".into());}
         let manifest:serde_json::Value=serde_json::from_str(&fs::read_to_string(source.join("manifest.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
         if manifest["format"]!="quintessentia-backup-v1" || manifest["id"]!=id{return Err("Invalid backup manifest".into());}
         // Validate every byte length and JSON before replacing anything; keep a recovery snapshot.
         let mut contents=Vec::new();for file in manifest["files"].as_array().ok_or("Invalid backup files")?{let name=safe(file["name"].as_str().ok_or("Missing file name")?)?;let p=fs::canonicalize(source.join("store").join(name)).map_err(|e|e.to_string())?;if !p.starts_with(&source){return Err("Backup file escapes snapshot".into());}let bytes=fs::read(&p).map_err(|e|e.to_string())?;if Some(bytes.len() as u64)!=file["bytes"].as_u64(){return Err("Backup size mismatch".into());}serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e|e.to_string())?;contents.push((name.to_string(),bytes));}
         // Do not prune while the source snapshot is in use.
-        make_backup(&app,100)?;
-        let destination=root(&app)?;for(name,bytes)in contents{let tmp=destination.join(format!("{}.tmp",uuid::Uuid::new_v4()));fs::write(&tmp,bytes).map_err(|e|e.to_string())?;fs::rename(tmp,destination.join(name)).map_err(|e|e.to_string())?;}Ok(())
-    }).await.map_err(|e|e.to_string())?
+        make_backup_in(destination,base,100)?;
+        for(name,bytes)in contents{let tmp=destination.join(format!("{}.tmp",uuid::Uuid::new_v4()));fs::write(&tmp,bytes).map_err(|e|e.to_string())?;fs::rename(tmp,destination.join(name)).map_err(|e|e.to_string())?;}Ok(())
 }
 
 #[cfg(test)]mod tests{use super::*;
+    #[test]fn restore_validates_before_changes_and_preserves_current_state(){
+        let base=std::env::temp_dir().join(format!("quint-restore-{}",uuid::Uuid::new_v4()));let store=base.join("store");let backups=base.join("backups");fs::create_dir_all(&store).unwrap();fs::create_dir(&backups).unwrap();
+        fs::write(store.join("chat.json"),"{\"text\":\"A\"}").unwrap();let a=make_backup_in(&store,&backups,7).unwrap();let id=a["id"].as_str().unwrap();
+        fs::write(store.join("chat.json"),"{\"text\":\"B\"}").unwrap();restore_in(&store,&backups,id).unwrap();assert_eq!(fs::read_to_string(store.join("chat.json")).unwrap(),"{\"text\":\"A\"}");
+        assert!(fs::read_dir(&backups).unwrap().flatten().any(|entry|entry.file_name()!=id&&fs::read_to_string(entry.path().join("store/chat.json")).ok().as_deref()==Some("{\"text\":\"B\"}")));
+        fs::write(backups.join(id).join("store/chat.json"),"corrupt").unwrap();assert!(restore_in(&store,&backups,id).is_err());assert_eq!(fs::read_to_string(store.join("chat.json")).unwrap(),"{\"text\":\"A\"}");
+        let canonical=fs::canonicalize(&base).unwrap();assert!(canonical.starts_with(fs::canonicalize(std::env::temp_dir()).unwrap()));fs::remove_dir_all(canonical).unwrap();
+    }
     #[test]fn backup_keeps_snapshot_bytes_and_does_not_prune_unowned_directories(){
         let base=std::env::temp_dir().join(format!("quint-backup-{}",uuid::Uuid::new_v4()));let source=base.join("store");let backups=base.join("backups");
         fs::create_dir_all(&source).unwrap();fs::create_dir(&backups).unwrap();fs::create_dir(backups.join("foreign-folder")).unwrap();

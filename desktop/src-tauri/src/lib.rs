@@ -117,6 +117,7 @@ pub fn run() {
         .manage(engine::JobProc::default())
         .manage(agent::AgentState::default())
         .manage(mcp::McpState::default())
+        .manage(http::HttpState::default())
         .setup(|app| {
             use tauri::{Manager,menu::{Menu,MenuItem},tray::{TrayIconBuilder,TrayIconEvent}};
             let open=MenuItem::with_id(app,"open","Quintessentia",true,None::<&str>)?;
@@ -164,6 +165,7 @@ pub fn run() {
             agent::workspace_info,
             agent::workspace_skills,
             http::download_asset,
+            http::cancel_download,
             mcp::mcp_connect,
             mcp::mcp_disconnect
         ])
@@ -182,6 +184,7 @@ pub fn run() {
                     agent::stop_all(&state);
                 }
                 if let Some(state) = app.try_state::<mcp::McpState>() { mcp::stop_all(&state); }
+                if let Some(state) = app.try_state::<http::HttpState>() { http::stop_all(&state); }
             }
         });
 }

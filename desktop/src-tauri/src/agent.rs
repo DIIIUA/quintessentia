@@ -58,6 +58,7 @@ pub fn agent_begin(run_id: String, state: tauri::State<'_, AgentState>) -> Resul
 }
 
 fn terminate(child: &mut Child) {
+    if matches!(child.try_wait(),Ok(Some(_))){return;}
     let pid = child.id();
     #[cfg(windows)]
     {

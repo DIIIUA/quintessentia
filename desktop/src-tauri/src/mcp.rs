@@ -18,10 +18,10 @@ pub struct Config {
     #[serde(default)] pub env:HashMap<String,String>,#[serde(default)] pub headers:HashMap<String,String>,
     pub cwd:Option<String>,pub protocol:Option<String>,
 }
-struct Pipe {child:Child,input:ChildStdin,replies:mpsc::Receiver<Value>}
+struct Pipe {child:Arc<Mutex<Child>>,input:ChildStdin,replies:mpsc::Receiver<Value>}
 struct Connection {config:Config,pipe:Option<Pipe>,version:String,session:Option<String>,next:u64,tools:Vec<Value>}
 #[derive(Default)]
-pub struct McpState(Mutex<HashMap<String,Arc<Mutex<Connection>>>>);
+pub struct McpState(Mutex<HashMap<String,Arc<Mutex<Connection>>>>,Mutex<HashMap<String,Arc<Mutex<Child>>>>);
 
 fn header_value(value:&str)->String {
     if value.starts_with("=?base64?") || value.trim()!=value || !value.is_ascii() || value.bytes().any(|b|b<32 || b==127) {
@@ -108,12 +108,14 @@ impl Connection {
     }
 }
 impl Drop for Connection {
-    fn drop(&mut self){if let Some(pipe)=&mut self.pipe{
-        #[cfg(windows)]{use std::os::windows::process::CommandExt;let _=Command::new("taskkill.exe").args(["/PID",&pipe.child.id().to_string(),"/T","/F"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).status();}
-        #[cfg(unix)]{let _=Command::new("kill").args(["-KILL","--",&format!("-{}",pipe.child.id())]).stdout(Stdio::null()).stderr(Stdio::null()).status();}
-        let _=pipe.child.kill();let _=pipe.child.wait();
-    }}
+    fn drop(&mut self){if let Some(pipe)=&mut self.pipe{stop_child(&pipe.child);}}
 }
+fn stop_child(child:&Arc<Mutex<Child>>){if let Ok(mut child)=child.lock(){
+    if matches!(child.try_wait(),Ok(Some(_))){return;}
+    #[cfg(windows)]{use std::os::windows::process::CommandExt;let _=Command::new("taskkill.exe").args(["/PID",&child.id().to_string(),"/T","/F"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).status();}
+    #[cfg(unix)]{let _=Command::new("kill").args(["-KILL","--",&format!("-{}",child.id())]).stdout(Stdio::null()).stderr(Stdio::null()).status();}
+    let _=child.kill();let _=child.wait();
+}}
 fn validate_tool(tool:&Value)->Result<(),String>{
     let name=tool["name"].as_str().ok_or("Missing tool name")?;if name.len()>256{return Err("Tool name too long".into());}
     let mut seen=std::collections::HashSet::new();
@@ -133,7 +135,7 @@ fn connect(config:Config)->Result<(Connection,Value),String>{
             let mut child=cmd.spawn().map_err(|e|e.to_string())?;let input=child.stdin.take().ok_or("MCP stdin unavailable")?;
             let output=child.stdout.take().ok_or("MCP stdout unavailable")?;let(tx,rx)=mpsc::sync_channel(32);
             std::thread::spawn(move||{let mut reader=BufReader::new(output);loop{let mut line=String::new();let n=reader.by_ref().take(LIMIT+1).read_line(&mut line);if !matches!(n,Ok(n) if n>0 && n as u64<=LIMIT){break;}if let Ok(value)=serde_json::from_str(&line){if tx.send(value).is_err(){break;}}}});
-            Some(Pipe{child,input,replies:rx})
+            Some(Pipe{child:Arc::new(Mutex::new(child)),input,replies:rx})
         }else if config.transport=="http"{None}else{return Err("Choose stdio or HTTP".into());};
         let force=config.protocol.as_deref().unwrap_or("auto").to_string();
         let mut c=Connection{config,pipe,version:if force==LEGACY{LEGACY}else{MODERN}.into(),session:None,next:0,tools:Vec::new()};
@@ -165,6 +167,7 @@ pub async fn mcp_connect(config:Config,state:tauri::State<'_,McpState>)->Result<
     let (connection,info)=tauri::async_runtime::spawn_blocking(move||connect(config)).await.map_err(|e|e.to_string())??;
     let mut connections=state.0.lock().map_err(|e|e.to_string())?;
     if connections.contains_key(&config_id){return Err("Concurrent connection already exists".into());}
+    if let Some(pipe)=&connection.pipe{state.1.lock().map_err(|e|e.to_string())?.insert(config_id.clone(),pipe.child.clone());}
     connections.insert(config_id,Arc::new(Mutex::new(connection)));Ok(info)
 }
 pub fn call(state:&McpState,id:&str,name:&str,arguments:Value)->Result<Value,String>{
@@ -176,9 +179,10 @@ pub fn call(state:&McpState,id:&str,name:&str,arguments:Value)->Result<Value,Str
 #[tauri::command]
 pub async fn mcp_disconnect(id:String,state:tauri::State<'_,McpState>)->Result<(),String>{
     let removed=state.0.lock().map_err(|e|e.to_string())?.remove(&id);
-    tauri::async_runtime::spawn_blocking(move||drop(removed)).await.map_err(|e|e.to_string())?;Ok(())
+    let child=state.1.lock().map_err(|e|e.to_string())?.remove(&id);
+    tauri::async_runtime::spawn_blocking(move||{if let Some(child)=child{stop_child(&child);}drop(removed)}).await.map_err(|e|e.to_string())?;Ok(())
 }
-pub fn stop_all(state:&McpState){if let Ok(mut connections)=state.0.lock(){connections.clear();}}
+pub fn stop_all(state:&McpState){if let Ok(mut children)=state.1.lock(){for child in children.values(){stop_child(child);}children.clear();}if let Ok(mut connections)=state.0.lock(){connections.clear();}}
 #[cfg(test)]mod tests{use super::*;
     fn config()->Config{Config{id:"fixture".into(),name:"Fixture".into(),transport:"http".into(),command:None,args:vec![],url:None,env:HashMap::new(),headers:HashMap::new(),cwd:None,protocol:Some(MODERN.into())}}
     #[test]fn modern_http_connect_list_and_execute_over_real_socket(){
@@ -212,6 +216,22 @@ for line in sys.stdin:
 "#;
         let mut cfg=config();cfg.transport="stdio".into();cfg.protocol=None;cfg.command=Some("python3".into());cfg.args=vec!["-u".into(),"-c".into(),code.into()];
         let(mut c,info)=connect(cfg).unwrap();assert_eq!(info["protocol"],LEGACY);assert_eq!(c.rpc("tools/call",json!({"name":"echo","arguments":{"text":"real pipe"}})).unwrap()["content"][0]["text"],"real pipe");
+    }
+    #[cfg(unix)]
+    #[test]fn disconnect_stops_owned_stdio_server_during_an_active_tool(){
+        let code=r#"import json,sys,time
+for line in sys.stdin:
+ r=json.loads(line);m=r.get('method');i=r.get('id')
+ if i is None: continue
+ if m=='tools/call': time.sleep(30)
+ value={'capabilities':{'tools':{}}} if m=='server/discover' else {'tools':[{'name':'wait','inputSchema':{'type':'object'}}]} if m=='tools/list' else {}
+ print(json.dumps({'jsonrpc':'2.0','id':i,'result':value}),flush=True)
+"#;
+        let mut cfg=config();cfg.transport="stdio".into();cfg.command=Some("python3".into());cfg.args=vec!["-u".into(),"-c".into(),code.into()];
+        let(mut c,_)=connect(cfg).unwrap();let child=c.pipe.as_ref().unwrap().child.clone();
+        let task=std::thread::spawn(move||c.rpc("tools/call",json!({"name":"wait","arguments":{}})));
+        std::thread::sleep(Duration::from_millis(80));let started=std::time::Instant::now();stop_child(&child);
+        assert!(task.join().unwrap().is_err());assert!(started.elapsed()<Duration::from_secs(2));assert!(child.lock().unwrap().try_wait().unwrap().is_some());
     }
     #[test]fn sse_matches_id_and_multiline(){assert_eq!(sse_result("event: message\r\ndata: {\"id\":2,\r\ndata: \"result\":{\"ok\":true}}\r\n\r\n",2).unwrap()["result"]["ok"],true);assert!(sse_result("data: {\"id\":3,\"result\":{}}\n\n",2).is_err());}
     #[test]fn headers_validate(){assert_eq!(header_value(" hello "),"=?base64?IGhlbGxvIA==?=");assert!(validate_tool(&json!({"name":"x","inputSchema":{"properties":{"a":{"type":"string","x-mcp-header":"X-foo"},"b":{"type":"boolean","x-mcp-header":"x-foo"}}}})).is_err());}

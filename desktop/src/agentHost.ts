@@ -23,8 +23,10 @@ export async function executeNative(runId: string, workspace: string, call: Pick
   if (signal.aborted) throw new DOMException("Paused", "AbortError");
   const grant = await invoke<string>("agent_authorize", { request });
   if (signal.aborted) throw new DOMException("Paused", "AbortError");
-  const abort = () => { void invoke("agent_cancel", { runId }).catch(() => {}); };
+  let rejectAbort: ((reason: unknown) => void) | undefined;
+  const interrupted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+  const abort = () => { void invoke("agent_cancel", { runId }).catch(() => {}); rejectAbort?.(new DOMException("Command interrupted; inspect its effects", "AbortError")); };
   signal.addEventListener("abort", abort, { once: true });
-  try { const result = await invoke("agent_execute", { request, grant }); if (signal.aborted) throw new DOMException("Command interrupted; inspect its effects", "AbortError"); return result; }
+  try { const result = await Promise.race([invoke("agent_execute", { request, grant }), interrupted]); if (signal.aborted) throw new DOMException("Command interrupted; inspect its effects", "AbortError"); return result; }
   finally { signal.removeEventListener("abort", abort); }
 }

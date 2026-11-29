@@ -6,6 +6,7 @@ import { streamChat } from "../src/api";
 import { prepareWorkflow } from "../src/media";
 import { contrast, validatePalette } from "../src/themes";
 import { safeUrl } from "../src/transport";
+import { executeNative } from "../src/agentHost";
 const options = () => structuredClone({ ...DEFAULT_OPTIONS, workspace: "/test" });
 const call = (id = "c1", name = "read_file", args = '{"path":"a.txt"}') => ({ id, type: "function" as const, function: { name, arguments: args } });
 const response = (calls: any[] = [], answer = "done") => ({ answer, thinking: "", toolCalls: calls, usage: { completion_tokens: 3 }, metrics: { decode_s: .1 } });
@@ -70,4 +71,11 @@ test("Theme import rejects CSS execution and high-contrast palette exceeds 7:1",
 });
 test("Request log strips URL credentials and secret query parameters", () => {
   const url = safeUrl("https://user:password@example.com/api?api_key=secret&x=2"); assert.ok(!url.includes("password")); assert.ok(!url.includes("=secret")); assert.match(url, /x=2/);
+});
+test("Native cancellation returns promptly even when an external tool cannot immediately stop", async () => {
+  const previous = (globalThis as any).window; let cancelCalls = 0; let finish: ((value: unknown) => void) | undefined;
+  (globalThis as any).window = { __TAURI_INTERNALS__: { invoke: (command: string) => command === "agent_authorize" ? Promise.resolve("single-use") : command === "agent_execute" ? new Promise(resolve => { finish = resolve; }) : (cancelCalls++, Promise.resolve()) } };
+  try { const controller = new AbortController(); const operation = executeNative("run", "/test", call(), {}, controller.signal); const timer = setTimeout(() => controller.abort(), 5);
+    await assert.rejects(operation, { name: "AbortError" }); clearTimeout(timer); assert.equal(cancelCalls, 1); finish?.({ done: true });
+  } finally { if (previous === undefined) delete (globalThis as any).window; else (globalThis as any).window = previous; }
 });

@@ -94,6 +94,7 @@ export function Chat({
   const [approval, setApproval] = useState<PendingApproval | null>(null);
   const activeAgent = useRef<string | null>(null);
   const [chatQuery, setChatQuery] = useState("");
+  const [requestStarted, setRequestStarted] = useState(0);
   const library = useLocalModels(cfg);
   const [modelPicker, setModelPicker] = useState(false);
   const [changingModel, setChangingModel] = useState(false);
@@ -375,6 +376,8 @@ export function Chat({
     };
     try {
       const handlers = {
+          onRequestStart: () => setRequestStarted(Date.now()),
+          onRequestEnd: () => setRequestStarted(0),
           onThinking: (s: string) => route([{ kind: "thinking", text: s }]),
           onAnswer: (s: string) => route(harmony.feed(s)),
           onLive: (tokens: number) => {
@@ -813,7 +816,7 @@ export function Chat({
       {modelPicker && <div className="banner row wrap"><select aria-label={t("Model")} value={cfg.model || ""} onChange={e => onCfg({ ...cfg, model: e.target.value || null })}><option value="">{t("Select model")}</option>{library.list.map(m => <option key={m.name} value={m.name}>{m.name}</option>)}</select>
         <select aria-label={t("Preset")} value="" onChange={e => { const preset = options.presets.find(p => p.id === e.target.value); if (preset) onCfg({ ...cfg, ...preset.engine, instructions: preset.instructions }); }}><option value="">{t("Presets")}</option>{options.presets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
         <button className="btn" disabled={busy || changingModel || !isNative()} onClick={async () => { setChangingModel(true); try { await restartEngine(cfg); setModelPicker(false); } catch (e) { setAttachNote(String(e)); } finally { setChangingModel(false); } }}>{t("Restart with this model")}</button></div>}
-      {busy && options.requestTimeoutS > 0 && <div className="small muted timeout-line">{t("Request timeout")}: {Math.max(0, Math.ceil(options.requestTimeoutS - (Date.now() - live.startedAt) / 1000))} s</div>}
+      {busy && requestStarted > 0 && options.requestTimeoutS > 0 && <div className="small muted timeout-line">{t("Request timeout")}: {Math.max(0, Math.ceil(options.requestTimeoutS - (Date.now() - requestStarted) / 1000))} s</div>}
       {statusSlot &&
         createPortal(
           <LiveStats

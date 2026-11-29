@@ -18,6 +18,7 @@ export interface ChatMessage {
   tool_calls?: ToolCall[]; tool_call_id?: string; name?: string;
 }
 export interface StreamHandlers {
+  onRequestStart?: () => void; onRequestEnd?: () => void;
   onThinking?: (text: string) => void; onAnswer?: (text: string) => void;
   onMetrics?: (m: Json, usage?: Json) => void;
   onLive?: (tokens: number, phase?: string) => void;
@@ -79,6 +80,7 @@ export async function streamChat(messages: ChatMessage[], opts: CompletionOption
   const result: CompletionResult = { answer: "", thinking: "", toolCalls: [] };
   const tools = new Map<number, ToolCall>(); let status: number | undefined; let failed: string | undefined;
   const append = (old: string, part: unknown) => typeof part === "string" ? old + part : old;
+  handlers.onRequestStart?.();
   try {
     const response = await httpFetch(url, { method: "POST", headers: headers(true, opts.apiKey ?? apiKey(), !opts.endpoint),
       body: JSON.stringify({ model: opts.model || "quintessentia", messages, stream: true, stream_options: { include_usage: true },
@@ -139,6 +141,7 @@ export async function streamChat(messages: ChatMessage[], opts: CompletionOption
     if (timeout.signal.reason?.name === "TimeoutError") throw timeout.signal.reason;
     throw error;
   } finally {
+    handlers.onRequestEnd?.();
     timeout.dispose(); logRequest({ id, at: started, method: "POST", url, status, elapsedMs: Date.now() - started, error: failed });
   }
 }

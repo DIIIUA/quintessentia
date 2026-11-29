@@ -35,6 +35,16 @@ test("Media timeout aborts a stalled request and removes only its own queued pro
   try { await assert.rejects(generateMedia("image", "x", { ...DEFAULT_OPTIONS, comfyUrl: server.url, imageWorkflow: workflow, requestTimeoutS: .08 }, new AbortController().signal, () => {})); assert.deepEqual(deleted, ["our-job"]); assert.equal(globalInterrupt, false); }
   finally { await server.close(); }
 });
+test("Video mode selects its own workflow and delivers a video output", async () => {
+  const videoWorkflow = { graph: { "7": { class_type: "VideoPrompt", inputs: { description: "old" } } }, promptNode: "7", promptInput: "description" };
+  const server = await fixture((request, response, body) => {
+    if (request.url === "/prompt") { const value = JSON.parse(body); assert.equal(value.prompt["7"].inputs.description, "video scene"); assert.equal(value.prompt["1"], undefined); json(response, { prompt_id: "video" }); }
+    else if (request.url === "/history/video") json(response, { video: { status: { completed: true }, outputs: { "9": { videos: [{ filename: "fixture.mp4", type: "output" }] } } } });
+    else { response.writeHead(200, { "Content-Type": "video/mp4" }); response.end("video-fixture"); }
+  });
+  try { const assets = await generateMedia("video", "video scene", { ...DEFAULT_OPTIONS, comfyUrl: server.url, imageWorkflow: workflow, videoWorkflow }, new AbortController().signal, () => {}); assert.equal(assets[0].mime, "video/mp4"); assert.equal(await (await fetch(assets[0].path)).text(), "video-fixture"); URL.revokeObjectURL(assets[0].path); }
+  finally { await server.close(); }
+});
 
 test("Configured vision provider receives image parts and its own model/key", async () => {
   const server = await fixture((request, response, body) => {

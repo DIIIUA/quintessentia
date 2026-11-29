@@ -29,6 +29,7 @@ export function ChatWorkspace(props: {
   const [titleBusy, setTitleBusy] = useState("");
   const listRef = useRef<ChatMeta[]>([]); listRef.current = list || [];
   const busyState = useRef(false); busyState.current = busy;
+  const branchInFlight = useRef(false);
   useEffect(() => {
     const branch = async (event: Event) => {
       if (busyState.current) return;
@@ -41,7 +42,7 @@ export function ChatWorkspace(props: {
       await saveChat({ id: meta.id, turns: structuredClone(chat.turns.slice(0, index + 1)) });
       const items = [meta, ...listRef.current]; await saveIndex(items); setList(items); setOpenId(meta.id);
     };
-    const listener = (event: Event) => { void branch(event).catch(error => window.alert(String(error))); };
+    const listener = (event: Event) => { if (branchInFlight.current) return; branchInFlight.current = true; void branch(event).catch(error => window.alert(String(error))).finally(() => { branchInFlight.current = false; }); };
     window.addEventListener("q.branch", listener); return () => window.removeEventListener("q.branch", listener);
   }, []);
   const [renaming, setRenaming] = useState<string | null>(null);

@@ -60,6 +60,12 @@ test("SSE errors and unfinished disconnects surface as errors", async () => {
     globalThis.fetch = async () => new Response(body); await assert.rejects(streamChat([], {}, {}, new AbortController().signal));
   } } finally { globalThis.fetch = saved; }
 });
+test("Request lifecycle ends on failure so agent timeouts do not count tool time", async () => {
+  const saved = globalThis.fetch; const lifecycle: string[] = [];
+  globalThis.fetch = async () => new Response('data: {"error":{"message":"fixture"}}\n\n');
+  try { await assert.rejects(streamChat([], {}, { onRequestStart: () => lifecycle.push("start"), onRequestEnd: () => lifecycle.push("end") }, new AbortController().signal)); assert.deepEqual(lifecycle, ["start", "end"]); }
+  finally { globalThis.fetch = saved; }
+});
 test("Workflow changes only selected positive prompt and seed, keeps negative prompt", () => {
   const workflow = { graph: { a: { inputs: { text: "positive" } }, b: { inputs: { text: "negative" } }, c: { inputs: { seed: 1 } } }, promptNode: "a", promptInput: "text", seedNode: "c", seedInput: "seed" };
   const output = prepareWorkflow(workflow, "new", 99); assert.equal(output.a.inputs.text, "new"); assert.equal(output.b.inputs.text, "negative"); assert.equal(output.c.inputs.seed, 99); assert.equal(workflow.graph.a.inputs.text, "positive");

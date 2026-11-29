@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import platform
 import tempfile
@@ -34,13 +35,14 @@ def _detect_is_wsl() -> bool:
         return False
 
 
-def _resolve_telemetry_paths() -> list[Path]:
+def _resolve_telemetry_paths(port: int | None = None) -> list[Path]:
     explicit = os.environ.get("QUINTESSENTIA_HUD_TELEMETRY", "").strip()
     if explicit:
         return [Path(explicit)]
 
     paths: list[Path] = []
-    local_home = Path.home() / ".quintessentia" / "live_telemetry.json"
+    filename = f"live_telemetry_{port}.json" if port else "live_telemetry.json"
+    local_home = Path.home() / ".quintessentia" / filename
     paths.append(local_home)
 
     if _detect_is_wsl():
@@ -58,7 +60,7 @@ def _resolve_telemetry_paths() -> list[Path]:
                     has_desk = (entry / "Desktop").is_dir()
                     if has_q or has_wslcfg or has_desk:
                         score = (0 if has_q else 1) * 10 + (0 if has_wslcfg else 1) * 2 + (0 if has_desk else 1)
-                        win_candidates.append((score, entry / ".quintessentia" / "live_telemetry.json"))
+                        win_candidates.append((score, entry / ".quintessentia" / filename))
             except OSError:
                 pass
             win_candidates.sort(key=lambda item: (item[0], item[1].as_posix()))
@@ -91,7 +93,10 @@ class LiveTelemetryBeacon:
                 enabled = "PYTEST_CURRENT_TEST" not in os.environ
         self.enabled = bool(enabled)
         self.min_interval_s = max(0.05, float(min_interval_s))
-        self.paths = _resolve_telemetry_paths() if self.enabled else []
+        raw_port = os.environ.get("QUINTESSENTIA_SERVER_PORT", "")
+        self.port = int(raw_port) if raw_port.isdecimal() and 0 < int(raw_port) <= 65535 else None
+        self.include_text_previews = os.environ.get("QUINTESSENTIA_TELEMETRY_PREVIEWS", "").lower() in ("1", "true", "yes")
+        self.paths = _resolve_telemetry_paths(self.port) if self.enabled else []
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._stop = False
@@ -101,10 +106,14 @@ class LiveTelemetryBeacon:
             "env": "WSL2 Ubuntu" if _detect_is_wsl() else ("Windows" if os.name == "nt" else platform.system()),
             "active": False,
             "phase": "IDLE",
+            "port": self.port,
+            "warmup": bool(self.port),
+            "updated_ts": time.time(),
         }
-        self._tok_times: deque[float] = deque(maxlen=24)
+        self._tok_times: deque[tuple[float, int]] = deque(maxlen=24)
         self._turn_start_t = 0.0
         self._first_tok_t = 0.0
+        self._first_tok_count = 0
         self._turn_count = 0
         self._peak_tok_s = 0.0
         self._thread: threading.Thread | None = None
@@ -128,6 +137,28 @@ class LiveTelemetryBeacon:
             self._flush_once()
             last_write = time.monotonic()
 
+    def bind_server(self, port: int, *, ready: bool = False) -> None:
+        """Separate concurrent servers' files before publishing any HTTP requests."""
+        port = int(port)
+        if not 0 < port <= 65535:
+            raise ValueError("Invalid server telemetry port")
+        with self._lock:
+            self.port = port
+            self.paths = _resolve_telemetry_paths(port) if self.enabled else []
+            self._state.update(port=port, warmup=not ready, updated_ts=time.time())
+            self._state["updated_ts"] = time.time()
+            self._dirty = True
+        self._event.set()
+
+    def snapshot(self, *, include_previews: bool = False) -> dict[str, Any]:
+        """Memory-only telemetry for authenticated remote clients; no disk polling."""
+        with self._lock:
+            state = dict(self._state)
+        if not include_previews:
+            state.pop("answer_preview", None)
+            state.pop("thinking_preview", None)
+        return state
+
     def _flush_once(self) -> None:
         if not self.enabled or not self.paths:
             return
@@ -135,11 +166,15 @@ class LiveTelemetryBeacon:
             if not self._dirty:
                 return
             snap = dict(self._state)
+            paths = list(self.paths)
             self._dirty = False
-        snap["updated_ts"] = time.time()
+        snap.setdefault("updated_ts", time.time())
+        if not self.include_text_previews:
+            snap.pop("answer_preview", None)
+            snap.pop("thinking_preview", None)
         snap["updated_at"] = datetime.datetime.now().strftime("%H:%M:%S")
         payload = json.dumps(snap, ensure_ascii=False)
-        for p in self.paths:
+        for p in paths:
             _atomic_write_json(p, payload)
 
     def publish_engine_ready(self, engine: Any) -> None:
@@ -210,6 +245,7 @@ class LiveTelemetryBeacon:
                     "peak_tok_s": 0.0,
                 }
             )
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._flush_once()
 
@@ -219,12 +255,14 @@ class LiveTelemetryBeacon:
         self._turn_count += 1
         self._turn_start_t = time.perf_counter()
         self._first_tok_t = 0.0
+        self._first_tok_count = 0
         self._tok_times.clear()
         with self._lock:
             self._state.update(
                 {
                     "active": True,
                     "phase": "PREFILL",
+                    "started_at": time.time(),
                     "turn": self._turn_count,
                     "prompt_tokens": int(prompt_tokens),
                     "prefill_done": int(cached_prefix),
@@ -232,11 +270,20 @@ class LiveTelemetryBeacon:
                     "cached_prefix_tokens": int(cached_prefix),
                     "tokens": 0,
                     "tok_s": 0.0,
+                    "avg_tok_s": 0.0,
+                    "avg_basis": "stream",
+                    "stream_avg_tok_s": 0.0,
+                    "engine_avg_tok_s": 0.0,
+                    "decode_s": 0.0,
+                    "prefill_ms": 0.0,
+                    "prefill_tok_s": 0.0,
+                    "finish_reason": "",
                     "ttft_ms": 0.0,
                     "answer_preview": "",
                     "thinking_preview": "",
                 }
             )
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._event.set()
 
@@ -261,6 +308,7 @@ class LiveTelemetryBeacon:
                     "tok_s": 0.0,
                 }
             )
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._event.set()
 
@@ -274,23 +322,28 @@ class LiveTelemetryBeacon:
         if not self.enabled:
             return
         now = time.perf_counter()
-        if self._first_tok_t <= 0.0:
-            self._first_tok_t = now
-        self._tok_times.append(now)
+        total_tokens = max(0, int(total_tokens))
+        if total_tokens > 0 and (not self._tok_times or total_tokens > self._tok_times[-1][1]):
+            if not self._tok_times:
+                self._first_tok_t = now
+                self._first_tok_count = total_tokens
+            self._tok_times.append((now, total_tokens))
 
-        # Sliding instant tok/s over recent tokens + average decode tok/s
+        # A text callback can carry multiple MTP tokens, or split the same
+        # token batch into thinking/answer text. Count IDs, not callbacks.
         inst_tok_s = 0.0
         span = 0.0
         if len(self._tok_times) >= 2:
-            span = self._tok_times[-1] - self._tok_times[0]
+            span = self._tok_times[-1][0] - self._tok_times[0][0]
             if span > 1e-4:
-                inst_tok_s = (len(self._tok_times) - 1) / span
-        dec_span = now - self._first_tok_t
-        avg_tok_s = (max(0, total_tokens - 1) / dec_span) if (total_tokens > 1 and dec_span > 1e-4) else inst_tok_s
+                inst_tok_s = (self._tok_times[-1][1] - self._tok_times[0][1]) / span
+        sample_time = self._tok_times[-1][0] if self._tok_times else now
+        dec_span = sample_time - self._first_tok_t if self._first_tok_t > 0.0 else 0.0
+        avg_tok_s = (max(0, total_tokens - self._first_tok_count) / dec_span) if dec_span > 1e-4 else 0.0
         # Filter micro-burst artifacts (< 80 ms window or < 5 tokens) so session peak stays truthful
-        if total_tokens >= 5 and span >= 0.08 and inst_tok_s <= 600.0 and inst_tok_s > self._peak_tok_s:
+        if total_tokens >= 5 and span >= 0.08 and math.isfinite(inst_tok_s) and inst_tok_s > self._peak_tok_s:
             self._peak_tok_s = inst_tok_s
-        elif total_tokens >= 3 and dec_span >= 0.08 and avg_tok_s <= 600.0 and avg_tok_s > self._peak_tok_s:
+        elif total_tokens >= 3 and dec_span >= 0.08 and math.isfinite(avg_tok_s) and avg_tok_s > self._peak_tok_s:
             self._peak_tok_s = avg_tok_s
         ttft_ms = (self._first_tok_t - self._turn_start_t) * 1000.0 if self._turn_start_t > 0.0 else 0.0
 
@@ -302,12 +355,15 @@ class LiveTelemetryBeacon:
                     "tokens": int(total_tokens),
                     "tok_s": round(inst_tok_s, 2),
                     "avg_tok_s": round(avg_tok_s, 2),
-                    "peak_tok_s": round(max(self._peak_tok_s, avg_tok_s), 2),
+                    "stream_avg_tok_s": round(avg_tok_s, 2),
+                    "avg_basis": "stream",
+                    "peak_tok_s": round(self._peak_tok_s, 2),
                     "ttft_ms": round(ttft_ms, 1),
                     "answer_preview": answer_tail[-8000:],
                     "thinking_preview": thinking_tail[-4000:],
                 }
             )
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._event.set()
 
@@ -316,8 +372,10 @@ class LiveTelemetryBeacon:
             return
         tok_s = float(metrics.get("decode_tok_per_s", 0.0) or 0.0)
         gen_toks = int(metrics.get("generated_tokens", 0) or 0)
-        if gen_toks >= 3 and tok_s <= 600.0 and tok_s > self._peak_tok_s:
-            self._peak_tok_s = tok_s
+        stream_avg = float(self._state.get("stream_avg_tok_s", 0.0) or 0.0)
+        # Engine timing and observable text-stream timing are different clocks.
+        # Preserve the stream average and never promote an engine mean to a peak.
+        avg_rate = stream_avg if stream_avg > 0.0 else tok_s
         runner = getattr(engine, "_q1_cubes_runner", None)
         diff_calls = 0
         q1_projs = int(self._state.get("q1_projections", 0) or 0)
@@ -331,10 +389,16 @@ class LiveTelemetryBeacon:
                 diff_calls = int(tm.get("diff_q1_calls", 0) or 0)
                 q1_projs = int(tm.get("projections_carved", q1_projs) or q1_projs)
                 mc = rs.get("moe_cache") or {}
-                if isinstance(mc, dict):
+                if isinstance(mc, dict) and mc:
                     moe_hits = int(mc.get("hits", 0) or 0)
-                    moe_host_hits = int(mc.get("host_hits", 0) or 0)
+                    moe_host_hits = int(mc.get("host_hits", 0) or 0) + int(mc.get("prefetch_hits", 0) or 0)
                     moe_misses = int(mc.get("misses", 0) or 0)
+                elif hasattr(engine, "expert_cache_stats"):
+                    ec_st = engine.expert_cache_stats() or {}
+                    if isinstance(ec_st, dict) and ec_st:
+                        moe_hits = int(ec_st.get("hits", 0) or 0)
+                        moe_host_hits = int(ec_st.get("host_hits", 0) or 0) + int(ec_st.get("prefetch_hits", 0) or 0)
+                        moe_misses = int(ec_st.get("misses", 0) or 0)
         except Exception:
             pass
 
@@ -368,9 +432,11 @@ class LiveTelemetryBeacon:
                     "phase": "DONE",
                     "tokens": gen_toks,
                     "tok_s": round(tok_s, 2),
-                    "avg_tok_s": round(tok_s, 2),
+                    "avg_tok_s": round(avg_rate, 2),
+                    "engine_avg_tok_s": round(tok_s, 2),
+                    "avg_basis": "stream" if stream_avg > 0.0 else "engine",
                     "peak_tok_s": round(self._peak_tok_s, 2),
-                    "ttft_ms": round(float(metrics.get("prefill_ms", 0.0) or 0.0), 1),
+                    "ttft_ms": round(float(self._state.get("ttft_ms") or metrics.get("prefill_ms", 0.0) or 0.0), 1),
                     "prefill_ms": round(float(metrics.get("prefill_ms", 0.0) or 0.0), 1),
                     "decode_s": round(float(metrics.get("decode_s", 0.0) or 0.0), 3),
                     "peak_vram_mib": round(float(metrics.get("peak_vram_mib", 0.0) or 0.0), 1),
@@ -395,6 +461,7 @@ class LiveTelemetryBeacon:
                     "thinking_preview": thinking_text[-4000:],
                 }
             )
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._flush_once()
 
@@ -403,6 +470,7 @@ class LiveTelemetryBeacon:
             return
         with self._lock:
             self._state.update({"active": False, "phase": "READY", "tok_s": 0.0})
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._flush_once()
 
@@ -413,6 +481,7 @@ class LiveTelemetryBeacon:
             self._state["active"] = False
             if self._state.get("phase") in ("PREFILL", "GENERATING", "THINKING", "READY", "LOADING"):
                 self._state["phase"] = "DONE"
+            self._state["updated_ts"] = time.time()
             self._dirty = True
         self._stop = True
         self._event.set()

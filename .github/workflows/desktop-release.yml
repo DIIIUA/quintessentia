@@ -1,0 +1,65 @@
+name: Desktop installers
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths: ['desktop/**', '.github/workflows/desktop-release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            bundles: nsis,msi
+          - platform: ubuntu-22.04
+            bundles: deb,appimage,rpm
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils libssl-dev
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci --no-audit
+      - name: Frontend contracts
+        working-directory: desktop
+        run: npm test
+      - name: Build frontend
+        working-directory: desktop
+        run: npm run build
+      - name: Native contracts
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib -j 2
+      - name: Build installers
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: Quintessentia v__VERSION__
+          releaseBody: 'Windows and Linux desktop installers. See the release notes and MODEL_SUPPORT.md for measured support and engine setup.'
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: false
+          uploadWorkflowArtifacts: true
+          args: --bundles ${{ matrix.bundles }}

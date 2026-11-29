@@ -14,8 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CUDA_VISIBLE_DEVICES: "-1"
+      CUDA_VISIBLE_DEVICES: ""
+      PYTORCH_NVML_BASED_CUDA_CHECK: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
       HF_HUB_OFFLINE: "1"
+      QUINTESSENTIA_TOKEN_LEDGER_DIR: "${{ runner.temp }}/quintessentia-sessions"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,9 +29,9 @@ jobs:
           python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install accelerate==1.15.0 transformers==5.22.2 safetensors==0.8.0 huggingface-hub==2.4.0 psutil==7.2.2 pytest==9.2.0 numpy==2.5.4
       - name: Check source syntax
-        run: python -m compileall -q quintessentia_cli src tests quintessentia.py
+        run: python -B -m compileall -q quintessentia_cli src tests quintessentia.py
       - name: CLI smoke check
-        run: python quintessentia.py --help
+        run: python -B quintessentia.py --help
       - name: Run CPU tests
         # GPU and local-model tests skip on this runner; this is not a GPU or performance certification.
-        run: python -m pytest tests -q
+        run: python -B -m pytest tests -p no:cacheprovider -q

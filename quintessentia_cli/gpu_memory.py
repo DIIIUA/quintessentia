@@ -7,9 +7,22 @@ that CUDA_VISIBLE_DEVICES can remap. NVML remains optional for CPU installations
 import ctypes
 import os
 from pathlib import Path
+import sys
 import threading
 
 _LOCK = threading.Lock()
+_WARNED_NVML_KEYS: set[str] = set()
+
+
+def _warn_nvml_once(key: str, message: str) -> None:
+    with _LOCK:
+        if key in _WARNED_NVML_KEYS or len(_WARNED_NVML_KEYS) >= 16:
+            return
+        _WARNED_NVML_KEYS.add(key)
+    try:
+        print(f"[gpu_memory] WARNING: {message}", file=sys.stderr)
+    except OSError:
+        pass
 
 
 class _Memory(ctypes.Structure):
@@ -82,54 +95,108 @@ class PhysicalVRAMMonitor:
         self._get_utilization = None
         self.nvml_available = False
         self.gpu_uuid = None
+        self.nvml_unavailable_reason = None
+        self.last_nvml_error = None
+        self._util_unavailable_reason = None
 
         if self.device.type != "cuda" or not torch.cuda.is_available():
+            self.nvml_unavailable_reason = "cuda_unavailable"
             return
 
-        uuid_obj = getattr(torch.cuda.get_device_properties(self.device), "uuid", None)
-        if uuid_obj is not None:
-            uuid_str = str(uuid_obj)
-            if not uuid_str.startswith("GPU-"):
-                uuid_str = f"GPU-{uuid_str}"
-            self.gpu_uuid = uuid_str
-            opened = self._try_open_nvml_by_uuid(uuid_str)
-            if opened is not None:
-                self._lib, self._handle, self._get_memory, self._get_utilization = opened
-                self.nvml_available = True
+        try:
+            dev_cnt = int(torch.cuda.device_count() or 0)
+        except (AssertionError, RuntimeError, AttributeError):
+            dev_cnt = 0
+        dev_idx = 0 if self.device.index is None else int(self.device.index)
+        if dev_cnt > 0 and (dev_idx < 0 or dev_idx >= dev_cnt):
+            self.nvml_unavailable_reason = f"cuda_device_index_out_of_range:{dev_idx}/{dev_cnt}"
+            _warn_nvml_once("device_idx", self.nvml_unavailable_reason)
+            return
+
+        try:
+            props = torch.cuda.get_device_properties(self.device)
+        except (AssertionError, RuntimeError, OSError, AttributeError) as exc:
+            self.nvml_unavailable_reason = f"cuda_device_properties_failed: {exc}"
+            self.last_nvml_error = self.nvml_unavailable_reason
+            _warn_nvml_once("props", self.nvml_unavailable_reason)
+            return
+
+        uuid_obj = getattr(props, "uuid", None)
+        if uuid_obj is None:
+            self.nvml_unavailable_reason = "cuda_uuid_missing"
+            return
+        uuid_str = str(uuid_obj)
+        if not uuid_str.startswith("GPU-"):
+            uuid_str = f"GPU-{uuid_str}"
+        self.gpu_uuid = uuid_str
+        cls_hook = type(self)._try_open_nvml_by_uuid
+        if cls_hook is getattr(PhysicalVRAMMonitor, "_ORIG_TRY_OPEN", None):
+            opened, reason = self._try_open_nvml_by_uuid_diag(uuid_str)
+        else:
+            raw_opened = cls_hook(uuid_str)
+            reason = None if raw_opened is not None else "nvml_open_failed"
+            if raw_opened is None:
+                opened = None
+            elif len(raw_opened) == 4:
+                opened = (*raw_opened, None)
+            else:
+                opened = tuple(raw_opened[:5])
+        if opened is not None:
+            self._lib, self._handle, self._get_memory, self._get_utilization, self._util_unavailable_reason = opened
+            self.nvml_available = True
+        else:
+            self.nvml_unavailable_reason = reason or "nvml_open_failed"
+            self.last_nvml_error = self.nvml_unavailable_reason
+            _warn_nvml_once("open", f"NVML disabled ({self.nvml_unavailable_reason}); using CUDA fallback")
 
     @staticmethod
     def _try_open_nvml_by_uuid(uuid_str):
+        opened, _reason = PhysicalVRAMMonitor._try_open_nvml_by_uuid_diag(uuid_str)
+        if opened is None:
+            return None
+        return opened[:4]
+
+    @staticmethod
+    def _try_open_nvml_by_uuid_diag(uuid_str):
         try:
             lib = _load_nvml_library()
-            if lib.nvmlInit_v2() != 0:
-                return None
+            rc_init = lib.nvmlInit_v2()
+            if rc_init != 0:
+                return None, f"nvmlInit_v2 returned status {rc_init}"
             handle = ctypes.c_void_p()
             get_handle = lib.nvmlDeviceGetHandleByUUID
             get_handle.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
             get_handle.restype = ctypes.c_int
             # Try exact UUID string and stripped variant (NVIDIA drivers accept "GPU-<uuid>")
             ok = False
+            last_rc = None
             for candidate in (uuid_str, uuid_str.removeprefix("GPU-")):
-                if get_handle(candidate.encode("ascii"), ctypes.byref(handle)) == 0:
+                last_rc = get_handle(candidate.encode("ascii"), ctypes.byref(handle))
+                if last_rc == 0:
                     ok = True
                     break
             if not ok:
-                lib.nvmlShutdown()
-                return None
+                try:
+                    lib.nvmlShutdown()
+                except (OSError, AttributeError, ctypes.ArgumentError):
+                    pass
+                return None, f"nvmlDeviceGetHandleByUUID returned status {last_rc}"
             get_memory = lib.nvmlDeviceGetMemoryInfo
             get_memory.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Memory)]
             get_memory.restype = ctypes.c_int
             get_utilization = None
+            util_reason = None
             try:
                 fn = lib.nvmlDeviceGetUtilizationRates
                 fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Utilization)]
                 fn.restype = ctypes.c_int
                 get_utilization = fn
-            except AttributeError:
+            except AttributeError as exc:
                 get_utilization = None
-            return lib, handle, get_memory, get_utilization
-        except (OSError, AttributeError, UnicodeError):
-            return None
+                util_reason = f"nvmlDeviceGetUtilizationRates unavailable: {exc}"
+            return (lib, handle, get_memory, get_utilization, util_reason), None
+        except (OSError, AttributeError, UnicodeError, ctypes.ArgumentError) as exc:
+            return None, str(exc)
 
     def query(self):
         """Return `(free_bytes, total_bytes, source)` where source is 'nvml' or 'cuda'."""
@@ -140,12 +207,22 @@ class PhysicalVRAMMonitor:
         with self._lock:
             if self.nvml_available and self._lib is not None and self._get_memory is not None:
                 mem = _Memory()
-                if self._get_memory(self._handle, ctypes.byref(mem)) == 0:
+                rc = self._get_memory(self._handle, ctypes.byref(mem))
+                if rc == 0:
                     free_b, total_b = int(mem.free), int(mem.total)
                     if total_b > 0 and 0 <= free_b <= total_b:
                         return free_b, total_b, "nvml"
-        fb, tb = torch.cuda.mem_get_info(self.device)
-        return int(fb), int(tb), "cuda"
+                    self.last_nvml_error = f"invalid NVML memory counters free={free_b} total={total_b}"
+                else:
+                    self.last_nvml_error = f"nvmlDeviceGetMemoryInfo returned status {rc}"
+                _warn_nvml_once("query_mem", self.last_nvml_error)
+        try:
+            fb, tb = torch.cuda.mem_get_info(self.device)
+            return int(fb), int(tb), "cuda"
+        except (AssertionError, RuntimeError, OSError) as exc:
+            self.last_nvml_error = f"torch.cuda.mem_get_info failed: {exc}"
+            _warn_nvml_once("cuda_mem_info", self.last_nvml_error)
+            return 0, 0, "unavailable"
 
     def query_utilization(self):
         """Return `(gpu_util_pct, mem_util_pct, source)` in [0, 100] via NVML or `(None, None, 'unavailable')`."""
@@ -154,19 +231,26 @@ class PhysicalVRAMMonitor:
         with self._lock:
             if self.nvml_available and self._lib is not None and self._get_utilization is not None:
                 util = _Utilization()
-                if self._get_utilization(self._handle, ctypes.byref(util)) == 0:
+                rc = self._get_utilization(self._handle, ctypes.byref(util))
+                if rc == 0:
                     g = max(0, min(100, int(util.gpu)))
                     m = max(0, min(100, int(util.memory)))
                     return float(g), float(m), "nvml"
+                self.last_nvml_error = f"nvmlDeviceGetUtilizationRates returned status {rc}"
+                _warn_nvml_once("query_util", self.last_nvml_error)
         return None, None, "unavailable"
 
     def close(self):
         with self._lock:
             if self.nvml_available and self._lib is not None:
                 try:
-                    self._lib.nvmlShutdown()
-                except Exception:
-                    pass
+                    rc = self._lib.nvmlShutdown()
+                    if rc != 0:
+                        self.last_nvml_error = f"nvmlShutdown returned status {rc}"
+                        _warn_nvml_once("shutdown", self.last_nvml_error)
+                except (OSError, AttributeError, RuntimeError, ctypes.ArgumentError) as exc:
+                    self.last_nvml_error = f"nvmlShutdown raised {exc}"
+                    _warn_nvml_once("shutdown", self.last_nvml_error)
             self._lib = None
             self._handle = None
             self._get_memory = None
@@ -174,9 +258,24 @@ class PhysicalVRAMMonitor:
             self.nvml_available = False
 
 
+PhysicalVRAMMonitor._ORIG_TRY_OPEN = PhysicalVRAMMonitor._try_open_nvml_by_uuid
+
+
 def measure_gpu_memory(device=None):
     import torch
-    free, total = (int(n) for n in torch.cuda.mem_get_info(device))
+    try:
+        free, total = (int(n) for n in torch.cuda.mem_get_info(device))
+    except (AssertionError, RuntimeError, OSError) as exc:
+        msg = f"torch.cuda.mem_get_info failed: {exc}"
+        _warn_nvml_once("measure_cuda", msg)
+        return dict(
+            cuda_free_bytes=0,
+            cuda_total_bytes=0,
+            free_bytes=0,
+            total_bytes=0,
+            source="unavailable",
+            physical_counter_unavailable=msg,
+        )
     result = dict(cuda_free_bytes=free, cuda_total_bytes=total,
                   free_bytes=free, total_bytes=total, source="cuda_only")
     try:
@@ -189,6 +288,7 @@ def measure_gpu_memory(device=None):
         result.update(physical_free_bytes=physical_free, physical_total_bytes=physical_total,
                       free_bytes=min(free, physical_free), total_bytes=min(total, physical_total),
                       source="cuda_nvml_min")
-    except (OSError, AttributeError, UnicodeError) as exc:
+    except (OSError, AttributeError, UnicodeError, RuntimeError, AssertionError, ctypes.ArgumentError) as exc:
         result["physical_counter_unavailable"] = str(exc)
+        _warn_nvml_once("measure_nvml", f"measure_gpu_memory NVML unavailable: {exc}")
     return result

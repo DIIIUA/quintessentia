@@ -1,18 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-button Quintessentia CLI launcher (POSIX / WSL 2 ext4)
-SOURCE_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
+# One-button Quintessentia CLI launcher (POSIX / Linux / WSL 2)
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
+export PYTHONUTF8="${PYTHONUTF8:-1}"
+
+SOURCE_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED_PATH="$(readlink -f "$SOURCE_PATH" 2>/dev/null || printf '%s' "$SOURCE_PATH")"
+else
+    RESOLVED_PATH="$SOURCE_PATH"
+fi
+SCRIPT_DIR="$(cd "$(dirname "$RESOLVED_PATH")" && pwd)"
+REPO_DIR="${QUINTESSENTIA_DIR:-$SCRIPT_DIR}"
 
 if [[ -n "${QUINTESSENTIA_PYTHON:-}" && -x "${QUINTESSENTIA_PYTHON}" ]]; then
     PY="${QUINTESSENTIA_PYTHON}"
+elif [[ -n "${QUINTESSENTIA_VENV:-}" && -x "${QUINTESSENTIA_VENV}/bin/python" ]]; then
+    PY="${QUINTESSENTIA_VENV}/bin/python"
+elif [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+    PY="${VIRTUAL_ENV}/bin/python"
+elif [[ -x "${REPO_DIR}/.venv/bin/python" ]]; then
+    PY="${REPO_DIR}/.venv/bin/python"
+elif [[ -x "${REPO_DIR}/ai_venv/bin/python" ]]; then
+    PY="${REPO_DIR}/ai_venv/bin/python"
 elif [[ -x "${HOME}/ai_venv/bin/python" ]]; then
     PY="${HOME}/ai_venv/bin/python"
-elif [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
-    PY="${SCRIPT_DIR}/.venv/bin/python"
 else
     PY="$(command -v python3 || command -v python)"
 fi
 
-exec "$PY" "$SCRIPT_DIR/quintessentia.py" "$@"
+exec "$PY" "$REPO_DIR/quintessentia.py" "$@"

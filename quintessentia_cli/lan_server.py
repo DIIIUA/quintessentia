@@ -27,6 +27,7 @@ import ipaddress
 import json
 import logging
 import logging.handlers
+import math
 import os
 from pathlib import Path
 import select
@@ -142,8 +143,13 @@ class UDPLANBeacon:
     def start(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("0.0.0.0", self.beacon_port))
+        if self.beacon_port == 0:
+            self.beacon_port = int(sock.getsockname()[1])
         sock.settimeout(0.5)
         self._sock = sock
         self._thread = threading.Thread(target=self._loop, name="quintessentia-lan-beacon", daemon=True)
@@ -327,7 +333,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand"><span class="dot"></span> Quintessentia LAN Node <button class="lang-btn" id="langBtn" title="Switch language / Сменить язык">EN / RU</button></div>
+  <div class="brand"><span class="dot"></span> Quintessentia LAN Node <button class="lang-btn" id="langBtn" title="Switch language / Сменить язык">EN / RU</button><button class="lang-btn" id="keyBtn" title="Set Bearer API Key">Key</button></div>
   <div class="badges" id="badges">Loading node passport...</div>
 </header>
 <main id="chat"></main>
@@ -345,7 +351,23 @@ const sendBtn = document.getElementById('sendBtn');
 const badges = document.getElementById('badges');
 const thinkChk = document.getElementById('thinkChk');
 const langBtn = document.getElementById('langBtn');
+const keyBtn = document.getElementById('keyBtn');
 let historyMsgs = [];
+let apiKeyVal = '';
+try { apiKeyVal = localStorage.getItem('quint_api_key') || ''; } catch (e) {}
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (apiKeyVal) h['Authorization'] = 'Bearer ' + apiKeyVal;
+  return h;
+}
+keyBtn.onclick = () => {
+  const v = prompt('API Key (Bearer token):', apiKeyVal);
+  if (v !== null) {
+    apiKeyVal = v.trim();
+    try { localStorage.setItem('quint_api_key', apiKeyVal); } catch (e) {}
+    refreshInfo();
+  }
+};
 
 const I18N = {
   en: {
@@ -390,7 +412,7 @@ async function setLiveK(k) {
   try {
     const r = await fetch('/api/q1', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: authHeaders({'Content-Type': 'application/json'}),
       body: JSON.stringify({q1_planes: k})
     });
     if (r.ok) await refreshInfo();
@@ -400,7 +422,11 @@ async function setLiveK(k) {
 let serverLangApplied = false;
 async function refreshInfo() {
   try {
-    const r = await fetch('/api/info');
+    const r = await fetch('/api/info', {headers: authHeaders()});
+    if (r.status === 401) {
+      badges.innerHTML = '<span class="badge">Auth required — click Key to unlock</span>';
+      return;
+    }
     const d = await r.json();
     if (!serverLangApplied && !localStorage.getItem('quint_lang') && (d.language === 'en' || d.language === 'ru')) {
       serverLangApplied = true;
@@ -447,7 +473,7 @@ sendBtn.onclick = () => { if (activeCtrl) stopGeneration(); else sendPrompt(); }
 
 function stopGeneration() {
   if (activeCtrl) activeCtrl.abort();
-  fetch('/v1/chat/stop', {method: 'POST'}).catch(() => {});
+  fetch('/v1/chat/stop', {method: 'POST', headers: authHeaders()}).catch(() => {});
 }
 
 async function sendPrompt() {
@@ -488,7 +514,7 @@ async function sendPrompt() {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST',
       signal: activeCtrl.signal,
-      headers: {'Content-Type': 'application/json'},
+      headers: authHeaders({'Content-Type': 'application/json'}),
       body: JSON.stringify({
         messages: historyMsgs,
         stream: true,
@@ -633,6 +659,14 @@ class GenerationTicket:
         self.request_id = request_id
         self.cancel_event = threading.Event()
         self.cancel_reason = ""
+        self.started_at = 0.0
+        self.client = ""
+        self.client_id = ""
+        self.tokens = 0
+        self.phase = "PREFILL"
+        self.first_token_at = 0.0
+        self.first_token_count = 0
+        self.tok_s = 0.0
 
     def cancel(self, reason: str) -> None:
         if not self.cancel_event.is_set():
@@ -654,15 +688,16 @@ class ServerGenerationCoordinator:
         self._gpu_lock = threading.Lock()
         self._seq = 0
         self._active: GenerationTicket | None = None
+        self._last: GenerationTicket | None = None
         self._waiting: dict[int, GenerationTicket] = {}
         self.preemptions = 0
         self.completed = 0
 
-    def new_ticket(self, request_id: str) -> GenerationTicket:
+    def new_ticket(self, request_id: str, *, allow_preempt: bool = True) -> GenerationTicket:
         with self._state_lock:
             self._seq += 1
             ticket = GenerationTicket(self._seq, request_id)
-            if self.preempt:
+            if self.preempt and allow_preempt:
                 for other in [self._active, *self._waiting.values()]:
                     if other is not None and not other.cancel_event.is_set():
                         other.cancel(f"preempted by newer request {request_id}")
@@ -687,10 +722,12 @@ class ServerGenerationCoordinator:
                 raise GenerationCancelled("queue", ticket.cancel_reason)
             with self._state_lock:
                 self._active = ticket
+                ticket.started_at = time.time()
             yield ticket
         finally:
             with self._state_lock:
                 if self._active is ticket:
+                    self._last = ticket
                     self._active = None
                 self.completed += 1
             self._gpu_lock.release()
@@ -702,8 +739,16 @@ class ServerGenerationCoordinator:
             t.cancel(reason)
         return bool(targets)
 
+    def wait_idle(self, timeout_s: float = 3.0) -> bool:
+        """Waits until any active GPU generation exits its cleanup block."""
+        acquired = self._gpu_lock.acquire(timeout=max(0.0, float(timeout_s)))
+        if acquired:
+            self._gpu_lock.release()
+        return acquired
+
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
+            latest = self._active or self._last
             return {
                 "busy": self._active is not None,
                 "active_request": self._active.request_id if self._active else None,
@@ -711,7 +756,33 @@ class ServerGenerationCoordinator:
                 "preemptions": self.preemptions,
                 "finished": self.completed,
                 "preempt_mode": self.preempt,
+                "tokens": self._active.tokens if self._active else 0,
+                "phase": self._active.phase if self._active else "READY",
+                "tok_s": self._active.tok_s if self._active else 0.0,
+                "started_at": self._active.started_at if self._active else None,
+                "client": self._active.client if self._active else None,
+                "latest_request": latest.request_id if latest else None,
+                "client_id": latest.client_id if latest else None,
+                "sequence": latest.seq if latest else 0,
+                "latest_tokens": latest.tokens if latest else 0,
+                "latest_started_at": latest.started_at if latest else None,
             }
+
+    def update_live(self, ticket: GenerationTicket, event: dict[str, Any]) -> None:
+        with self._state_lock:
+            if self._active is not ticket:
+                return
+            count = event.get("tokens")
+            if event.get("type") == "done":
+                count = (event.get("metrics") or {}).get("generated_tokens", ticket.tokens)
+            if count is not None:
+                ticket.tokens = max(ticket.tokens, int(count))
+            if ticket.tokens and not ticket.first_token_at:
+                ticket.first_token_at = time.monotonic()
+                ticket.first_token_count = ticket.tokens
+            elapsed = time.monotonic() - ticket.first_token_at if ticket.first_token_at else 0.0
+            ticket.tok_s = (ticket.tokens - ticket.first_token_count) / elapsed if elapsed > 0 else 0.0
+            ticket.phase = "DONE" if event.get("type") == "done" else ("THINKING" if event.get("phase") == "thinking" else "GENERATING")
 
 
 class RequestError(Exception):
@@ -738,6 +809,7 @@ class QuintessentiaLANServer:
         log_file: str | Path | None = DEFAULT_LOG_FILE,
         preempt: bool = True,
         body_timeout_s: float = 30.0,
+        advertise_host: str | None = None,
     ):
         self.engine = engine
         self.host = host
@@ -753,15 +825,59 @@ class QuintessentiaLANServer:
         self.coordinator = ServerGenerationCoordinator(preempt=preempt)
         self.hostname = socket.gethostname()
         self.lan_ip, self.all_lan_ips = detect_lan_ips()
+        advertised = str(advertise_host if advertise_host is not None else os.environ.get("QUINTESSENTIA_ADVERTISE_HOST", "")).strip()
+        if advertised:
+            ip = ipaddress.IPv4Address(advertised)
+            if ip.is_unspecified or ip.is_multicast:
+                raise ValueError("advertise_host must be a reachable unicast IPv4 address")
+            self.lan_ip = str(ip)
+            self.all_lan_ips = [self.lan_ip] + [v for v in self.all_lan_ips if v != self.lan_ip]
+        self._gpu = None
+        self._gpu_ts = float("-inf")
+        self._gpu_cache: dict[str, Any] = {}
+        self._gpu_lock = threading.Lock()
         self.started_at = int(time.time())
         self._shutdown = threading.Event()
         self._httpd: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
         self.beacon: UDPLANBeacon | None = None
 
-    def passport(self) -> dict[str, Any]:
+    def gpu_sample(self) -> dict[str, Any]:
+        """Lazy, shared NVML reader; never imports HUD or starts subprocesses."""
+        with self._gpu_lock:
+            now = time.monotonic()
+            if now - self._gpu_ts >= 0.5:
+                try:
+                    if self._gpu is None:
+                        from .gpu_probe import DirectNVMLReader
+                        self._gpu = DirectNVMLReader()
+                    self._gpu_cache = self._gpu.poll() if self._gpu.ok else {}
+                except Exception:
+                    self._gpu_cache = {}
+                self._gpu_ts = time.monotonic()
+            return dict(self._gpu_cache)
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        generation = self.coordinator.snapshot()
+        beacon = getattr(self.engine, "_hud_beacon", None)
+        state = beacon.snapshot() if beacon is not None and callable(getattr(beacon, "snapshot", None)) else {}
+        state.update(port=self.http_port)
+        if generation["latest_request"]:
+            state.update(request_id=generation["latest_request"], client_id=generation["client_id"],
+                         turn=generation["sequence"], pid=os.getpid(),
+                         updated_ts=time.time())
+            if not generation["busy"]:
+                state.update(active=False, phase="DONE", tokens=generation["latest_tokens"],
+                             started_at=generation["latest_started_at"], warmup=False)
+        if generation["busy"]:
+            state.update(active=True, tokens=generation["tokens"], phase=generation["phase"],
+                         tok_s=generation["tok_s"], started_at=generation["started_at"],
+                         client=generation["client"], request_id=generation["active_request"], warmup=False)
+        return state
+
+    def passport(self, *, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         from . import __version__
-        st = self.engine.status_snapshot()
+        st = snapshot if snapshot is not None else self.engine.status_snapshot()
         return {
             "service": "quintessentia",
             "product": "Quintessentia",
@@ -774,16 +890,16 @@ class QuintessentiaLANServer:
             "local_web_url": f"http://127.0.0.1:{self.http_port}",
             "lan_web_url": f"http://{self.lan_ip}:{self.http_port}",
             "openai_base_url": f"http://{self.lan_ip}:{self.http_port}/v1",
-            "model_id": st["model_id"],
+            "model_id": st.get("model_id", ""),
             "backend": st.get("backend"),
             "weight_format": st.get("weight_format"),
             "q1_planes": st.get("q1_planes"),
             "q1_planes_loaded": st.get("q1_planes_loaded"),
             "cube_root_bits": st.get("cube_root_bits"),
             "rssf_balance_enabled": st.get("rssf_balance_enabled", True),
-            "gpu_name": st["gpu_name"],
-            "vram_mode": st["vram_mode"],
-            "mtp_enabled": st["mtp_enabled"],
+            "gpu_name": st.get("gpu_name", "NONE"),
+            "vram_mode": st.get("vram_mode", "normal"),
+            "mtp_enabled": st.get("mtp_enabled", False),
             "api_key": self.api_key if not self.require_auth else "***protected***",
             "require_auth": self.require_auth,
             "auth_required": self.require_auth,
@@ -797,7 +913,8 @@ class QuintessentiaLANServer:
         return limits
 
     def full_passport_for_console(self) -> dict[str, Any]:
-        p = self.passport()
+        st = self.engine.status_snapshot()
+        p = self.passport(snapshot=st)
         p["api_key"] = self.api_key
         p["limits"] = self.runtime_limits()
         cal = getattr(self.engine, "calibration", None)
@@ -820,7 +937,7 @@ class QuintessentiaLANServer:
 
             def _send_cors(self) -> None:
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Quintessentia-Client")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
             def _send_json(self, obj: dict[str, Any], status: int = HTTPStatus.OK, close: bool = False) -> None:
@@ -841,12 +958,15 @@ class QuintessentiaLANServer:
             def _send_error(self, status: int, message: str, err_type: str = "invalid_request_error", close: bool = False) -> None:
                 self._send_json({"error": {"message": message, "type": err_type}}, status, close=close)
 
-            def _check_auth(self) -> bool:
+            def _is_authorized(self) -> bool:
                 if not srv.require_auth:
                     return True
                 auth = self.headers.get("Authorization", "")
                 expected = f"Bearer {srv.api_key}".encode("utf-8")
-                if hmac.compare_digest(auth.encode("utf-8", errors="replace"), expected):
+                return hmac.compare_digest(auth.encode("utf-8", errors="replace"), expected)
+
+            def _check_auth(self) -> bool:
+                if self._is_authorized():
                     return True
                 self._send_error(HTTPStatus.UNAUTHORIZED, "Invalid Bearer API key", "auth_error", close=True)
                 return False
@@ -893,42 +1013,97 @@ class QuintessentiaLANServer:
                 self.end_headers()
 
             def do_GET(self) -> None:
-                path = self.path.split("?", 1)[0]
-                if path in ("/", "/index.html"):
-                    raw = WEB_UI_HTML.encode("utf-8")
-                    self.send_response(HTTPStatus.OK)
-                    self._send_cors()
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
-
-                if path in ("/health", "/api/info"):
-                    info = srv.passport()
-                    info["language"] = get_lang()
-                    info["engine"] = srv.engine.status_snapshot()
-                    info["generation"] = srv.coordinator.snapshot()
-                    info["limits"] = srv.runtime_limits()
-                    info["capabilities"] = {"tool_calling": True, "reasoning": True, "streaming": True}
-                    info["max_request_bytes"] = srv.max_request_bytes
-                    if srv.beacon is not None:
-                        info["beacon_stats"] = {
-                            "packets_sent": srv.beacon.packets_sent,
-                            "discoveries_answered": srv.beacon.discoveries_answered,
-                        }
-                    self._send_json(info)
-                    return
-
-                if path in ("/v1/models", "/api/v0/models"):
-                    if not self._check_auth():
+                try:
+                    path = self.path.split("?", 1)[0]
+                    if path in ("/", "/index.html"):
+                        raw = WEB_UI_HTML.encode("utf-8")
+                        self.send_response(HTTPStatus.OK)
+                        self._send_cors()
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
                         return
-                    lim = srv.runtime_limits()
-                    eff_ctx = lim["effective_context_length"]
-                    native_ctx = lim["native_context_length"]
-                    max_out = lim["max_output_tokens"]
-                    max_in = lim["max_input_tokens"]
-                    if path == "/api/v0/models":
+
+                    if path == "/api/info":
+                        if not self._check_auth():
+                            return
+                        st = srv.engine.status_snapshot()
+                        info = srv.passport(snapshot=st)
+                        info["language"] = get_lang()
+                        info["engine"] = st
+                        info["generation"] = srv.coordinator.snapshot()
+                        info["telemetry"] = srv.telemetry_snapshot()
+                        info["limits"] = srv.runtime_limits()
+                        info["gpu"] = srv.gpu_sample()
+                        info["calibration"] = getattr(srv.engine, "calibration", None)
+                        info["capabilities"] = {"tool_calling": True, "reasoning": True, "streaming": True}
+                        info["max_request_bytes"] = srv.max_request_bytes
+                        if srv.beacon is not None:
+                            info["beacon_stats"] = {
+                                "packets_sent": srv.beacon.packets_sent,
+                                "discoveries_answered": srv.beacon.discoveries_answered,
+                            }
+                        self._send_json(info)
+                        return
+
+                    if path == "/health":
+                        if srv.require_auth and not self._is_authorized():
+                            self._send_json({"status": "ok", "service": "quintessentia", "auth_required": True})
+                            return
+                        st = srv.engine.status_snapshot()
+                        info = srv.passport(snapshot=st)
+                        info["status"] = "ok"
+                        info["language"] = get_lang()
+                        info["engine"] = st
+                        info["generation"] = srv.coordinator.snapshot()
+                        info["telemetry"] = srv.telemetry_snapshot()
+                        info["limits"] = srv.runtime_limits()
+                        info["gpu"] = srv.gpu_sample()
+                        info["calibration"] = getattr(srv.engine, "calibration", None)
+                        info["capabilities"] = {"tool_calling": True, "reasoning": True, "streaming": True}
+                        info["max_request_bytes"] = srv.max_request_bytes
+                        if srv.beacon is not None:
+                            info["beacon_stats"] = {
+                                "packets_sent": srv.beacon.packets_sent,
+                                "discoveries_answered": srv.beacon.discoveries_answered,
+                            }
+                        self._send_json(info)
+                        return
+
+                    if path in ("/v1/models", "/api/v0/models"):
+                        if not self._check_auth():
+                            return
+                        lim = srv.runtime_limits()
+                        eff_ctx = lim["effective_context_length"]
+                        native_ctx = lim["native_context_length"]
+                        max_out = lim["max_output_tokens"]
+                        max_in = lim["max_input_tokens"]
+                        if path == "/api/v0/models":
+                            self._send_json(
+                                {
+                                    "object": "list",
+                                    "data": [
+                                        {
+                                            "id": srv.engine.model_id,
+                                            "object": "model",
+                                            "type": "llm",
+                                            "state": "loaded",
+                                            "max_context_length": eff_ctx,
+                                            "loaded_context_length": eff_ctx,
+                                            "context_length": eff_ctx,
+                                            "native_context_length": native_ctx,
+                                            "max_output_tokens": max_out,
+                                            "max_input_tokens": max_in,
+                                            "prefill_chunk_tokens": lim["prefill_chunk_tokens"],
+                                            "context_limit_source": lim["context_limit_source"],
+                                            "context_limit_enforced": False,
+                                            "capabilities": ["tool_use", "reasoning"],
+                                        }
+                                    ],
+                                }
+                            )
+                            return
                         self._send_json(
                             {
                                 "object": "list",
@@ -936,216 +1111,248 @@ class QuintessentiaLANServer:
                                     {
                                         "id": srv.engine.model_id,
                                         "object": "model",
-                                        "type": "llm",
-                                        "state": "loaded",
+                                        "created": srv.started_at,
+                                        "owned_by": "quintessentia-lan",
+                                        "context_length": eff_ctx,
+                                        "max_model_len": eff_ctx,
                                         "max_context_length": eff_ctx,
                                         "loaded_context_length": eff_ctx,
-                                        "context_length": eff_ctx,
+                                        "context_window": eff_ctx,
+                                        "n_ctx": eff_ctx,
+                                        "num_ctx": eff_ctx,
                                         "native_context_length": native_ctx,
                                         "max_output_tokens": max_out,
+                                        "max_completion_tokens": max_out,
                                         "max_input_tokens": max_in,
+                                        "max_prompt_tokens": max_in,
                                         "prefill_chunk_tokens": lim["prefill_chunk_tokens"],
+                                        "kv_bytes_per_token": lim["kv_bytes_per_token"],
                                         "context_limit_source": lim["context_limit_source"],
                                         "context_limit_enforced": False,
-                                        "capabilities": ["tool_use", "reasoning"],
+                                        "capabilities": {
+                                            "tool_calling": True,
+                                            "reasoning": True,
+                                            "streaming": True,
+                                        },
                                     }
                                 ],
                             }
                         )
                         return
-                    self._send_json(
-                        {
-                            "object": "list",
-                            "data": [
+
+                    if path in ("/props", "/api/extra/true_max_context_length"):
+                        if not self._check_auth():
+                            return
+                        lim = srv.runtime_limits()
+                        eff_ctx = lim["effective_context_length"]
+                        native_ctx = lim["native_context_length"]
+                        max_out = lim["max_output_tokens"]
+                        max_in = lim["max_input_tokens"]
+                        if path == "/api/extra/true_max_context_length":
+                            self._send_json(
                                 {
-                                    "id": srv.engine.model_id,
-                                    "object": "model",
-                                    "created": srv.started_at,
-                                    "owned_by": "quintessentia-lan",
-                                    "context_length": eff_ctx,
-                                    "max_model_len": eff_ctx,
-                                    "max_context_length": eff_ctx,
-                                    "loaded_context_length": eff_ctx,
-                                    "context_window": eff_ctx,
-                                    "n_ctx": eff_ctx,
-                                    "num_ctx": eff_ctx,
+                                    "value": eff_ctx,
                                     "native_context_length": native_ctx,
                                     "max_output_tokens": max_out,
-                                    "max_completion_tokens": max_out,
                                     "max_input_tokens": max_in,
-                                    "max_prompt_tokens": max_in,
-                                    "prefill_chunk_tokens": lim["prefill_chunk_tokens"],
-                                    "kv_bytes_per_token": lim["kv_bytes_per_token"],
-                                    "context_limit_source": lim["context_limit_source"],
                                     "context_limit_enforced": False,
-                                    "capabilities": {
-                                        "tool_calling": True,
-                                        "reasoning": True,
-                                        "streaming": True,
-                                    },
                                 }
-                            ],
-                        }
-                    )
-                    return
-
-                if path in ("/props", "/api/extra/true_max_context_length"):
-                    if not self._check_auth():
-                        return
-                    lim = srv.runtime_limits()
-                    eff_ctx = lim["effective_context_length"]
-                    native_ctx = lim["native_context_length"]
-                    max_out = lim["max_output_tokens"]
-                    max_in = lim["max_input_tokens"]
-                    if path == "/api/extra/true_max_context_length":
+                            )
+                            return
                         self._send_json(
                             {
-                                "value": eff_ctx,
-                                "native_context_length": native_ctx,
+                                "n_ctx": eff_ctx,
                                 "max_output_tokens": max_out,
                                 "max_input_tokens": max_in,
+                                "prefill_chunk_tokens": lim["prefill_chunk_tokens"],
+                                "native_context_length": native_ctx,
                                 "context_limit_enforced": False,
+                                "default_generation_settings": {
+                                    "n_ctx": eff_ctx,
+                                    "n_predict": max_out,
+                                    "model": srv.engine.model_id,
+                                },
+                                "total_slots": 1,
                             }
                         )
                         return
-                    self._send_json(
-                        {
-                            "n_ctx": eff_ctx,
-                            "max_output_tokens": max_out,
-                            "max_input_tokens": max_in,
-                            "prefill_chunk_tokens": lim["prefill_chunk_tokens"],
-                            "native_context_length": native_ctx,
-                            "context_limit_enforced": False,
-                            "default_generation_settings": {
-                                "n_ctx": eff_ctx,
-                                "n_predict": max_out,
-                                "model": srv.engine.model_id,
-                            },
-                            "total_slots": 1,
-                        }
-                    )
-                    return
 
-                self._send_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint {path}", "not_found")
+                    self._send_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint {path}", "not_found")
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                except Exception as exc:
+                    srv.log.error("GET %s failed: %r\n%s", self.path, exc, traceback.format_exc())
+                    self._send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error", close=True)
 
             def do_POST(self) -> None:
-                path = self.path.split("?", 1)[0]
-                if path not in (
-                    "/v1/chat/completions",
-                    "/v1/chat/stop",
-                    "/api/stop",
-                    "/api/reset",
-                    "/api/compact",
-                    "/api/q1",
-                    "/api/show",
-                ):
-                    self._send_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint {path}", "not_found", close=True)
-                    return
-                if not self._check_auth():
-                    return
                 try:
-                    body = self._read_json_body()
-                except RequestError as exc:
-                    srv.log.warning("%s %s rejected: %s %s", self.address_string(), path, int(exc.status), exc.message)
-                    self._send_error(exc.status, exc.message, exc.err_type, close=True)
-                    return
-                except (TimeoutError, OSError) as exc:
-                    srv.log.warning("%s %s body read failed: %r", self.address_string(), path, exc)
-                    self.close_connection = True
-                    return
+                    path = self.path.split("?", 1)[0]
+                    if path not in (
+                        "/v1/chat/completions",
+                        "/v1/chat/stop",
+                        "/api/stop",
+                        "/api/reset",
+                        "/api/compact",
+                        "/api/q1",
+                        "/api/show",
+                    ):
+                        self._send_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint {path}", "not_found", close=True)
+                        return
+                    if not self._check_auth():
+                        return
+                    try:
+                        body = self._read_json_body()
+                    except RequestError as exc:
+                        srv.log.warning("%s %s rejected: %s %s", self.address_string(), path, int(exc.status), exc.message)
+                        self._send_error(exc.status, exc.message, exc.err_type, close=True)
+                        return
+                    except (TimeoutError, OSError) as exc:
+                        srv.log.warning("%s %s body read failed: %r", self.address_string(), path, exc)
+                        self.close_connection = True
+                        return
 
-                if path == "/api/show":
-                    lim = srv.runtime_limits()
-                    eff_ctx = lim["effective_context_length"]
-                    max_out = lim["max_output_tokens"]
-                    arch = lim.get("architecture") or "llm"
-                    params_lines = []
-                    if eff_ctx is not None:
-                        params_lines.append(f"num_ctx {eff_ctx}")
-                    if max_out is not None:
-                        params_lines.append(f"num_predict {max_out}")
-                    model_info: dict[str, Any] = {
-                        "general.architecture": arch,
-                        "general.context_length": eff_ctx,
-                        f"{arch}.context_length": eff_ctx,
-                        "quintessentia.native_context_length": lim["native_context_length"],
-                        "quintessentia.max_output_tokens": max_out,
-                        "quintessentia.max_input_tokens": lim["max_input_tokens"],
-                        "quintessentia.prefill_chunk_tokens": lim["prefill_chunk_tokens"],
-                    }
-                    self._send_json(
-                        {
-                            "modelfile": f"FROM {srv.engine.model_id}",
-                            "parameters": "\n".join(params_lines),
-                            "model_info": model_info,
-                            "capabilities": ["completion", "tools", "thinking"],
+                    if path == "/api/show":
+                        lim = srv.runtime_limits()
+                        eff_ctx = lim["effective_context_length"]
+                        max_out = lim["max_output_tokens"]
+                        arch = lim.get("architecture") or "llm"
+                        params_lines = []
+                        if eff_ctx is not None:
+                            params_lines.append(f"num_ctx {eff_ctx}")
+                        if max_out is not None:
+                            params_lines.append(f"num_predict {max_out}")
+                        model_info: dict[str, Any] = {
+                            "general.architecture": arch,
+                            "general.context_length": eff_ctx,
+                            f"{arch}.context_length": eff_ctx,
+                            "quintessentia.native_context_length": lim["native_context_length"],
+                            "quintessentia.max_output_tokens": max_out,
+                            "quintessentia.max_input_tokens": lim["max_input_tokens"],
+                            "quintessentia.prefill_chunk_tokens": lim["prefill_chunk_tokens"],
                         }
-                    )
-                    return
-
-                if path in ("/v1/chat/stop", "/api/stop"):
-                    stopped = srv.coordinator.stop_current("stop request from client")
-                    srv.log.info("stop request from %s: stopped=%s", self.address_string(), stopped)
-                    self._send_json({"ok": True, "stopped": stopped})
-                    return
-
-                if path == "/api/reset":
-                    ticket = srv.coordinator.new_ticket("reset")
-                    try:
-                        with srv.coordinator.gpu(ticket):
-                            srv.engine.reset_session()
-                    except GenerationCancelled:
-                        pass
-                    self._send_json({"ok": True})
-                    return
-
-                if path == "/api/compact":
-                    summary = str(body.get("summary") or "").strip()
-                    if not summary:
-                        self._send_error(HTTPStatus.BAD_REQUEST, "`summary` must be a non-empty string")
+                        self._send_json(
+                            {
+                                "modelfile": f"FROM {srv.engine.model_id}",
+                                "parameters": "\n".join(params_lines),
+                                "model_info": model_info,
+                                "capabilities": ["completion", "tools", "thinking"],
+                            }
+                        )
                         return
-                    keep_last = max(0, int(body.get("keep_last_turns", 1)))
-                    sys_prompt = body.get("system_prompt")
-                    max_tok = body.get("max_active_tokens")
-                    ticket = srv.coordinator.new_ticket("compact")
-                    try:
-                        with srv.coordinator.gpu(ticket):
-                            info = srv.engine.compact_session(
-                                summary,
-                                keep_last_turns=keep_last,
-                                system_prompt=(str(sys_prompt) if sys_prompt is not None else None),
-                                max_active_tokens=(int(max_tok) if max_tok is not None else None),
-                            )
-                    except GenerationCancelled:
-                        self._send_json({"ok": False, "cancelled": True})
-                        return
-                    srv.log.info(
-                        "compact from %s: epoch %s -> %s | tokens=%s -> %s",
-                        self.address_string(),
-                        info.get("closed_epoch"),
-                        info.get("new_epoch"),
-                        info.get("old_tokens"),
-                        info.get("new_tokens"),
-                    )
-                    self._send_json({"ok": True, **info})
-                    return
 
-                if path == "/api/q1":
-                    ticket = srv.coordinator.new_ticket("q1_switch")
-                    try:
-                        with srv.coordinator.gpu(ticket):
+                    if path in ("/v1/chat/stop", "/api/stop"):
+                        stopped = srv.coordinator.stop_current("stop request from client")
+                        srv.log.info("stop request from %s: stopped=%s", self.address_string(), stopped)
+                        self._send_json({"ok": True, "stopped": stopped})
+                        return
+
+                    if path == "/api/reset":
+                        ticket = srv.coordinator.new_ticket("reset")
+                        try:
+                            with srv.coordinator.gpu(ticket):
+                                srv.engine.reset_session()
+                        except GenerationCancelled:
+                            self._send_json({"ok": False, "cancelled": True}, status=499)
+                            return
+                        self._send_json({"ok": True})
+                        return
+
+                    if path == "/api/compact":
+                        summary = body.get("summary")
+                        if not isinstance(summary, str) or not summary.strip():
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`summary` must be a non-empty string")
+                            return
+                        summary = summary.strip()
+                        raw_keep = body.get("keep_last_turns", 1)
+                        if isinstance(raw_keep, bool) or isinstance(raw_keep, float):
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`keep_last_turns` must be a non-negative integer")
+                            return
+                        try:
+                            keep_last = int(raw_keep)
+                        except (TypeError, ValueError):
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`keep_last_turns` must be a non-negative integer")
+                            return
+                        if keep_last < 0:
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`keep_last_turns` must be non-negative")
+                            return
+                        sys_prompt = body.get("system_prompt")
+                        raw_max_tok = body.get("max_active_tokens")
+                        max_active_tokens = None
+                        if raw_max_tok is not None:
+                            if isinstance(raw_max_tok, bool) or isinstance(raw_max_tok, float):
+                                self._send_error(HTTPStatus.BAD_REQUEST, "`max_active_tokens` must be a positive integer")
+                                return
+                            try:
+                                max_active_tokens = int(raw_max_tok)
+                            except (TypeError, ValueError):
+                                self._send_error(HTTPStatus.BAD_REQUEST, "`max_active_tokens` must be a positive integer")
+                                return
+                            if max_active_tokens < 1:
+                                self._send_error(HTTPStatus.BAD_REQUEST, "`max_active_tokens` must be positive")
+                                return
+                        ticket = srv.coordinator.new_ticket("compact")
+                        try:
+                            with srv.coordinator.gpu(ticket):
+                                info = srv.engine.compact_session(
+                                    summary,
+                                    keep_last_turns=keep_last,
+                                    system_prompt=(str(sys_prompt) if sys_prompt is not None else None),
+                                    max_active_tokens=max_active_tokens,
+                                )
+                        except GenerationCancelled:
+                            self._send_json({"ok": False, "cancelled": True}, status=499)
+                            return
+                        except ValueError as exc:
+                            self._send_error(HTTPStatus.BAD_REQUEST, str(exc))
+                            return
+                        srv.log.info(
+                            "compact from %s: epoch %s -> %s | tokens=%s -> %s",
+                            self.address_string(),
+                            info.get("closed_epoch"),
+                            info.get("new_epoch"),
+                            info.get("old_tokens"),
+                            info.get("new_tokens"),
+                        )
+                        self._send_json({"ok": True, **info})
+                        return
+
+                    if path == "/api/q1":
+                        ticket = srv.coordinator.new_ticket("q1_switch")
+                        try:
                             if body.get("calibrate_kl_target") is not None:
-                                kl_t = float(body["calibrate_kl_target"])
-                                min_k = int(body["min_q1_planes"]) if body.get("min_q1_planes") is not None else None
-                                info = srv.engine.calibrate_q1_planes_by_kl(kl_target=kl_t, min_k=min_k)
+                                raw_kl = body["calibrate_kl_target"]
+                                if isinstance(raw_kl, bool):
+                                    raise ValueError("`calibrate_kl_target` must be a positive number")
+                                kl_t = float(raw_kl)
+                                if not math.isfinite(kl_t) or kl_t <= 0.0:
+                                    raise ValueError("`calibrate_kl_target` must be finite and positive")
+                                raw_mk = body.get("min_q1_planes")
+                                min_k = None
+                                if raw_mk is not None:
+                                    if isinstance(raw_mk, bool) or isinstance(raw_mk, float):
+                                        raise ValueError("`min_q1_planes` must be a positive integer")
+                                    min_k = int(raw_mk)
+                                    if min_k < 1:
+                                        raise ValueError("`min_q1_planes` must be >= 1")
+                                with srv.coordinator.gpu(ticket):
+                                    info = srv.engine.calibrate_q1_planes_by_kl(kl_target=kl_t, min_k=min_k)
                                 srv.log.info(
                                     "q1 auto-KL from %s: target<=%.3f -> chosen_k=%s (kl=%s)",
                                     self.address_string(), kl_t, info.get("chosen_k"), info.get("chosen_kl"),
                                 )
                             elif body.get("q1_planes") is not None:
-                                k_val = int(body["q1_planes"])
-                                lm_k = int(body["lm_head_planes"]) if body.get("lm_head_planes") is not None else None
-                                info = srv.engine.set_active_q1_planes(k_val, lm_head_k=lm_k)
+                                raw_k = body["q1_planes"]
+                                if isinstance(raw_k, bool) or isinstance(raw_k, float):
+                                    raise ValueError("`q1_planes` must be a positive integer")
+                                k_val = int(raw_k)
+                                raw_lm = body.get("lm_head_planes")
+                                lm_k = None
+                                if raw_lm is not None:
+                                    if isinstance(raw_lm, bool) or isinstance(raw_lm, float):
+                                        raise ValueError("`lm_head_planes` must be a positive integer")
+                                    lm_k = int(raw_lm)
+                                with srv.coordinator.gpu(ticket):
+                                    info = srv.engine.set_active_q1_planes(k_val, lm_head_k=lm_k)
                                 srv.log.info(
                                     "q1 live switch from %s: K=%s/%s (modules=%s)",
                                     self.address_string(), info.get("q1_planes"), info.get("q1_planes_loaded"), info.get("updated_modules"),
@@ -1153,16 +1360,21 @@ class QuintessentiaLANServer:
                             else:
                                 self._send_error(HTTPStatus.BAD_REQUEST, "Provide `q1_planes` or `calibrate_kl_target`")
                                 return
-                    except ValueError as exc:
-                        self._send_error(HTTPStatus.BAD_REQUEST, str(exc))
+                        except (TypeError, ValueError) as exc:
+                            self._send_error(HTTPStatus.BAD_REQUEST, str(exc))
+                            return
+                        except GenerationCancelled:
+                            self._send_json({"ok": False, "cancelled": True}, status=499)
+                            return
+                        self._send_json({"ok": True, **info})
                         return
-                    except GenerationCancelled:
-                        self._send_json({"ok": False, "cancelled": True})
-                        return
-                    self._send_json({"ok": True, **info})
-                    return
 
-                self._chat_completions(body)
+                    self._chat_completions(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                except Exception as exc:
+                    srv.log.error("POST %s failed: %r\n%s", self.path, exc, traceback.format_exc())
+                    self._send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error", close=True)
 
             def _chat_completions(self, body: dict[str, Any]) -> None:
                 messages = body.get("messages")
@@ -1173,6 +1385,9 @@ class QuintessentiaLANServer:
                 for m in messages:
                     mc = dict(m)
                     if isinstance(mc.get("content"), list):
+                        if any(isinstance(part, dict) and part.get("type") not in (None, "text") for part in mc["content"]):
+                            self._send_error(HTTPStatus.BAD_REQUEST, "This runtime accepts text only. Select a vision provider for image attachments.", "unsupported_content")
+                            return
                         mc["content"] = "".join(
                             str(part.get("text", "")) for part in mc["content"] if isinstance(part, dict)
                         )
@@ -1214,18 +1429,46 @@ class QuintessentiaLANServer:
                     extra_engine_kw["tool_choice"] = tool_choice
                 for float_key in ("temperature", "top_p", "repetition_penalty", "presence_penalty"):
                     if body.get(float_key) is not None:
+                        raw_v = body[float_key]
+                        if isinstance(raw_v, bool):
+                            self._send_error(HTTPStatus.BAD_REQUEST, f"`{float_key}` must be a finite number")
+                            return
                         try:
-                            extra_engine_kw[float_key] = float(body[float_key])
+                            fv = float(raw_v)
                         except (TypeError, ValueError):
                             self._send_error(HTTPStatus.BAD_REQUEST, f"`{float_key}` must be a number")
                             return
+                        if not math.isfinite(fv):
+                            self._send_error(HTTPStatus.BAD_REQUEST, f"`{float_key}` must be finite")
+                            return
+                        if float_key == "temperature" and fv < 0.0:
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`temperature` must be >= 0")
+                            return
+                        if float_key == "top_p" and not (0.0 < fv <= 1.0):
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`top_p` must be in (0, 1]")
+                            return
+                        if float_key == "repetition_penalty" and fv < 1.0:
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`repetition_penalty` must be >= 1.0")
+                            return
+                        if float_key == "presence_penalty" and fv < 0.0:
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`presence_penalty` must be >= 0.0")
+                            return
+                        extra_engine_kw[float_key] = fv
                 for int_key in ("top_k", "seed"):
                     if body.get(int_key) is not None:
+                        raw_v = body[int_key]
+                        if isinstance(raw_v, bool) or isinstance(raw_v, float):
+                            self._send_error(HTTPStatus.BAD_REQUEST, f"`{int_key}` must be an integer")
+                            return
                         try:
-                            extra_engine_kw[int_key] = int(body[int_key])
+                            iv = int(raw_v)
                         except (TypeError, ValueError):
                             self._send_error(HTTPStatus.BAD_REQUEST, f"`{int_key}` must be an integer")
                             return
+                        if int_key == "top_k" and iv < 0:
+                            self._send_error(HTTPStatus.BAD_REQUEST, "`top_k` must be >= 0")
+                            return
+                        extra_engine_kw[int_key] = iv
 
                 stream = bool(body.get("stream", False))
                 enable_thinking = bool(body.get("enable_thinking", True))
@@ -1234,7 +1477,9 @@ class QuintessentiaLANServer:
                 created_ts = int(time.time())
                 model_id = srv.engine.model_id
                 probe = make_disconnect_probe(self.connection)
-                ticket = srv.coordinator.new_ticket(req_id)
+                ticket = srv.coordinator.new_ticket(req_id, allow_preempt=body.get("preempt") is not False)
+                ticket.client = self.client_address[0]
+                ticket.client_id = self.headers.get("X-Quintessentia-Client", "")[:128]
                 t0 = time.perf_counter()
                 srv.log.info(
                     "%s start %s stream=%s messages=%d max_tokens=%d tools=%d tool_choice=%s",
@@ -1250,6 +1495,9 @@ class QuintessentiaLANServer:
                         return True
                     return False
 
+                live_tokens = 0
+                live_phase = "thinking" if enable_thinking else "answer"
+
                 def chunk(delta: dict[str, Any], finish: str | None = None, **extra: Any) -> dict[str, Any]:
                     obj = {
                         "id": req_id,
@@ -1257,6 +1505,7 @@ class QuintessentiaLANServer:
                         "created": created_ts,
                         "model": model_id,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                        "quintessentia_live": {"tokens": live_tokens, "phase": live_phase},
                     }
                     obj.update(extra)
                     return obj
@@ -1315,6 +1564,7 @@ class QuintessentiaLANServer:
                             done_ev = None
                             try:
                                 for ev in gen:
+                                    srv.coordinator.update_live(ticket, ev)
                                     if ev["type"] == "done":
                                         done_ev = ev
                             finally:
@@ -1391,9 +1641,16 @@ class QuintessentiaLANServer:
                         ka_thread.start()
                         try:
                             for ev in gen:
+                                srv.coordinator.update_live(ticket, ev)
                                 if not stop_keepalive.is_set():
                                     stop_keepalive.set()
-                                if ev["type"] == "delta":
+                                if ev["type"] in ("delta", "progress"):
+                                    live_tokens = max(live_tokens, int(ev.get("tokens", live_tokens)))
+                                    live_phase = "thinking" if ev.get("phase") == "thinking" else "answer"
+                                if ev["type"] == "progress":
+                                    if not _write_sse(chunk({})):
+                                        break
+                                elif ev["type"] == "delta":
                                     if ev["phase"] == "thinking":
                                         if not _write_sse(chunk({"reasoning_content": ev["text"]})):
                                             break
@@ -1408,6 +1665,7 @@ class QuintessentiaLANServer:
                                 elif ev["type"] == "done":
                                     m = ev["metrics"]
                                     req_metrics = m
+                                    live_tokens = max(live_tokens, int(m.get("generated_tokens", live_tokens)))
                                     rem_text, parsed_calls = tc_guard.finish()
                                     if rem_text:
                                         _write_sse(chunk({"content": rem_text}))
@@ -1487,6 +1745,9 @@ class QuintessentiaLANServer:
         self._httpd = _ExclusiveThreadingHTTPServer((self.host, self.http_port), handler_cls)
         self._httpd.daemon_threads = True
         self.http_port = int(self._httpd.server_address[1])
+        telemetry = getattr(self.engine, "_hud_beacon", None)
+        if telemetry is not None and callable(getattr(telemetry, "bind_server", None)):
+            telemetry.bind_server(self.http_port, ready=True)
         if self.enable_beacon:
             self.beacon = UDPLANBeacon(
                 payload_fn=self.passport,
@@ -1663,7 +1924,34 @@ class QuintessentiaLANServer:
         if self._http_thread is not None:
             self._http_thread.join(timeout=2.0)
             self._http_thread = None
+        self.coordinator.wait_idle(timeout_s=3.0)
+        with self._gpu_lock:
+            if self._gpu is not None:
+                self._gpu.close()
+                self._gpu = None
         self.log.info("server stopped")
+        for h in list(self.log.handlers):
+            try:
+                h.flush()
+                h.close()
+            except Exception:
+                pass
+            self.log.removeHandler(h)
+
+
+_SERVER_WARN_LOCK = threading.Lock()
+_SERVER_WARNED: set[str] = set()
+
+
+def _warn_server_once(key: str, message: str) -> None:
+    with _SERVER_WARN_LOCK:
+        if key in _SERVER_WARNED or len(_SERVER_WARNED) >= 32:
+            return
+        _SERVER_WARNED.add(key)
+    try:
+        print(f"[quintessentia_lan] WARNING: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
 
 
 def _allocated_mib() -> float:
@@ -1672,6 +1960,6 @@ def _allocated_mib() -> float:
 
         if torch.cuda.is_available():
             return torch.cuda.memory_allocated() / (1024 ** 2)
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_server_once("allocated_mib", f"Failed to query CUDA allocated VRAM telemetry: {exc}")
     return 0.0

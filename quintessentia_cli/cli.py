@@ -15,6 +15,7 @@ Exit codes: 0 OK, 1 runtime error, 2 usage error, 3 model not found / unsupporte
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -309,6 +310,11 @@ def resolve_auto_v4_plan(
 
 
 def _add_engine_args(p: argparse.ArgumentParser) -> None:
+    from .host_memory_pool import pool_size_arg
+    p.add_argument('--ram-pool', type=pool_size_arg, default='auto',
+                   help='Physically locked reusable host RAM: auto, off, 10GiB, or 75%%. '
+                        'Auto ceiling: 75%% of host RAM; explicit size sets the operator ceiling. '
+                        'Reports actual OS grant; other pageable programs may be swapped out.')
     p.add_argument(
         "--model",
         "--model-dir",
@@ -374,6 +380,8 @@ def _add_engine_args(p: argparse.ArgumentParser) -> None:
                    help="Enable dynamic 3D Q1PuzzleOverlay (Ideal Q1 P=1 skeleton + contact-assembled delta cubes)")
     p.add_argument("--puzzle-slice-ratio", type=float, default=0.35,
                    help="Fraction of delta-cubes selected per dynamic slice S_t when --puzzle-overlay is enabled (0.0..1.0, default: 0.35)")
+    p.add_argument("--expert-relay", action=argparse.BooleanOptionalAction, default=False,
+                   help="Prepare future MoE experts from the prefill map using ABC (default: off)")
     p.add_argument(
         "--mode",
         choices=PROFILE_MODE_CHOICES,
@@ -390,7 +398,7 @@ def _add_engine_args(p: argparse.ArgumentParser) -> None:
         "--rest-tol",
         type=float,
         default=None,
-        help="Custom MoE cold-expert mirror rest tolerance (requires q1_cubes / V4; default: 0.24)",
+        help="Custom approximate MoE expert skipping tolerance (requires q1_cubes; default: 0, all selected experts run)",
     )
     p.add_argument("--max-drafts", type=int, default=3, help="Max speculative draft depth (1..3, default: 3)")
     p.add_argument(
@@ -440,7 +448,30 @@ def _add_generation_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible sampling")
 
 
+def _validate_explicit_engine_args(args: argparse.Namespace) -> None:
+    """Reject contradictory switches before probing models, downloading or launching a HUD."""
+    planes = getattr(args, "q1_planes", None)
+    root_bits = getattr(args, "cube_root_bits", None)
+    if planes is not None and root_bits is not None and int(planes) > int(root_bits):
+        raise ValueError(f"Conflicting options: --q1-planes ({planes}) cannot exceed --cube-root-bits ({root_bits})")
+    minimum = int(getattr(args, "min_q1_planes", 3) or 3)
+    maximum = int(getattr(args, "max_q1_planes", 8) or 8)
+    if minimum > maximum:
+        raise ValueError(f"Conflicting options: --min-q1-planes ({minimum}) cannot exceed --max-q1-planes ({maximum})")
+    if getattr(args, "q1_kl_target", None) is not None and getattr(args, "auto_fit_q1", None) is False:
+        raise ValueError("Conflicting options: --q1-kl-target requires auto-fit (cannot combine with --no-auto-fit-q1)")
+    weight_format = str(getattr(args, "weight_format", "auto") or "auto").lower()
+    if weight_format not in ("auto", "q1_cubes"):
+        if getattr(args, "rest_tol", None) is not None:
+            raise ValueError("--rest-tol requires --weight-format q1_cubes")
+        if getattr(args, "expert_relay", False):
+            raise ValueError("--expert-relay requires --weight-format q1_cubes")
+    if str(getattr(args, "speculation", "auto") or "auto").lower() == "native" and bool(getattr(args, "no_mtp", False)):
+        raise ValueError("Conflicting options: --speculation native cannot be combined with --no-mtp")
+
+
 def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
+    _validate_explicit_engine_args(args)
     from quintessentia_cli.unified_runtime import QuintessentiaUnifiedEngine
     if getattr(args, "hud", False):
         launch_desktop_hud(quiet=True, bind_to_console=True)
@@ -486,12 +517,26 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
     if user_root is not None:
         eff_root_bits = int(user_root)
         if eff_q1_planes is not None and int(eff_q1_planes) > eff_root_bits:
+            if getattr(args, "q1_planes", None) is not None:
+                raise ValueError(
+                    f"Conflicting options: --q1-planes ({eff_q1_planes}) cannot exceed --cube-root-bits ({eff_root_bits})"
+                )
             eff_q1_planes = eff_root_bits
     user_auto_fit = getattr(args, "auto_fit_q1", None)
     eff_auto_fit = bool(v4_plan.get("auto_fit_q1_planes", False)) if user_auto_fit is None else bool(user_auto_fit)
     kl_target = getattr(args, "q1_kl_target", None)
     max_q1_p = int(getattr(args, "max_q1_planes", 8) or 8)
     min_q1_p = int(getattr(args, "min_q1_planes", 3) or 3)
+    if min_q1_p > max_q1_p:
+        raise ValueError(f"Conflicting options: --min-q1-planes ({min_q1_p}) cannot exceed --max-q1-planes ({max_q1_p})")
+    if kl_target is not None and user_auto_fit is False:
+        raise ValueError("Conflicting options: --q1-kl-target requires auto-fit (cannot combine with --no-auto-fit-q1)")
+    if getattr(args, "rest_tol", None) is not None and v4_plan["weight_format"] != "q1_cubes":
+        raise ValueError("--rest-tol requires --weight-format q1_cubes")
+    if getattr(args, 'expert_relay', False) and v4_plan['weight_format'] != 'q1_cubes':
+        raise ValueError('--expert-relay requires --weight-format q1_cubes')
+    if str(getattr(args, "speculation", "auto") or "auto").strip().lower() == "native" and bool(getattr(args, "no_mtp", False)):
+        raise ValueError("Conflicting options: --speculation native cannot be combined with --no-mtp")
     if kl_target is not None and v4_plan["weight_format"] == "q1_cubes" and getattr(args, "q1_planes", None) is None:
         # Load at `max_q1_planes` (stepped down if needed by auto_fit) so KL calibration can pick minimal k!
         eff_q1_planes = max_q1_p
@@ -508,6 +553,7 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
         )
 
     return QuintessentiaUnifiedEngine(
+        ram_pool=getattr(args, 'ram_pool', 'auto'),
         model_dir=model,
         quintessentia_root=args.quintessentia_root,
         vram_mode=args.vram_mode,
@@ -539,6 +585,7 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
             else None
         ),
         q1_imprint_puzzle=bool(v4_plan["q1_imprint_puzzle"]),
+        q1_expert_relay=bool(getattr(args, 'expert_relay', False)),
         q1_graphify_feedback=v4_plan["feedback_mode"],
         auto_fit_q1_planes=eff_auto_fit,
         min_q1_planes=min_q1_p,
@@ -561,7 +608,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     lan_ip, all_ips = detect_lan_ips()
     cuda_ok = torch.cuda.is_available()
     cpu_execution = getattr(args, "device", "auto") == "cpu" or not cuda_ok
-    gpu_name = torch.cuda.get_device_name(0) if cuda_ok and not cpu_execution else "NONE"
+    if cuda_ok and not cpu_execution:
+        try:
+            gpu_name = str(torch.cuda.get_device_name(0))
+        except (AssertionError, RuntimeError, OSError):
+            gpu_name = "NONE"
+            cpu_execution = True
+    else:
+        gpu_name = "NONE"
+    rssf_on = str(getattr(args, "rssf", "on") or "on").strip().lower() != "off"
+    q1_early_stop = bool(getattr(args, "q1_early_stop", True))
     report: dict = {
         "cuda_available": cuda_ok,
         "gpu_name": gpu_name,
@@ -569,7 +625,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "quintessentia_root": str(root),
         "primary_lan_ip": lan_ip,
         "all_lan_ips": all_ips,
+        "rssf_balance_enabled": rssf_on,
+        "q1_early_stop": q1_early_stop,
     }
+    from .host_memory_pool import plan_pool, measure_pool_memory
+    try:
+        report['ram_pool_plan'] = {**plan_pool(getattr(args, 'ram_pool', 'auto'), measure_pool_memory()),
+                                   'reservation_performed': False}
+    except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+        report['ram_pool_plan'] = {'reservation_performed': False, 'error': str(exc)}
     model_dir = None
     model_error = None
     try:
@@ -585,6 +649,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     report["model_error"] = model_error
 
     plan = None
+    v4_doc = None
+    wf_doc = str(getattr(args, "weight_format", "auto") or "auto")
     if model_dir is not None:
         fmt = detect_format(model_dir)
         report["model_format"] = fmt
@@ -592,30 +658,33 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         report["runtime_profile"] = profile
         if fmt == "quintessentia" and profile.get("fast_qwen"):
             report["q4_cache_ready"] = (root / "data" / "q4-g64-cache").exists() and checkpoint_manifest_path(root).exists()
+        free_b = 0
+        total_b = 0
         if cuda_ok and not cpu_execution:
             from .gpu_memory import measure_gpu_memory
             report["startup_memory_probe"] = measure_gpu_memory(0)
             free_b, total_b = (report["startup_memory_probe"][k] for k in ("free_bytes", "total_bytes"))
-            try:
-                max_slot_mib = getattr(args, "max_slot_mib", None)
-                extra_plan = {"max_slot_bytes": int(float(max_slot_mib) * 1024**2)} if max_slot_mib is not None else {}
-                v4_doc = resolve_auto_v4_plan(
-                    model_dir=model_dir,
-                    weight_format=getattr(args, "weight_format", "auto"),
-                    feedback_mode=getattr(args, "feedback_mode", "auto"),
-                    q1_planes=getattr(args, "q1_planes", None),
-                    device=getattr(args, "device", "auto"),
-                    cuda_available=cuda_ok and not cpu_execution,
-                    free_vram_bytes=free_b,
-                    profile=profile,
-                )
-                report["auto_v4_plan"] = v4_doc
-                wf_doc = v4_doc["weight_format"]
-                q1_p_doc = v4_doc["q1_planes"] or (16 if wf_doc == "q1_cubes" else 4)
-                if wf_doc in ("q1", "q1_cubes") or q1_p_doc != 4:
-                    extra_plan["q1_planes"] = q1_p_doc
-                if wf_doc == "q1_cubes":
-                    extra_plan["auto_fit_q1_planes"] = bool(v4_doc.get("auto_fit_q1_planes", False))
+        try:
+            max_slot_mib = getattr(args, "max_slot_mib", None)
+            extra_plan = {"max_slot_bytes": int(float(max_slot_mib) * 1024**2)} if max_slot_mib is not None else {}
+            v4_doc = resolve_auto_v4_plan(
+                model_dir=model_dir,
+                weight_format=getattr(args, "weight_format", "auto"),
+                feedback_mode=getattr(args, "feedback_mode", "auto"),
+                q1_planes=getattr(args, "q1_planes", None),
+                device=getattr(args, "device", "auto"),
+                cuda_available=cuda_ok and not cpu_execution,
+                free_vram_bytes=free_b if (cuda_ok and not cpu_execution) else None,
+                profile=profile,
+            )
+            report["auto_v4_plan"] = v4_doc
+            wf_doc = v4_doc["weight_format"]
+            q1_p_doc = v4_doc["q1_planes"] or (5 if wf_doc == "q1_cubes" else 4)
+            if wf_doc in ("q1", "q1_cubes") or q1_p_doc != 4:
+                extra_plan["q1_planes"] = q1_p_doc
+            if wf_doc == "q1_cubes":
+                extra_plan["auto_fit_q1_planes"] = bool(v4_doc.get("auto_fit_q1_planes", False))
+            if cuda_ok and not cpu_execution and total_b > 0:
                 profile, plan, _has_mtp = plan_for_checkpoint(
                     model_dir,
                     mode=args.vram_mode,
@@ -629,10 +698,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 report["runtime_profile"] = profile
                 report["mtp_weights_present"] = bool(profile.get("mtp_weights"))
                 report["vram_plan"] = plan.as_dict()
-            except (RuntimeError, ValueError) as exc:
-                report["vram_plan_error"] = str(exc)
-                cpu_execution = True
-                report["execution_device"] = "cpu"
+        except (RuntimeError, ValueError) as exc:
+            report["vram_plan_error"] = str(exc)
+            cpu_execution = True
+            report["execution_device"] = "cpu"
+        try:
+            from src.mtp_diagnostics import diagnose_checkpoint_mtp
+            q1_diag_planes = int((v4_doc or {}).get("q1_planes") or (5 if wf_doc == "q1_cubes" else 4))
+            _mtp_diag = diagnose_checkpoint_mtp(
+                model_dir,
+                config=profile,
+                device_type="cpu" if cpu_execution else "cuda",
+                weight_format=wf_doc,
+                q1_planes=q1_diag_planes,
+                trunk_vram_bytes=int(getattr(plan, "weights_bytes", 0) or 0) if plan is not None else 0,
+                vram_reserve_bytes=int(getattr(plan, "reserve_bytes", 1024**3) or 1024**3) if plan is not None else 1024**3,
+                full_residency=bool(getattr(plan, "full_residency", False)) if plan is not None else False,
+                is_moe=bool(profile.get("num_experts")),
+                external_head_path=getattr(args, "mtp_head", None),
+                head_budget_bytes=int(getattr(args, "mtp_head_budget_mib", 512) or 512) * 1024**2,
+                user_enable_mtp=not bool(getattr(args, "no_mtp", False)),
+                user_speculation=str(getattr(args, "speculation", "auto") or "auto"),
+            )
+            report["mtp_diagnostics"] = _mtp_diag.to_dict()
+            report["mtp_diagnostics_line"] = _mtp_diag.summary_line()
+        except Exception as _mtp_exc:
+            report["mtp_diagnostics_error"] = str(_mtp_exc)
 
     print("=" * 76)
     print("  QUINTESSENTIA DOCTOR — ENVIRONMENT & LAN READINESS")
@@ -665,7 +756,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"q1_planes={v4_doc['q1_planes']}, root_bits={v4_doc['cube_root_bits']}, "
             f"reason={v4_doc['reason']})"
         )
-    if "mtp_weights_present" in report:
+    if "mtp_diagnostics_line" in report:
+        print(f"  MTP diagnosis      : {report['mtp_diagnostics_line']}")
+    elif "mtp_weights_present" in report:
         mtp_on = bool(profile.get("mtp_enabled"))
         present = "present" if report["mtp_weights_present"] else "absent"
         print(f"  MTP head           : weights {present}, {'on' if mtp_on else 'off'}")
@@ -688,7 +781,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
     elif "vram_plan_error" in report:
         print(f"  VRAM plan          : {report['vram_plan_error']}")
-    print(f"  RSSF Balance       : ON (8-pair force balance + EC Volterra + FDS + Collapse)")
+    rssf_label = (
+        "ON (8-pair force balance + EC Volterra + FDS + Collapse)"
+        if report.get("rssf_balance_enabled", True)
+        else "OFF (--rssf off)"
+    )
+    print(f"  RSSF Balance       : {rssf_label}")
     hud_ps1 = Path(__file__).resolve().parent / "hud" / "quintessentia_hud.ps1"
     print(f"  Desktop HUD        : {'ready' if hud_ps1.is_file() else 'missing'} (`quint hud` / `--hud`)")
     print(f"  Detected LAN IPv4  : {lan_ip} (all: {', '.join(all_ips)})")
@@ -1140,6 +1238,19 @@ def cmd_chat(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+@contextmanager
+def _server_telemetry_port(port: int):
+    previous = os.environ.get("QUINTESSENTIA_SERVER_PORT")
+    os.environ["QUINTESSENTIA_SERVER_PORT"] = str(port)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("QUINTESSENTIA_SERVER_PORT", None)
+        else:
+            os.environ["QUINTESSENTIA_SERVER_PORT"] = previous
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     api_key = args.api_key
     if not api_key:
@@ -1147,7 +1258,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     root = find_quintessentia_root(args.quintessentia_root)
     log_file = None if args.no_log_file else (args.log_file or str(root / DEFAULT_LOG_FILE))
 
-    with _engine_from_args(args) as eng:
+    with _server_telemetry_port(args.port), _engine_from_args(args) as eng:
         import os as _os
         if _os.environ.get("QUINTESSENTIA_SKIP_CALIBRATION", "").strip().lower() not in ("1", "true", "yes"):
             if hasattr(eng, "calibrate_hardware_limits"):
@@ -1155,6 +1266,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         srv = QuintessentiaLANServer(
             engine=eng,
             host=args.host,
+            advertise_host=getattr(args, "advertise_host", None),
             http_port=args.port,
             beacon_port=args.beacon_port,
             api_key=api_key,
@@ -1216,22 +1328,25 @@ def _sync_hud_bundle_to(target_dir: Path, *, include_launchers: bool = False) ->
         src = src_dir / fname
         if src.is_file():
             shutil.copy2(src, target_dir / fname)
+    # The standalone HUD imports this shared module without importing the server/package.
+    shutil.copy2(src_dir.parent / "gpu_probe.py", target_dir / "gpu_probe.py")
     if include_launchers:
         for fname in ("launch.vbs", "quintessentia_hud.ico"):
             src = src_dir / fname
             if src.is_file():
                 shutil.copy2(src, target_dir / fname)
-        if not (target_dir / "launch.vbs").is_file():
-            (target_dir / "launch.vbs").write_text(
-                'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
-                'Set sh = CreateObject("WScript.Shell")\r\n'
-                'dir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n'
-                'cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ & dir & "\\quintessentia_hud.ps1"""\r\n'
-                'sh.Run cmd, 0, False\r\n',
-                encoding="utf-8",
-            )
+        py_escaped = str(sys.executable).replace('"', '""')
+        (target_dir / "launch.vbs").write_text(
+            'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+            'Set sh = CreateObject("WScript.Shell")\r\n'
+            f'sh.Environment("Process")("QUINTESSENTIA_PYTHON") = "{py_escaped}"\r\n'
+            'dir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n'
+            'cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File """ & dir & "\\quintessentia_hud.ps1"""\r\n'
+            'sh.Run cmd, 0, False\r\n',
+            encoding="utf-8",
+        )
         (target_dir / "Start Quintessentia HUD.cmd").write_text(
-            '@echo off\r\nstart "" wscript.exe "%~dp0launch.vbs"\r\n',
+            f'@echo off\r\nset "QUINTESSENTIA_PYTHON={py_escaped}"\r\nstart "" wscript.exe "%~dp0launch.vbs"\r\n',
             encoding="utf-8",
         )
         (target_dir / "Stop Quintessentia HUD.cmd").write_text(
@@ -1350,7 +1465,10 @@ _HUD_BOUND_TO_CONSOLE = False
 
 def _touch_hud_owner_flags(cache_dirs: list[Path]) -> None:
     import time
-    payload = f"{os.getpid()}:{time.time():.3f}"
+    # A Linux PID is not a Windows PID. The host HUD checks a POSIX owner's
+    # fresh heartbeat, while native Windows owners can also be checked by PID.
+    domain = "windows" if os.name == "nt" else "posix"
+    payload = f"{domain}:{os.getpid()}:{time.time():.3f}"
     for cd in cache_dirs:
         if cd.is_dir():
             try:
@@ -1421,7 +1539,7 @@ def start_hud_console_heartbeat() -> None:
             stop_hud_console_heartbeat(signal_stop=True)
             raise SystemExit(0)
 
-        for sig_name in ("SIGHUP", "SIGTERM"):
+        for sig_name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
             sig = getattr(signal, sig_name, None)
             if sig is not None:
                 try:
@@ -1478,11 +1596,14 @@ def launch_desktop_hud(*, quiet: bool = False, bind_to_console: bool = False) ->
             "-WindowStyle", "Hidden", "-File", str(target_script),
         ]
         try:
+            env = dict(os.environ)
+            env.setdefault("QUINTESSENTIA_PYTHON", sys.executable)
             subprocess.Popen(
                 cmd,
                 creationflags=0x08000000 | 0x00000008,  # CREATE_NO_WINDOW | DETACHED_PROCESS
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=env,
             )
             if not quiet:
                 print("[Quintessentia HUD] Live visual HUD opened.", flush=True)
@@ -1842,6 +1963,14 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_doc.add_argument("--download-dir", default=None)
     p_doc.add_argument("--device", choices=("auto", "cpu"), default="auto")
     p_doc.add_argument("--vram-mode", choices=list(VRAM_MODES), default="normal")
+    from .host_memory_pool import pool_size_arg
+    p_doc.add_argument('--ram-pool', type=pool_size_arg, default='auto')
+    p_doc.add_argument("--no-mtp", action="store_true", help=tr("Disable the native MTP speculative head", "Отключить нативную голову MTP", lang=L))
+    p_doc.add_argument("--speculation", choices=("auto", "off", "lookup", "native", "q1"), default="auto")
+    p_doc.add_argument("--mtp-head", default=None, help=tr("Optional path to a local MTP head checkpoint", "Путь к локальной голове MTP", lang=L))
+    p_doc.add_argument("--mtp-head-budget-mib", type=int, default=512)
+    p_doc.add_argument("--prefill-wavefront", action="store_true")
+    p_doc.add_argument("--rssf", choices=("on", "off"), default="on")
     p_doc.add_argument("--weight-format", choices=WEIGHT_FORMAT_CHOICES, default="auto")
     p_doc.add_argument("--feedback-mode", choices=FEEDBACK_MODE_CHOICES, default="auto")
     p_doc.add_argument("--q1-planes", type=int, choices=tuple(range(1, 17)), default=None)
@@ -1905,6 +2034,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_lang_arg(p_srv, lang=L)
     _add_engine_args(p_srv)
     p_srv.add_argument("--host", type=str, default="0.0.0.0", help=tr("Bind address (default: 0.0.0.0 for LAN)", "Адрес привязки (по умолчанию 0.0.0.0 для LAN)", lang=L))
+    p_srv.add_argument("--advertise-host", type=str, default=None,
+                       help=tr("LAN IPv4 published in passport and beacon (or QUINTESSENTIA_ADVERTISE_HOST)",
+                               "LAN IPv4 для паспорта и маяка (или QUINTESSENTIA_ADVERTISE_HOST)", lang=L))
     p_srv.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help=tr(f"HTTP/SSE port (default: {DEFAULT_HTTP_PORT})", f"Порт HTTP/SSE (по умолчанию {DEFAULT_HTTP_PORT})", lang=L))
     p_srv.add_argument(
         "--beacon-port", type=int, default=DEFAULT_BEACON_PORT, help=tr(f"UDP LAN beacon port (default: {DEFAULT_BEACON_PORT})", f"Порт UDP-маяка LAN (по умолчанию {DEFAULT_BEACON_PORT})", lang=L)

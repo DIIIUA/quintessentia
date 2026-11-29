@@ -1189,7 +1189,7 @@ def test_gpt2_hf_custom_safetensors_and_gguf_exact_logit_parity(tmp_path):
 
 
 def test_mamba_hf_and_gguf_recurrent_cache_parity(tmp_path):
-    from transformers import AutoModelForCausalLM, MambaConfig
+    from transformers import MambaConfig, MambaForCausalLM
     from quintessentia_cli.unified_runtime import QuintessentiaKVPrefixSession
     from src.quintessentia_integrated import QuintessentiaModel
 
@@ -1206,7 +1206,7 @@ def test_mamba_hf_and_gguf_recurrent_cache_parity(tmp_path):
         eos_token_id=0,
         pad_token_id=0,
     )
-    ref = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16).eval()
+    ref = MambaForCausalLM(cfg).to(dtype=torch.bfloat16).eval()
     with torch.no_grad():
         for name, p in ref.named_parameters():
             if "A_log" in name:

@@ -1451,6 +1451,15 @@ __device__ __forceinline__ int _q1_unpack_nib4_swar(
                         | ((((w2 >> sh) & 15u) * 0x00408102u) & 0x02020202u)
                         | ((((w3 >> sh) & 15u) * 0x00204081u) & 0x01010101u);
         return (int)wu;
+    } else if (P_STATIC == 3) {
+        unsigned int wu = ((((w0 >> sh) & 15u) * 0x00810204u) & 0x04040404u)
+                        | ((((w1 >> sh) & 15u) * 0x00408102u) & 0x02020202u)
+                        | ((((w2 >> sh) & 15u) * 0x00204081u) & 0x01010101u);
+        return (int)wu;
+    } else if (P_STATIC == 2) {
+        unsigned int wu = ((((w0 >> sh) & 15u) * 0x00408102u) & 0x02020202u)
+                        | ((((w1 >> sh) & 15u) * 0x00204081u) & 0x01010101u);
+        return (int)wu;
     } else if (P_STATIC == 6) {
         unsigned int wu = ((((w0 >> sh) & 15u) * 0x04081020u) & 0x20202020u)
                         | ((((w1 >> sh) & 15u) * 0x02040810u) & 0x10101010u)
@@ -1632,6 +1641,10 @@ __device__ __forceinline__ void ideal_q1_dp4a_mr_dispatch_p(
         ideal_q1_dp4a_mr_body<M_STATIC, 5>(qx_in, xsc_in, xsm_in, packed_lo, qscale, qzero, row_scale, bias_bf16, y_out, N, K, 5, accumulate, out_is_bf16);
     } else if (plane_count == 4) {
         ideal_q1_dp4a_mr_body<M_STATIC, 4>(qx_in, xsc_in, xsm_in, packed_lo, qscale, qzero, row_scale, bias_bf16, y_out, N, K, 4, accumulate, out_is_bf16);
+    } else if (plane_count == 3) {
+        ideal_q1_dp4a_mr_body<M_STATIC, 3>(qx_in, xsc_in, xsm_in, packed_lo, qscale, qzero, row_scale, bias_bf16, y_out, N, K, 3, accumulate, out_is_bf16);
+    } else if (plane_count == 2) {
+        ideal_q1_dp4a_mr_body<M_STATIC, 2>(qx_in, xsc_in, xsm_in, packed_lo, qscale, qzero, row_scale, bias_bf16, y_out, N, K, 2, accumulate, out_is_bf16);
     } else if (plane_count == 6) {
         ideal_q1_dp4a_mr_body<M_STATIC, 6>(qx_in, xsc_in, xsm_in, packed_lo, qscale, qzero, row_scale, bias_bf16, y_out, N, K, 6, accumulate, out_is_bf16);
     } else {
@@ -2912,12 +2925,32 @@ def launch_q1_packed_trunc_gemv(
 
 
 _Q1_DP4A_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_Q1_DP4A_M1_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _Q1_DP4A_ARGS_CACHE: dict[int, tuple] = {}
 _Q1_DP4A_M1_ENV: str | None = None
+_Q1_DP4A_M1_GRAPH_ACTIVE: bool = False
+
+
+def set_dp4a_m1_graph_active(active: bool) -> bool:
+    """Enable/disable automatic INT8 __dp4a M=1 fast path (used inside CUDAGraph where 2-stage launch overhead is 0)."""
+    global _Q1_DP4A_M1_GRAPH_ACTIVE
+    prev = _Q1_DP4A_M1_GRAPH_ACTIVE
+    _Q1_DP4A_M1_GRAPH_ACTIVE = bool(active)
+    return prev
 
 
 def _get_q1_dp4a_scratch(dev: torch.device, m: int, ng: int):
     dev_idx = 0 if dev.index is None else int(dev.index)
+    # Dedicated immutable M<=4 scratch (128 KiB, never reallocated by M>4 prefills -> 100% CUDAGraph pointer-safe for M=1..4!)
+    if 1 <= m <= 4 and ng <= 512:
+        cur1 = _Q1_DP4A_M1_SCRATCH.get(dev_idx)
+        if cur1 is None:
+            qx = torch.empty((4 * 16 * 512,), dtype=torch.int32, device=dev)
+            xsc = torch.empty((4 * 512,), dtype=torch.float32, device=dev)
+            xsm = torch.empty((4 * 512,), dtype=torch.float32, device=dev)
+            cur1 = (qx, xsc, xsm)
+            _Q1_DP4A_M1_SCRATCH[dev_idx] = cur1
+        return cur1
     need_qx = m * 16 * ng
     need_sc = m * ng
     cur = _Q1_DP4A_SCRATCH.get(dev_idx)
@@ -3012,7 +3045,13 @@ def launch_ideal_q1_fwht_gemv(
         and cand_cnt == 0
         and int(plane_start) == 0
     )
-    use_dp4a_m1 = (M == 1 and os.environ.get("QUINTESSENTIA_DP4A_M1") == "1")
+    dp4a_env = os.environ.get("QUINTESSENTIA_DP4A_M1")
+    if dp4a_env == "1":
+        use_dp4a_m1 = (M == 1)
+    elif dp4a_env == "0":
+        use_dp4a_m1 = False
+    else:
+        use_dp4a_m1 = (M == 1 and _Q1_DP4A_M1_GRAPH_ACTIVE)
     if use_popc10_r2 and ((2 <= M <= 4) or use_dp4a_m1) and p_cnt <= 7:
         ng = K >> 6
         dev_idx = 0 if dev.index is None else int(dev.index)

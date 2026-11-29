@@ -13,7 +13,10 @@ Implements:
 """
 from __future__ import annotations
 
+from quintessentia_cli.host_memory_pool import pooled_empty, pooled_pin
+
 from dataclasses import dataclass
+from collections import deque
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -295,9 +298,9 @@ class Q1PackedBatch:
 
     def pin_inplace(self) -> None:
         if self.planes_u32.device.type == "cpu" and not self.planes_u32.is_pinned():
-            self.planes_u32 = self.planes_u32.pin_memory()
-            self.qscale = self.qscale.pin_memory()
-            self.qzero = self.qzero.pin_memory()
+            self.planes_u32 = pooled_pin(self.planes_u32, tag='q1_cube_scratch')
+            self.qscale = pooled_pin(self.qscale, tag='q1_cube_scratch')
+            self.qzero = pooled_pin(self.qzero, tag='q1_cube_scratch')
 
 
 class Q1RoleCycleArena:
@@ -318,7 +321,9 @@ class Q1RoleCycleArena:
         self._scratch_offset: int = 0
         self._transfer_stream: Any = None
         self.area_used_bytes = [0, 0, 0]
-        self.role_history: List[List[str]] = [["A"], ["B"], ["C"]]
+        # Counters retain lifetime totals; diagnostic samples must not grow
+        # with layers * generated tokens across an indefinitely live server.
+        self.role_history = [deque([role], maxlen=192) for role in ("A", "B", "C")]
         self.transitions: Dict[str, int] = {"A->B": 0, "B->C": 0, "C->A": 0, "B->A": 0}
         self.peak_slot_bytes = 0
         self.rotations = 0
@@ -421,7 +426,7 @@ class Q1RoleCycleArena:
                     dst_view.copy_(src_c)
                     self._scratch_offset = off + raw_bytes
                     return dst_view.to(self.device, non_blocking=True), True
-                return src_c.pin_memory().to(self.device, non_blocking=True), True
+                return pooled_pin(src_c, tag='q1_cube_scratch').to(self.device, non_blocking=True), True
             return src.to(self.device), True
         if isinstance(payload, tuple):
             items = []
@@ -467,8 +472,8 @@ class Q1RoleCycleArena:
             scratch_cap = needed + 4096
             buf = self._pinned_host_scratch[self.warm_area]
             if buf is None or int(buf.numel()) < scratch_cap:
-                self._pinned_host_scratch[self.warm_area] = torch.empty(
-                    (scratch_cap,), dtype=torch.uint8, pin_memory=True
+                self._pinned_host_scratch[self.warm_area] = pooled_empty(
+                    (scratch_cap,), dtype=torch.uint8, pin_memory=True, pool_tag='q1_cube_scratch'
                 )
             self._scratch_offset = 0
             t_stream = self._get_transfer_stream()

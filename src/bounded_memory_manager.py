@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import psutil
 import torch
+from quintessentia_cli.host_memory_pool import pooled_empty, pooled_cpu, active_pool
 import safetensors
 import safetensors.torch
 
@@ -411,8 +412,8 @@ class BoundedPinnedBufferPool:
             raise RuntimeError("BoundedPinnedBufferPool is closed; cannot allocate.")
         if self.arena is not None:
             return
-        self.arena = torch.empty(self._allocation_bytes, dtype=torch.uint8,
-                                 pin_memory=self.device.type == "cuda")
+        self.arena = pooled_empty(self._allocation_bytes, dtype=torch.uint8,
+                                  pin_memory=self.device.type == "cuda", pool_tag='ring_staging')
         self.slots = [layout.bind_slot_views(self.arena, s, dtype=self.dtype,
                                            base_offset_bytes=self.slot_offsets[s])
                       for s, layout in enumerate(self.slot_layouts)]
@@ -531,7 +532,7 @@ class _PreadGlobalSlice:
         else:
             # The caller owns the requested output. Bound every additional
             # staging tile too, including LM-head and wide embedding slices.
-            result = torch.empty((rows,cols),dtype=self.dtype)
+            result = pooled_empty((rows,cols),dtype=self.dtype)
             width = min(cols,elements)
             height = max(1,elements//width)
             for row in range(r0,r1,height):
@@ -597,12 +598,13 @@ class LazyGlobalsMap(collections.abc.MutableMapping):
         sl = self._slice(key)
         shape = sl.get_shape()
         if len(shape) >= 2 and shape[0] > 4096:
-            out = torch.empty(shape, dtype=self._dtype, device="cpu")
+            out = pooled_empty(shape, dtype=self._dtype, device="cpu")
             for r0 in range(0, shape[0], 4096):
                 r1 = min(r0 + 4096, shape[0])
                 out[r0:r1].copy_(sl[r0:r1])
             return out
-        return sl[:].to(dtype=self._dtype)
+        value = sl[:].to(dtype=self._dtype)
+        return pooled_cpu(value, tag='global_weights', reuse=True) if active_pool() is not None else value
 
     def get_tensor_slice(self, key: str) -> Any:
         """Возвращает ленивый safetensors slice без материализации всего тензора в RAM."""
@@ -621,7 +623,7 @@ class LazyGlobalsMap(collections.abc.MutableMapping):
         flat_ids = indices.reshape(-1).tolist()
         if not flat_ids:
             cols = sl.get_shape()[1]
-            return torch.empty((*indices.shape, cols), dtype=target_dtype)
+            return pooled_empty((*indices.shape, cols), dtype=target_dtype)
         rows = torch.cat([sl[int(i) : int(i) + 1] for i in flat_ids], dim=0).to(dtype=target_dtype)
         return rows.view(*indices.shape, -1)
 
@@ -986,6 +988,8 @@ class StableWeightManager:
             else:
                 tensors[short_k] = t.to(device=dst, dtype=self.dtype)
             del t
+        if dst.type == 'cpu' and active_pool() is not None:
+            tensors = {key: pooled_cpu(value, tag='layer_weights', reuse=True) for key, value in tensors.items()}
         return tensors
 
     def load_layer_to_pinned_slot(self, layer_idx: int, target_slot_idx: int) -> Dict[str, torch.Tensor]:

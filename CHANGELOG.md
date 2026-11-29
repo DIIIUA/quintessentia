@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.0 — 2026-11-29
+
+- Windows/Linux Desktop: streamed chat, supervised WSL/native engine launch, model/download/prepare controls, GPU monitor and shared engine settings.
+- Agent loop with goal/plan, budgets, explicit tool approvals, durable journal and interruption review. MCP stdio/HTTP, selected skills and declarative plugin packs; no automatic execution on import.
+- Vision-provider attachments, ComfyUI workflows, STT/TTS configuration, folders/archive/bulk operations, numbered branches, backups, presets, chat model switch, quote/search, request timeout/log, high contrast and tray notifications. External media services and system integrations require configuration; installer builds do not certify every integration.
+- Engine/Desktop contract: cached lazy GPU probe on Windows/Linux/WSL, advertised LAN host, authenticated HUD, exact SSE token counters, calibration, Harmony reasoning/final channels. Per-port telemetry replaces the shared-file collision; plaintext answer previews are opt-in.
+- Integrates post-2.2.0 engine work: measured cache budgets, reusable host RAM pool, shared VRAM storage and prefetch corrections, memory-pressure handling, MTP/graph diagnostics and quality-reference protocol. Original-model quality and acceleration consistency remain separate tests. Historical speed figures are not new benchmarks.
+- Support and independent-original evidence: see MODEL_SUPPORT.md and QUALITY_REFERENCE_PROTOCOL_RU.md. No blanket claim that every model or precision has passed. Native Windows GPU inference and all external Desktop providers were not re-benchmarked for this release.
+
 ## 2.2.0 — 2026-11-27
 
 ### Bilingual English & Russian CLI, Interactive TUI & Web UI
@@ -35,10 +44,15 @@
   - Uniform vector-scaled resizable WPF HUD (`CanResize`, `MinWidth=440`, `MinHeight=414`, persisted geometry), clean Windows-native host RAM & branding without misleading WSL2 labels, expanded 8,000-char answer / 4,000-char thinking scrollable preview, and automatic `console_owner_alive.flag` heartbeat so HUD closes cleanly when its parent CLI/TUI console exits.
   - Added interactive LAN server console hotkeys (`[M/Q/Esc]` stop & return to menu, `[O]` open Web UI, `[H]` Desktop HUD, `[1..9]` live Q1 `K`) and raised default `--max-request-bytes` to 16 MiB.
 
-### Verified test results (RTX 3060 Ti 8 GB, WSL 2 ext4 & Windows Native)
-- **Windows Native `.venv` (CUDA + CPU):** **84 passed, 1 skipped** (POSIX PTY skip) across all 10 core CLI/TUI/i18n/Token Ledger/RSSF/Tool Calling/LAN/VRAM/v21-22 suites (`0` failed).
-- **WSL 2 (CUDA + CPU):** **223 / 223** passing across the 19 core release suites (`test_tui_and_q1_controls`, `test_token_ledger`, `test_v21_fixes`, `test_cli_lan`, `test_rssf_dynamic_operators`, `test_tool_calling`, `test_lan_server_cancel`, `test_vram_plan`, `test_gguf_tokenizer_types`, `test_context_budget`, `test_binary_halving_q1`, `test_mirror_scales_v4`, `test_q1_cube_engine`, `test_general_speculation`, `test_speculation_joint`, `test_thought_buffer`, `test_session_state`, `test_download_preparation`, `test_model_management`); full repository census `460 passed, 10 skipped` (`0` regressions from 2.2.0).
-- **Static checks:** `120 / 120` Python files compile cleanly (`py_compile`, `0` errors); PowerShell AST syntax check of `quintessentia_hud.ps1` passed (`0` errors).
+### Verified test results & Cycle-1 Audit (RTX 3060 Ti 8 GB, WSL 2 ext4 & Windows Native)
+- **Historical 2.2.0 WSL 2 & Windows baselines (pre-audit, needs WSL+GPU re-verification after post-2.2.0 edits):**
+  - Windows Native `.venv` (CUDA + CPU): **84 passed, 1 skipped** (POSIX PTY skip) across 10 core suites (`0` failed).
+  - WSL 2 (CUDA + CPU): **223 / 223** passing across 19 core release suites (`test_tui_and_q1_controls`, `test_token_ledger`, `test_v21_fixes`, `test_cli_lan`, `test_rssf_dynamic_operators`, `test_tool_calling`, `test_lan_server_cancel`, `test_vram_plan`, `test_gguf_tokenizer_types`, `test_context_budget`, `test_binary_halving_q1`, `test_mirror_scales_v4`, `test_q1_cube_engine`, `test_general_speculation`, `test_speculation_joint`, `test_thought_buffer`, `test_session_state`, `test_download_preparation`, `test_model_management`); pre-audit WSL 2 census `460 passed, 10 skipped` (`untested_needs_wsl_gpu` for post-2.2.0 working tree).
+- **Cycle-1 Audit & Hardening (2026-11-28, Windows CPU-safe baseline before Phase-2 code fixes):**
+  - **Repository file inventory (`D:\Quintessentia Storage\Quintessentia`, excluding runtime caches/models):** `55` files in `src/` (`54` `.py` + `src/native/quintessentia_fused_quant.cu`), `24` files in `quintessentia_cli/` (`21` `.py` + `3` HUD assets), `52` `.py` files in `tests/` (`conftest.py` + `51` `test_*.py`), and `1` root `quintessentia.py` (**`128` `.py` files** in `compileall` scope; **`137` `.py` files** including `8` in `benchmarks/` and `1` in `scripts/`).
+  - **Windows CPU-safe baseline (`CUDA_VISIBLE_DEVICES=""` + `PYTORCH_NVML_BASED_CUDA_CHECK=1`, `-B -p no:cacheprovider`):** Run 1b `39 passed, 3 skipped`; Run 2a `196 passed, 1 failed` (`test_stanok_contour.py:712` latency threshold `7.754 ms` vs `< 5.0 ms`), `90 skipped`; Run 2b `37 passed, 7 skipped, 4 deselected`; `13` CUDA/NVRTC suites and `2` LAN-server suites excluded on CPU-only Windows (`PeakVRAM = 0.0 MB`).
+  - **Wave 1 launcher, CI & isolation hardening:** added `QUINTESSENTIA_TOKEN_LEDGER_DIR` isolation in runtime/tests/CI (`.github/workflows/cpu-contract.yml`), enforced LF/CRLF policy in `.gitattributes`, converted `Start_Quintessentia.cmd` to native Windows CRLF without hardcoded Ubuntu paths, removed personal paths from `quint` and `launch_quintessentia_ui.sh` (strictly LF without BOM), cleaned Cycle-1 `sessions/` test leak, and updated documentation (`README.md`, `MODEL_SUPPORT.md`, `CHANGELOG.md`, `HANDOFF_SOL_6_1_RU.md`).
+  - **Static & EOL checks (Wave 1 scope):** `PyYAML` `yaml.safe_load` on `.github/workflows/cpu-contract.yml` passed; byte-exact EOL/BOM verified on `.gitattributes`, `.github/workflows/cpu-contract.yml`, `launch_quintessentia_ui.sh`, `quint` (strict LF, no BOM) and `Start_Quintessentia.cmd` (strict CRLF, no BOM); `*.ps1 text eol=lf` in `.gitattributes` preserves `quintessentia_hud.ps1` LF + UTF-8 BOM.
 
 ## 2.1.0 — 2026-11-26
 

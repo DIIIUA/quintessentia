@@ -695,6 +695,7 @@ def test_ab_v1_loop_local_vs_v2_graphify_feedback_on_prefill_and_decode():
             contour.close()
 
     res_v1 = _run_version(False)
+    _ = _run_version(True)  # Warmup allocator/Python caches before measuring avg_refresh_ms
     res_v2 = _run_version(True)
 
     # Version 1: clean baseline without Graphify topology

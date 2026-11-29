@@ -116,11 +116,15 @@ def test_production_m1_early_leak_detection_2d_scars_and_scale_relativity():
         max_scar = max(max_scar, m1.last_scar_norm)
         if first_damp is None and d.dispatch_mode == "THROTTLE_DAMP":
             first_damp = step
-    assert first_damp is not None and first_damp <= 19, f"Expected early leak catch, got step {first_damp}"
+    wall_step = next(i for i, row in enumerate(s_leak) if row[0] < m1.safety_reserve_bytes)
+    assert first_damp is not None and first_damp <= wall_step - m1.max_in_flight, (
+        f"Observed drain must stop admission before its live work window crosses reserve: {first_damp}/{wall_step}"
+    )
     assert max_scar > 1e-4, "Restored 2D M1 must produce non-zero reversible scars!"
     st = m1.stats()
-    assert st["rssf_balance"]["ec_fds_damp_steps"] >= 1
-    assert st["rssf_balance"]["last_balance"] is not None
+    assert st["rssf_balance"]["ec_fds_damp_steps"] == 0
+    assert st["observations"]["steps"] == 30
+    assert st["throttle_damp_steps"] >= 1
 
     # 2. Healthy +/-120 MiB breathing -> ZERO false THROTTLE_DAMP!
     s_breath = [(int((2200 + 120 * math.sin(1.3 * t)) * MiB), 8 * GiB, 40.0, 42.0, 0, "mock") for t in range(40)]
@@ -286,6 +290,7 @@ def test_live_stream_chat_end_to_end_rssf_balance_archive_and_prefill_damping(tm
         prefill_chunk_tokens=256,
         progressive_start=False,
         verbose=False,
+        token_ledger_dir=tmp_path / "sessions",
     ) as eng:
         # Turn 1: Cold start with valid session cache
         m1 = [{"role": "user", "content": "hello world 1234"}]
@@ -447,10 +452,13 @@ def test_all_mirror_scales_m0_m2_m3_m4_m5b_m6_m8_rssf_balance():
     m2 = MirrorRegionBreathingPool(device=torch.device("cpu"), max_pool_bytes=1000, max_warm_regions=4)
     m2.admit_region(("a", 0), {"v": 1}, gpu_bytes=100, recurring_hint=True)
     assert m2.finish_region(("a", 0), keep_if_reusable=True) == "HOLD_WARM_REGION"
-    assert m2.stats()["rssf_balance"] is not None
+    assert m2.stats()["observations"]["steps"] == 1
     # Pushing occupancy near pool ceiling -> must exhale cleanly rather than hoard
     m2.admit_region(("big", 1), {"v": 2}, gpu_bytes=850, recurring_hint=True)
-    assert m2.finish_region(("big", 1), keep_if_reusable=True) == "EXHALE_RECLAIM"
+    assert m2.finish_region(("big", 1), keep_if_reusable=True) == "HOLD_WARM_REGION"
+    assert m2.live_bytes == 950  # Within quota; no fabricated 95% rejection.
+    m2.admit_region(("pressure", 2), {"v": 3}, gpu_bytes=200)
+    assert m2.live_bytes <= 1000
     m2.close()
 
     # 4. M3: MirrorColdWarmupScale confirms equilibrium via EC/FDS + exposes rssf_balance
@@ -460,18 +468,18 @@ def test_all_mirror_scales_m0_m2_m3_m4_m5b_m6_m8_rssf_balance():
     for i, dt in enumerate((25.0, 12.0, 11.9, 11.9, 11.8), start=2):
         dec = m3.evaluate_step(dt, warmed_so_far=i, total_targets=20, elapsed_seconds=0.3)
         if not dec.continue_warmup:
-            assert dec.reason == "mirror_plateau_equal"
+            assert dec.reason == "observed_latency_equal"
             break
     st3 = m3.stats()
-    assert st3["rssf_balance"] is not None
-    assert st3["rssf_balance"]["fds_equilibrium_confirmations"] >= 1
+    assert st3["rssf_balance"] is None
+    assert st3["observations"]["steps"] >= 2
 
     # 5. M4: MirrorPostPrefillRegionWarmupScale records rssf_balance & protects scars on sudden phase shift
     m4 = MirrorPostPrefillRegionWarmupScale(num_layers=3, max_region_experts=6, initial_width=2, max_width=2)
     m4.record_prefill_layer(0, body_weights={1: 3.0, 2: 2.0}, tail_weights={1: 1.5})
     m4.record_prefill_layer(1, body_weights={3: 3.0, 4: 2.0}, tail_weights={3: 1.5})
     m4.observe_and_plan_next(0, [1, 2], [0.6, 0.4], lambda l, e: False)
-    assert m4.stats()["rssf_balance"] is not None and m4.stats()["rssf_balance"]["d3_margin"] > 0.0
+    assert m4.stats()["observations"][0]["steps"] == 1
     m4.observe_and_plan_next(0, [20, 21], [0.7, 0.3], lambda l, e: False)
     assert 20 in m4._scar_weights[0]
 
@@ -505,9 +513,11 @@ def test_all_mirror_scales_m0_m2_m3_m4_m5b_m6_m8_rssf_balance():
         tr._checkpoint_hidden[ck] = v.unsqueeze(0)
     tr._recompute_survivors()
     st6 = tr.stats()
-    assert st6["rssf_balance"] is not None
-    assert 0 in set(tr.survivor_ids.tolist()) and 1 in set(tr.early_pruned_ids.tolist())
-    assert tr.split_protected_count >= 1
+    assert st6["rssf_balance"] is None
+    assert 0 in set(tr.survivor_ids.tolist())
+    assert 1 in set(tr.deferred_candidate_ids.tolist())
+    assert tr.early_pruned_ids.numel() == 0
+    assert tr.probability_path_evidence["checkpoint_log_probs"].shape == (4, 32)
     tr.close()
 
     # 7. M8: InitialProbabilityAnchor pure-tensor zero-sync 8-pair balance (GPU & CPU!)
@@ -518,6 +528,7 @@ def test_all_mirror_scales_m0_m2_m3_m4_m5b_m6_m8_rssf_balance():
     phi0[9] = -1.2
     anc.phi0 = phi0.clone()
     anc.phi_buf = phi0.clone()
+    anc.initial_log_probs = torch.log_softmax(phi0, dim=-1)
     fp0 = anc.initial_fingerprint()
 
     # Opposing logits -> strictly zero-force (delta == 0)
@@ -533,13 +544,13 @@ def test_all_mirror_scales_m0_m2_m3_m4_m5b_m6_m8_rssf_balance():
     z_fork[0, 7] = 1.020
     z_fork[0, 8] = 0.85
     out_fork = anc.transform_logits(z_fork, None, step_index=2)
-    assert float((out_fork[0, 5] - z_fork[0, 5]).item()) > 0.0
-    assert int(out_fork.argmax(dim=-1).item()) == 5
+    assert out_fork is z_fork
+    assert int(out_fork.argmax(dim=-1).item()) == 7
     assert anc.initial_fingerprint() == fp0
     st8 = anc.mirror_stats()
-    assert st8["rssf_balance"] is not None
-    assert st8["rssf_balance"]["steps"] == 2
-    assert st8["rssf_balance"]["mean_d3_margin"] > 0.0
+    assert st8["rssf_balance"] is None
+    assert st8["zero_force_steps"] == 2
+    assert "initial_log_probs" in anc.mirror_probability_evidence
 
 
 def test_rssf_ablation_toggle_cleanly_disables_all_active_scales():

@@ -3,6 +3,7 @@ from collections import OrderedDict
 import threading
 
 import torch
+from quintessentia_cli.host_memory_pool import pooled_tree
 
 from src.quantized_projection import pack_weight, packed_specs
 
@@ -53,12 +54,17 @@ class ThreeBankExpertPrefetch:
         self.counters = dict(submitted=0, superseded=0, published=0, stale=0,
                              bank_busy=0, cpu_conversions=0, host_cache_hits=0,
                              copied_experts=0, ready_at_demand=0, late_at_demand=0,
+                             enqueue_ready_at_demand=0, enqueue_late_at_demand=0,
+                             gpu_ready_at_consumption=0, gpu_late_at_consumption=0,
+                             gpu_wait_ms_total=0.0,
                              unavailable_at_demand=0, errors=0, refined=0,
                              retained_on_refinement=0, obsolete_after_pack=0,
                              regions_completed=0, bank_reuses=0, trace_dropped=0, updates_dropped=0)
         self.rotations = [0, 0, 0]
         self.consumptions = [0, 0, 0]
         self.trace, self.updates = [], []
+        self._demand_events = []  # list of (ready_ev, demand_ev, serial, key) for true GPU consumption timing (M3 fix)
+        self._published_used_keys = set()  # tracks unique (serial, layer, eid) actually consumed -> forecast precision
         self.step_done = {}
         self.thread = threading.Thread(target=self._run, name="quintessentia-probability-warmup", daemon=True)
         self.thread.start()
@@ -138,6 +144,7 @@ class ThreeBankExpertPrefetch:
         while self.cpu_cache_size + self.expert_bytes > self.host_cache_bytes:
             self.cpu_cache.popitem(last=False)
             self.cpu_cache_size -= self.expert_bytes
+        packed = pooled_tree(packed)
         self.cpu_cache[key] = packed
         self.cpu_cache_size += self.expert_bytes
         self.counters["cpu_conversions"] += 1
@@ -253,9 +260,30 @@ class ThreeBankExpertPrefetch:
                         self.active = False
                         self.cv.notify_all()
 
+    def _flush_demand_events_locked(self):
+        """Resolve completed CUDA (ready, demand) event pairs at true GPU consumption time (M3 fix)."""
+        if not self._demand_events:
+            return
+        pending = []
+        for ready_ev, demand_ev in self._demand_events:
+            if ready_ev.query() and demand_ev.query():
+                # Positive elapsed_time(ready -> demand) means transfer finished BEFORE GPU reached demand point!
+                dt_ms = float(ready_ev.elapsed_time(demand_ev))
+                if dt_ms >= 0.0:
+                    self.counters["gpu_ready_at_consumption"] += 1
+                    self.counters["ready_at_demand"] += 1
+                else:
+                    self.counters["gpu_late_at_consumption"] += 1
+                    self.counters["late_at_demand"] += 1
+                    self.counters["gpu_wait_ms_total"] += abs(dt_ms)
+            else:
+                pending.append((ready_ev, demand_ev))
+        self._demand_events = pending[-2048:]
+
     def try_copy(self, layer, eid, destinations):
         with self.cv:
             self._check()
+            self._flush_demand_events_locked()
             candidates = [(b, b["keys"][(layer, eid)]) for b in self.banks
                           if b["epoch"] == self.epoch and (layer, eid) in b["keys"]]
             if not candidates:
@@ -263,8 +291,13 @@ class ThreeBankExpertPrefetch:
                 return False
             bank, entry = max(candidates, key=lambda pair: pair[1]["serial"])
             stream = torch.cuda.current_stream(self.device)
-            ready = entry["ready"].query()
-            self.counters["ready_at_demand" if ready else "late_at_demand"] += 1
+            # Record CPU-enqueue readiness separately for audit clarity, while measuring true GPU consumption time!
+            enq_ready = entry["ready"].query()
+            self.counters["enqueue_ready_at_demand" if enq_ready else "enqueue_late_at_demand"] += 1
+            demand_ev = torch.cuda.Event(enable_timing=True)
+            demand_ev.record(stream)
+            self._demand_events.append((entry["ready"], demand_ev))
+            self._published_used_keys.add((entry["serial"], int(layer), int(eid)))
             stream.wait_event(entry["ready"])
             if bank["used"] is not None:
                 stream.wait_event(bank["used"])
@@ -297,6 +330,7 @@ class ThreeBankExpertPrefetch:
 
     def stats(self):
         with self.cv:
+            self._flush_demand_events_locked()
             timings = []
             for row in self.trace:
                 finish = self.step_done.get(row["step"])
@@ -311,8 +345,19 @@ class ThreeBankExpertPrefetch:
                 if row["event"].query():
                     updates.append({k: v for k, v in row.items() if k != "event"} |
                                    dict(observed_ms=self.origin.elapsed_time(row["event"])))
+            total_demands = int(self.counters["copied_experts"]) + int(self.counters["unavailable_at_demand"])
+            published = int(self.counters["published"])
+            used_unique = len(self._published_used_keys)
+            forecast_precision = (used_unique / published) if published > 0 else 0.0
+            forecast_recall = (int(self.counters["copied_experts"]) / total_demands) if total_demands > 0 else 0.0
+            resolved = int(self.counters["gpu_ready_at_consumption"]) + int(self.counters["gpu_late_at_consumption"])
+            gpu_ready_rate = (int(self.counters["gpu_ready_at_consumption"]) / resolved) if resolved > 0 else 0.0
             return {**self.counters, "bank_rotations": list(self.rotations), "banks": 3,
                     "bank_consumptions": list(self.consumptions),
+                    "forecast_precision": forecast_precision,
+                    "forecast_recall": forecast_recall,
+                    "gpu_ready_rate": gpu_ready_rate,
+                    "pending_demand_events": len(self._demand_events),
                     "gpu_bytes": len(self.banks)*self.capacity*self.expert_bytes,
                     "pinned_bytes": len(self.banks)*self.capacity*self.expert_bytes,
                     "host_cache_bytes": self.cpu_cache_size, "host_cache_cap": self.host_cache_bytes,

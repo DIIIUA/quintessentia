@@ -46,6 +46,12 @@ def engine_factory():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_default_token_ledger_dir(tmp_path_factory, monkeypatch):
+    """Redirect implicit DiskTokenLedger storage away from repo sessions/ during tests."""
+    monkeypatch.setenv("QUINTESSENTIA_TOKEN_LEDGER_DIR", str(tmp_path_factory.mktemp("quint_token_ledger")))
+
+
+@pytest.fixture(autouse=True)
 def _cleanup_and_track_memory(request):
     """Resets CUDA peak stats, enforces cleanup between tests, and records RSS/VRAM peaks."""
     if torch.cuda.is_available():

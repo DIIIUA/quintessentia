@@ -1,0 +1,115 @@
+{
+  "authority": "user clarifications in this chat, 2026-11-28; later instructions override older ABC plans",
+  "vram": {
+    "mechanism": "shared pool, ready/consumer CUDA events",
+    "mandatory_ABC": false,
+    "optional_roles": [
+      "A/B without C"
+    ],
+    "prepared_and_computing_data_may_coexist": true
+  },
+  "temporary_computed_state_cache": {
+    "requested": true,
+    "implemented_in_this_pass": false,
+    "payload": [
+      "computed KV",
+      "recurrent/conv states",
+      "matching prefix metadata"
+    ],
+    "lifetime": "temporary; close server, change model, context compaction invalidate",
+    "explicit_reset_clears": true,
+    "input_authority": "Current user-approved messages; do not reinsert deliberately deleted messages",
+    "recovery": "Only valid matching-prefix states when required by actual model context; never silently restore omitted history",
+    "token_ledger": "Existing disk token journal is separate; does not substitute for computed states"
+  },
+  "origin_context": {
+    "existing_components": [
+      "InitialProbabilityAnchor",
+      "SurvivorProbabilityTracker"
+    ],
+    "CLI_thought_anchor_default": false,
+    "origin_evidence_separate_from_expert_warmup_map": true,
+    "whole_context_preservation_still_needs_integration_verification": true
+  },
+  "ram": {
+    "fixed_target_bytes": 9663676416,
+    "manual_partial_grants": false,
+    "auto_partial_grants": true,
+    "full_target_live_verified": false,
+    "wsl_current_limit": "12GB",
+    "wsl_proposed_limit": "12GB",
+    "wsl_config_applied": true,
+    "windows_pagefile_maximum_mib": 32768,
+    "windows_restart_pending": false,
+    "latest_status": "D:\\Quintessentia Storage\\ram9_after_reboot_20261128\\STATUS_AND_RESUME.json",
+    "current_user_choice": "WSL auto uses Linux availability; Windows load does not size the guest pool",
+    "WSL_budget_authority": "linux_guest",
+    "WSL_windows_load_controls_pool_size": false,
+    "auto_resolution_bytes": 67108864,
+    "active_mode": "auto",
+    "fixed_target_is_historical": true
+  },
+  "logits": {
+    "delivery_order_does_not_authorize_dependency_reordering": true,
+    "pending_isolation": [
+      "fixed expert precision",
+      "stable accumulation order",
+      "same prefix and cache representation"
+    ]
+  },
+  "cuda_math": {
+    "early_mirror_kernels_exist": true,
+    "late_dynamic_universe_FDS_EC_RSSF_full_port_completed": false,
+    "constraint": "No silent floors, sign changes or fitted role mappings presented as the source formula; physical safety remains separate"
+  },
+  "verification": {
+    "windows_CPU_pool_and_anchor_tests_passed": 61,
+    "subtests_passed": 2,
+    "no_new_model_test": false,
+    "WSL_targeted_tests_passed": 83,
+    "all_three_models_completed": true,
+    "Windows_expanded_suite": {
+      "passed": 76,
+      "failed": 2,
+      "skipped": 6,
+      "issue": "GraniteMoe Q4/Q6 experts layout"
+    },
+    "original_quality_teacher_forcing_completed": true,
+    "actual_engine_models": [
+      "/home/anton/quintessentia/models/GPTOSS-120B-Uncensored-HauhauCS-Aggressive-MXFP4",
+      "/home/anton/quintessentia/models/Huihui-Qwen3-Next-80B-A3B-Instruct-abliterated.i1-Q4_K_M",
+      "/home/anton/quintessentia/models/Qwythos-9B-v2-MTP-BF16"
+    ],
+    "full_9GiB_grant_live_verified": false,
+    "late_math_port_completed": false,
+    "original_quality_scope": {
+      "model": "Qwythos-9B-v2-MTP-BF16",
+      "predictions": 254,
+      "reference": "Independent HF BF16, author small tensors + sampled-author-validated BF16 GGUF large weights",
+      "full_original_large_tensor_byte_equality_verified": false,
+      "other_models_completed": false,
+      "MTP_CUDAGraph_quality_equivalence_completed": false,
+      "report": "D:\\Quintessentia Storage\\quality_reference_20261129_codex\\RESULTS_RU.md"
+    },
+    "desktop_engine_contract": {
+      "linux_tests_passed": 32,
+      "windows_tests_passed": 31,
+      "windows_preexisting_failures": 1,
+      "new_tests_passed_both": 8,
+      "live_api_ram_pool": "Qwythos off and fixed 2 GiB; GPT-OSS off; auto pools exercised in separate quality runs",
+      "report": "D:\\Quintessentia Storage\\desktop_engine_contract_20261129_codex\\RESULTS_RU.md",
+      "live_integrated_fixed_pool_bytes": 2147483648,
+      "physically_locked_fixed_pool_verified": true,
+      "fixed_pool_reuse_count": 1830,
+      "fixed_pool_released": true,
+      "interrupted_auto_start_root_cause_isolated": false
+    }
+  },
+  "quality_protocol": "QUALITY_REFERENCE_PROTOCOL_RU.md",
+  "client": {
+    "primary": "Quintessentia Desktop",
+    "owner": "Claude",
+    "desktop_modified_in_this_pass": false,
+    "engine_contract": "DESKTOP_ENGINE_CONTRACT_RU.md"
+  }
+}

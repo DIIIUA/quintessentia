@@ -1,0 +1,33 @@
+import type { AgentRun, Approval } from "../agent";
+import type { Json } from "../api";
+import { useT } from "../i18n";
+
+export interface PendingApproval { tool: string; args: Json; workspace: string; decide: (decision: Approval) => void }
+export function ApprovalDialog({ pending }: { pending: PendingApproval | null }) {
+  const t = useT();
+  if (!pending) return null;
+  return <div className="modal-bg" role="presentation"><section className="approval-dialog" role="dialog" aria-modal="true" aria-label={t("Tool approval")}>
+    <h2>{t("Tool approval")}</h2><b>{pending.tool}</b><p className="muted">{pending.workspace}</p>
+    {pending.tool === "run_shell" && <p className="warn">{t("This command runs with your account's permissions. The working folder does not sandbox the shell.")}</p>}
+    <pre>{JSON.stringify(pending.args, null, 2)}</pre>
+    <div className="row wrap"><button className="btn" onClick={() => pending.decide("deny")}>{t("Deny")}</button>
+      <button className="btn" onClick={() => pending.decide("always")}>{t("Always allow this tool in this folder")}</button>
+      <button autoFocus className="btn primary" onClick={() => pending.decide("once")}>{t("Allow once")}</button></div>
+  </section></div>;
+}
+export function AgentPanel({ run, busy, resume, review }: { run: AgentRun; busy: boolean; resume: () => void; review: (id: string, result: string) => void }) {
+  const t = useT();
+  return <details className="agent-panel" open={run.status !== "done"}>
+    <summary>{t("Agent")}: {t(run.status)} · {run.steps} {t("steps")} · {run.toolCalls} {t("tools")} · {run.estimatedTokens ? "≈" : ""}{run.tokens} {t("tokens")}</summary>
+    <p>{run.goal}</p>{run.reason && <p className="warn">{run.reason}</p>}
+    {run.plan.length > 0 && <ol>{run.plan.map((step, i) => <li key={i}>{step.status === "completed" ? "✓" : step.status === "in_progress" ? "◉" : "○"} {step.title}</li>)}</ol>}
+    <div className="tool-journal">{run.journal.map(record => <details key={record.id}><summary>{record.tool} · {t(record.status)} · {new Date(record.at).toLocaleTimeString()}</summary>
+      <pre>{JSON.stringify(record.arguments, null, 2)}</pre><pre>{record.result}</pre>
+      {record.status === "uncertain" && !busy && <button className="btn" onClick={() => {
+        const result = window.prompt(t("Check what the tool actually did, then enter its observed result. It will not be executed again."));
+        if (result !== null) review(record.id, result);
+      }}>{t("Record observed result")}</button>}
+    </details>)}</div>
+    {!busy && ["paused", "budget", "error", "attention"].includes(run.status) && <button className="btn" onClick={resume}>{t("Resume agent")}</button>}
+  </details>;
+}

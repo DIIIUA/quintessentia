@@ -82,7 +82,6 @@ def test_v4_zero_conveyor_zero_graphify_zero_cross_scale_coupling():
             code_symbols.add(node.attr)
 
     for forbidden in (
-        "Q1RoleCycleArena",
         "OnlineGraphifyTopology",
         "SpiralSphereMutualFeedback",
         "UnifiedProbabilityBus",
@@ -179,8 +178,9 @@ def test_m1_mirror_load_dispatcher_regimes_damping_and_burst_adaptation():
     d2 = m1.evaluate_load(cached_bytes=1 * GiB, current_budget_bytes=budget)
     assert d2.dispatch_mode == "DIRECT_BURST"
     assert d2.budget_action == "hold"
-    assert d2.mirror_state == "EQUAL"
+    assert d2.mirror_state == "TENSION"  # The observed budget changed; sensors were not rewritten.
 
+    m1.observe_dispatch_timing(t_gpu_ms=3.0, t_io_ms=2.0, t_wait_ms=0.0, items_dispatched=4)
     d3 = m1.evaluate_load(cached_bytes=1 * GiB, current_budget_bytes=budget)
     assert d3.dispatch_mode == "OVERLAP_ASYNC"
 
@@ -248,7 +248,7 @@ def test_m3_mirror_cold_warmup_scale_plateau_stop():
             stopped = (i, dec.reason)
             break
     assert stopped is not None
-    assert stopped[1] == "mirror_plateau_equal"
+    assert stopped[1] == "observed_latency_equal"
     assert stopped[0] < 40
 
 
@@ -275,7 +275,8 @@ def test_m4_mirror_post_prefill_region_warmup_and_scar_preservation():
     resident.update({(2, 7), (2, 8)})
     p3 = m4.observe_and_plan_next(0, [2, 1], [0.6, 0.4], lambda l, e: (l, e) in resident)
     assert p3.eids_to_warm == ()
-    assert p3.mirror_state == "SATURATED"
+    assert p3.delivery_state == "SATURATED"
+    assert p3.mirror_state == "EQUAL"  # Same observation, independently of delivery readiness.
 
     m4.observe_and_plan_next(1, [14, 15], [0.7, 0.3], lambda l, e: (l, e) in resident)
     assert set(m4._prefill_sets[0]) == orig_l0
@@ -450,7 +451,7 @@ def test_m0_trunk_mirror_carve_kernel6_and_mirror_survey():
     assert bp["layer_proj_cubes"][0]["k_proj"] == 4
 
 
-def test_m6_mirror_probability_path_split_protection_and_entropy_floor():
+def test_m6_preserves_checkpoint_paths_and_defers_low_probability_candidates():
     """M6: pure-math tensor MirrorProbabilityPath (ZERO 0.65/0.35, ZERO -12.0) protects late SPLIT tokens."""
     from src.survivor_probability_path import SurvivorProbabilityTracker
 
@@ -497,9 +498,12 @@ def test_m6_mirror_probability_path_split_protection_and_entropy_floor():
     surv = set(tracker.survivor_ids.tolist())
     pruned = set(tracker.early_pruned_ids.tolist())
     assert 0 in surv, "Steady leader must survive"
-    assert 1 in pruned, "Dead floor token must be pruned by entropy floor"
-    assert tracker.last_entropy_floor is not None
-    assert tracker.split_protected_count >= 1, "Late rising SPLIT token must trigger mirror split protection!"
+    assert not pruned, "A sampled low logit is not proof that a path is impossible"
+    assert 1 in set(tracker.deferred_candidate_ids.tolist())
+    assert tracker.last_entropy_floor is None
+    evidence = tracker.probability_path_evidence
+    assert evidence["checkpoint_log_probs"].shape == (5, 64)
+    assert bool(torch.all(evidence["checkpoint_log_probs"][-1, 2] > evidence["checkpoint_log_probs"][:-1, 2]))
     tracker.close()
 
 
@@ -690,7 +694,7 @@ def test_m8_mirror_thought_buffer_immutable_phi0_split_leaves_and_zero_force():
     assert fp0 is not None
 
     # 1. Agreed revision -> EQUAL, Phi0 fingerprint untouched
-    phi_eq = phi0 * 0.95
+    phi_eq = phi0.clone()
     anchor.revise_input(phi_eq)
     st_eq = anchor.mirror_stats()
     assert st_eq["last_mirror_state"] == "EQUAL"
@@ -735,9 +739,9 @@ def test_m8_mirror_thought_buffer_immutable_phi0_split_leaves_and_zero_force():
     z_fork[0, 41] = 1.02  # tiny 0.02 lead over token 40 in a high-entropy fork
     z_fork[0, 42] = 0.95
     out_fork = anchor.transform_logits(z_fork, None, step_index=2)
-    diff_40 = float((out_fork[0, 40] - z_fork[0, 40]).item())
-    assert diff_40 > 0.0
-    assert int(out_fork.argmax(dim=-1).item()) == 40
+    assert out_fork is z_fork
+    assert int(out_fork.argmax(dim=-1).item()) == 41
+    assert "working_log_probs" in anchor.mirror_probability_evidence
     assert anchor.initial_fingerprint() == fp0
 
 
@@ -1020,6 +1024,39 @@ def test_phase5_auto_v4_cli_plan_and_quint_launcher(tmp_path):
     assert raw_sh.startswith(b"#!/usr/bin/env bash\n")
 
 
+def test_mirror_accelerator_router_preserves_failure_and_can_retry():
+    from src.mirror_scales_v4 import MirrorAcceleratorRouter
+
+    router = MirrorAcceleratorRouter(name="both_failed")
+    original = RuntimeError("CUDA out of memory in baseline")
+
+    def primary():
+        raise original
+
+    def candidate():
+        raise ValueError("candidate unavailable")
+
+    with pytest.raises(RuntimeError, match="No valid accelerator result") as caught:
+        router.select_and_run("same_shape", "nvrtc", primary, "fla", candidate)
+    assert caught.value.__cause__ is original
+    assert "CUDA out of memory" in str(caught.value)
+    assert "candidate unavailable" in str(caught.value)
+    assert "same_shape" not in router._route
+    result, chosen = router.select_and_run(
+        "same_shape", "nvrtc", lambda: "recovered", "fla", candidate)
+    assert (result, chosen) == ("recovered", "nvrtc")
+
+
+def test_mirror_accelerator_router_rejects_two_invalid_outputs():
+    from src.mirror_scales_v4 import MirrorAcceleratorRouter
+
+    router = MirrorAcceleratorRouter()
+    with pytest.raises(RuntimeError, match="No valid accelerator result"):
+        router.select_and_run("shape", "a", lambda: None, "b", lambda: None,
+                              validate_fn=lambda output: output is not None)
+    assert "shape" not in router._route
+
+
 def test_mirror_accelerator_router_self_places_without_hardcodes():
     """Canonical L4 MirrorAcceleratorRouter self-places faster hardware path & scars NaN/errors."""
     import time as _t
@@ -1082,8 +1119,10 @@ def test_mirror_accelerator_router_self_places_without_hardcodes():
                 )
                 assert torch.isfinite(out).all()
             st = get_deltanet_mirror_router().stats()
-            assert str((64).bit_length()) in st["routes"]
-            assert str((512).bit_length()) in st["routes"]
+            for seq_len in (64, 512):
+                bucket = str((seq_len.bit_length(), str(dev), str(q.dtype),
+                              (16, 128), (16, 128), True, True, False))
+                assert bucket in st["routes"]
         except ImportError:
             pass
 
@@ -1252,7 +1291,7 @@ def test_native_c_batched_moe_ballot_carve_and_nonblocking_mirror():
         assert float((y_bat.float() - y_ref.float()).abs().max().item()) == 0.0
 
 
-def test_canonical_l4_math_axioms_and_anti_self_deception_m1_m2_m3_m4():
+def test_numerical_l4_identity_and_physical_policies_do_not_fabricate_its_inputs():
     """Verify canonical L4 math axioms (UNKNOWN, non-commutativity, time arrow, scar reversibility,
     non-average center) and anti-self-deception: M1/M2/M3/M4 MUST measurably change behavior when
     eval_mirror_equality_step is stubbed to constant EQUAL, and M5 defaults to rest_tol=0.0."""
@@ -1308,6 +1347,7 @@ def test_canonical_l4_math_axioms_and_anti_self_deception_m1_m2_m3_m4():
             r = samples[i["k"]]; i["k"] += 1; return r
         m1 = MirrorLoadDispatcher(device="cpu", enabled=True, safety_reserve_bytes=reserve_b, sensor_fn=sensor)
         budget, out = 2 * GiB, []
+        m1.observe_dispatch_timing(t_gpu_ms=2.0, t_io_ms=2.0, t_wait_ms=0.0, items_dispatched=4)
         with patch.object(v4, "eval_mirror_equality_step", side_effect=_stub_equal if stub else orig_eval):
             for _ in samples:
                 d = m1.evaluate_load(cached_bytes=1 * GiB, current_budget_bytes=budget)
@@ -1317,8 +1357,10 @@ def test_canonical_l4_math_axioms_and_anti_self_deception_m1_m2_m3_m4():
 
     m1_real, m1_stub = _run_m1(False), _run_m1(True)
     m1_diff = sum(1 for a, b in zip(m1_real, m1_stub) if a != b)
-    assert m1_diff > 400, f"M1 must genuinely depend on canonical L4 formula (got only {m1_diff}/2000 diffs)"
-    assert {"DIRECT_BURST", "OVERLAP_ASYNC", "THROTTLE_DAMP", "SHED_PROTECT"} <= {x[0] for x in m1_real}
+    assert m1_diff == 0, "Replacing a numerical relation label must not bypass physical memory policy"
+    # This trace has measured I/O from its start; the cold DIRECT path is
+    # separately checked by test_m1_mirror_load_dispatcher_regimes_damping_and_burst_adaptation.
+    assert {"OVERLAP_ASYNC", "THROTTLE_DAMP", "SHED_PROTECT"} <= {x[0] for x in m1_real}
 
     # 3b. M1 predictive safety regression: approaching reserve with an idle bus MUST damp (never expand!)
     safety_seq = iter([
@@ -1345,11 +1387,12 @@ def test_canonical_l4_math_axioms_and_anti_self_deception_m1_m2_m3_m4():
                 if m2.lookup_reuse(k) is None:
                     m2.admit_region(k, {"s": step}, gpu_bytes=sz, recurring_hint=want)
                 acts.append(m2.finish_region(k, keep_if_reusable=want))
+                assert m2.live_bytes <= m2.max_pool_bytes
         m2.close()
         return acts
 
     m2_real, m2_stub = _run_m2(False), _run_m2(True)
-    assert sum(1 for a, b in zip(m2_real, m2_stub) if a != b) > 50
+    assert m2_real == m2_stub, "Cache retention follows actual reuse, quotas and consumer fences"
 
     # 5. M3 first step must be UNKNOWN, and M4 scars must depend on formula
     m3 = MirrorColdWarmupScale(mode="plateau", min_layers_warm=2, plateau_confirm=2)
@@ -1363,7 +1406,8 @@ def test_canonical_l4_math_axioms_and_anti_self_deception_m1_m2_m3_m4():
     m4_r.observe_and_plan_next(0, [7, 8], [0.6, 0.4], lambda l, e: e in (0, 1))
     with patch.object(v4, "eval_mirror_equality_step", side_effect=_stub_equal):
         m4_s.observe_and_plan_next(0, [7, 8], [0.6, 0.4], lambda l, e: e in (0, 1))
-    assert m4_r.split_scar_updates == 1 and m4_s.split_scar_updates == 0
+    assert m4_r.split_scar_updates == 1 and m4_s.split_scar_updates == 1
+    assert m4_r._scar_weights == m4_s._scar_weights
 
     # 6. M5 defaults to exact rest_tol=0.0 (no silent unmeasured expert approximation)
     import inspect

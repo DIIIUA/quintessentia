@@ -1329,8 +1329,9 @@ class GrandUnifiedKernels:
 class SingleReadMultiRowKernels:
     """Compiles template-specialized single-weight-read multi-row (`M in {1, 2, 3, 4}`) CUDA kernels via NVRTC."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, mlp_inter: int = 12288):
         self.device = device
+        self.mlp_inter = int(mlp_inter)
         self.nvcuda, self.nvrtc = _load_driver_and_nvrtc()
         major, minor = torch.cuda.get_device_capability(device)
         prog = ctypes.c_void_p()
@@ -1357,6 +1358,8 @@ class SingleReadMultiRowKernels:
         finally:
             self.nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
+        torch.cuda.init()
+        _ = torch.empty(1, device=device)
         self.mod = ctypes.c_void_p()
         rc = self.nvcuda.cuModuleLoadData(ctypes.byref(self.mod), ctypes.c_char_p(ptx))
         if rc != 0:
@@ -1375,13 +1378,20 @@ class SingleReadMultiRowKernels:
                 if rc != 0:
                     raise RuntimeError(f"cuModuleGetFunction({prefix}) failed: {rc}")
                 dst[m] = fn
-        self.ws_mlp = torch.empty((4, 12288), dtype=torch.bfloat16, device=device)
+        self.ws_mlp = (
+            torch.empty((4, self.mlp_inter), dtype=torch.bfloat16, device=device)
+            if self.mlp_inter > 0
+            else None
+        )
 
     def linear_q4(self, x: torch.Tensor, q4_mod) -> torch.Tensor:
         orig_shape = x.shape
-        K = orig_shape[-1]
+        K = int(orig_shape[-1])
         M = x.numel() // K
-        assert 1 <= M <= 4
+        if not (1 <= M <= 4):
+            raise ValueError(f"SingleReadMultiRowKernels.linear_q4 requires 1 <= M <= 4, got {M}")
+        if K <= 0 or (K % 64) != 0:
+            raise ValueError(f"SingleReadMultiRowKernels.linear_q4 requires positive K divisible by 64, got {K}")
         N = int(q4_mod.out_features)
         x_2d = x.reshape(M, K)
         if not x_2d.is_contiguous():
@@ -1418,14 +1428,23 @@ class SingleReadMultiRowKernels:
 
     def gate_up_swiglu(self, x: torch.Tensor, gate_mod, up_mod) -> torch.Tensor:
         orig_shape = x.shape
-        K = orig_shape[-1]
+        K = int(orig_shape[-1])
         M = x.numel() // K
-        assert 2 <= M <= 4
+        if not (2 <= M <= 4):
+            raise ValueError(f"SingleReadMultiRowKernels.gate_up_swiglu requires 2 <= M <= 4, got {M}")
+        if K != 4096:
+            raise ValueError(f"SingleReadMultiRowKernels.gate_up_swiglu requires K=4096, got {K}")
         I = int(gate_mod.out_features)
+        if I <= 0:
+            raise ValueError(f"SingleReadMultiRowKernels.gate_up_swiglu requires positive out_features, got {I}")
         x_2d = x.reshape(M, K)
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
-        y_view = self.ws_mlp[:M] if I == 12288 else torch.empty((M, I), dtype=torch.bfloat16, device=self.device)
+        y_view = (
+            self.ws_mlp[:M]
+            if (self.ws_mlp is not None and I == self.mlp_inter and M <= self.ws_mlp.shape[0])
+            else torch.empty((M, I), dtype=torch.bfloat16, device=self.device)
+        )
         stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
         c_x = ctypes.c_uint64(x_2d.data_ptr())
         c_gq = ctypes.c_uint64(gate_mod.qweight.data_ptr())
@@ -1526,11 +1545,14 @@ class ZeroProbSubspaceVocabHead(torch.nn.Module):
         return self.q4_head(x)
 
 
-_MR_KERNELS: SingleReadMultiRowKernels | None = None
+_MR_KERNELS: dict[int, SingleReadMultiRowKernels] = {}
 
 
 def get_mr_kernels(device: torch.device) -> SingleReadMultiRowKernels:
-    global _MR_KERNELS
-    if _MR_KERNELS is None:
-        _MR_KERNELS = SingleReadMultiRowKernels(device)
-    return _MR_KERNELS
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    dev_idx = 0 if dev.index is None else int(dev.index)
+    inst = _MR_KERNELS.get(dev_idx)
+    if inst is None:
+        inst = SingleReadMultiRowKernels(dev)
+        _MR_KERNELS[dev_idx] = inst
+    return inst

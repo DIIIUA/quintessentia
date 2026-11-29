@@ -1,11 +1,9 @@
-"""Retained initial probabilities, bounded lexical steering and reversible probes.
+"""Retained initial probabilities, observed working paths and reversible probes.
 
-The complete initial log-probability distribution is immutable. A separate
-contrastive Phi0 prior participates in an entropy-gated, bounded log-odds update;
-the current input can supersede contradicted prior entries without deleting them.
-This is not a semantic verifier. Derived notes remain unverified, and full cache
-snapshots protect task state from auxiliary probes. Direct recurrent-state mixing
-is an explicit research option, disabled by default because it changes the model.
+V4 mirror mode archives original/current probabilities without modifying logits.
+The initial probability path is retained separately from later observations.
+Legacy mode retains its explicit bounded lexical prior. Direct recurrent-state
+mixing is an explicit research option and prevents observer-only graph execution.
 """
 from __future__ import annotations
 
@@ -303,9 +301,9 @@ def _tensor_tie(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-12) -> torch.T
 class InitialProbabilityAnchor:
     """Holds `(S_0, KV_0)` and contrastive initial log-probabilities `Phi_0` across generation.
 
-    When `mirror_mode=True` (V4 isolated scale M8), replaces fixed thresholds (0.125, 0.42, 5.5,
-    0.25/1.85, 0.75) with pure-tensor canonical L4 mirror equality (natural threshold 1/2),
-    immutable Phi_0 preservation, reversible SPLIT leaves Gamma_scar, and zero cross-scale coupling.
+    In V4 mirror mode the initial evidence, actual probability trajectory and reversible
+    differences are preserved without prescribing a logit correction. Explicit legacy
+    non-mirror steering remains a separate behavior.
     """
 
     def __init__(
@@ -352,7 +350,10 @@ class InitialProbabilityAnchor:
 
         # M8 isolated canonical L4 state (used only when mirror_mode=True)
         self.mirror_split_leaves: list[ThoughtSplitLeaf] = []
-        self._mirror_last_state: str = "EQUAL"
+        self._mirror_last_state: str = "UNKNOWN"
+        self.mirror_probability_evidence: dict[str,torch.Tensor] = {}
+        self.probability_path_evidence: dict[str,torch.Tensor] | None = None
+        self.initial_probability_path_evidence: dict[str,torch.Tensor] | None = None
         self._mirror_last_tie: float = 1.0
         self._mirror_last_delta: float = 0.0
         self._mirror_revisions: int = 0
@@ -378,76 +379,44 @@ class InitialProbabilityAnchor:
         data = self.initial_log_probs.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
         return hashlib.sha256(data).hexdigest()
 
-    def revise_input(self, field: torch.Tensor) -> None:
-        """A new input may contradict the old prior; preserve Phi0 as immutable evidence.
-
-        In M8 `mirror_mode=True`, evaluates exact non-commutative contact Phi0 -> field_new
-        under canonical L4 logic (natural threshold 1/2) and records a reversible SPLIT/TENSION
-        leaf Gamma_scar = (alpha, r_scar) without overwriting Phi0.
-        """
-        new_f = field.detach().float().clone()
-        self.input_field = new_f
-        clamped = new_f.clamp(self.phi_clip_neg, self.phi_clip_pos).clone()
-        if not self.mirror_mode or self.phi0 is None:
-            self.phi_buf = clamped
+    def revise_input(self,field: torch.Tensor) -> None:
+        """Preserve both participants; a new observation never averages away either."""
+        new_f=field.detach().float().reshape(-1).clone()
+        self.input_field=new_f
+        if not self.mirror_mode:
+            self.phi_buf=new_f.clamp(self.phi_clip_neg,self.phi_clip_pos).clone()
             return
-
-        phi0_dev = self.phi0.detach().to(device=new_f.device, dtype=torch.float32)
-        n_v = min(phi0_dev.numel(), new_f.numel())
-        u = phi0_dev[:n_v]
-        v = new_f[:n_v]
-        alpha_t, r_scar, delta_t = _tensor_directed_contact(u, v)
-        tie_t = _tensor_tie(u, v)
-        alpha_val, tie_val, delta_val = torch.stack(
-            [alpha_t.reshape(()), tie_t.reshape(()), delta_t.reshape(())]
-        ).tolist()
-
-        self._mirror_revisions += 1
-        self._mirror_last_tie = float(tie_val)
-        self._mirror_last_delta = float(delta_val)
-
-        if tie_val <= 0.0 or alpha_val <= 0.0:
-            state = "SPLIT"
-            self._mirror_split_events += 1
-            # Birth of new branch: Phi0 stays untouched in archive; working branch adopts new condition
-            self.phi_buf = clamped
-            self.mirror_split_leaves.append(
-                ThoughtSplitLeaf(
-                    revision_index=self._mirror_revisions,
-                    state=state,
-                    alpha=float(alpha_val),
-                    tie=float(tie_val),
-                    delta=float(delta_val),
-                    r_scar=r_scar.detach().clone(),
-                    phi_branch=clamped.detach().clone(),
-                )
-            )
-            if len(self.mirror_split_leaves) > 16:
-                self.mirror_split_leaves.pop(0)
-        elif tie_val >= 0.5 and delta_val < 0.5:
-            state = "EQUAL"
-            self._mirror_equal_revisions += 1
-            # Equilibrium node without overwriting immutable Phi0
-            self.phi_buf = (0.5 * (u + clamped[:n_v])).clamp(self.phi_clip_neg, self.phi_clip_pos).clone()
+        self.phi_buf=new_f.clone()
+        if self.phi0 is None:
+            self._mirror_last_state="UNKNOWN"
+            return
+        count=min(self.phi0.numel(),new_f.numel())
+        if count==0:
+            self._mirror_last_state="UNKNOWN"
+            return
+        original=self.phi0[:count].detach().to(device=new_f.device,dtype=torch.float32)
+        observed=new_f[:count]
+        alpha,residual,delta=_tensor_directed_contact(original,observed)
+        tie=_tensor_tie(original,observed)
+        alpha_value,tie_value,delta_value=torch.stack([alpha.reshape(()),tie.reshape(()),delta.reshape(())]).tolist()
+        self._mirror_revisions+=1
+        self._mirror_last_tie,self._mirror_last_delta=tie_value,delta_value
+        if torch.equal(original,observed):
+            state="EQUAL"
+            self._mirror_equal_revisions+=1
+        elif float((original*observed).sum().item())<=0.0:
+            state="SPLIT"
+            self._mirror_split_events+=1
         else:
-            state = "TENSION"
-            self._mirror_tension_revisions += 1
-            # Exact reversible decomposition v = alpha * Phi0 + r_scar
-            self.phi_buf = (alpha_t * u + r_scar).clamp(self.phi_clip_neg, self.phi_clip_pos).clone()
-            self.mirror_split_leaves.append(
-                ThoughtSplitLeaf(
-                    revision_index=self._mirror_revisions,
-                    state=state,
-                    alpha=float(alpha_val),
-                    tie=float(tie_val),
-                    delta=float(delta_val),
-                    r_scar=r_scar.detach().clone(),
-                    phi_branch=self.phi_buf.detach().clone(),
-                )
-            )
-            if len(self.mirror_split_leaves) > 16:
+            state="TENSION"
+            self._mirror_tension_revisions+=1
+        if state!="EQUAL":
+            self.mirror_split_leaves.append(ThoughtSplitLeaf(
+                revision_index=self._mirror_revisions,state=state,alpha=alpha_value,
+                tie=tie_value,delta=delta_value,r_scar=residual.detach().clone(),phi_branch=new_f.detach().clone()))
+            if len(self.mirror_split_leaves)>16:
                 self.mirror_split_leaves.pop(0)
-        self._mirror_last_state = state
+        self._mirror_last_state=state
 
     @staticmethod
     def _ensure_neutral_baseline(u_eng: Any) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
@@ -509,6 +478,26 @@ class InitialProbabilityAnchor:
 
     def on_prefill_end(self, u_eng: Any, past_key_values: Any, logits_last: torch.Tensor) -> torch.Tensor:
         """Establish Phi_0 once; later input updates only the working field."""
+        if self.observer_only:
+            # A passive archive needs actual task probabilities, not synthetic
+            # neutral/probe forwards that can replace a MoE prefill warmup map.
+            t0 = time.perf_counter()
+            z = logits_last[0,-1] if logits_last.ndim == 3 else logits_last[0]
+            logp = torch.log_softmax(z.float(),dim=-1).detach()
+            probability = logp.exp()
+            if self.initial_log_probs is None:
+                self.initial_log_probs = logp.clone()
+            if self.phi0 is None:
+                self.phi0 = probability.clone()
+                self.phi_buf = probability.clone()
+            else:
+                self.revise_input(probability)
+            tracker = getattr(u_eng,"survivor_tracker",None) or getattr(u_eng.engine,"survivor_tracker",None)
+            if tracker is not None and hasattr(tracker,"apply_to_anchor"):
+                tracker.apply_to_anchor(self)
+            self._steps_since_reanchor = 0
+            self.telemetry.snapshot_setup_ms = (time.perf_counter()-t0)*1000.0
+            return self.transform_logits(logits_last,past_key_values,step_index=0)
         with _auxiliary_forwards(u_eng):
             return self._on_prefill_end(u_eng, past_key_values, logits_last)
 
@@ -563,12 +552,11 @@ class InitialProbabilityAnchor:
         if self.phi0 is None:
             self.phi0 = pmi.clone()
             self.phi_buf = pmi.clone()
-            if not self.mirror_mode:
-                survivor_tracker = getattr(u_eng, "survivor_tracker", None) or getattr(
-                    getattr(u_eng, "engine", None), "survivor_tracker", None
-                )
-                if survivor_tracker is not None and hasattr(survivor_tracker, "apply_to_anchor"):
-                    survivor_tracker.apply_to_anchor(self)
+            survivor_tracker = getattr(u_eng, "survivor_tracker", None) or getattr(
+                getattr(u_eng, "engine", None), "survivor_tracker", None
+            )
+            if survivor_tracker is not None and hasattr(survivor_tracker, "apply_to_anchor"):
+                survivor_tracker.apply_to_anchor(self)
         else:
             self.phi0 = self.phi0.to(device=pmi.device)
             if self.phi_buf is not None:
@@ -577,12 +565,11 @@ class InitialProbabilityAnchor:
                 self.revise_input(pmi)
             else:
                 self._merge_working_field(pmi, weight=0.35)
-            if not self.mirror_mode:
-                survivor_tracker = getattr(u_eng, "survivor_tracker", None) or getattr(
-                    getattr(u_eng, "engine", None), "survivor_tracker", None
-                )
-                if survivor_tracker is not None and hasattr(survivor_tracker, "apply_to_anchor"):
-                    survivor_tracker.apply_to_anchor(self)
+            survivor_tracker = getattr(u_eng, "survivor_tracker", None) or getattr(
+                getattr(u_eng, "engine", None), "survivor_tracker", None
+            )
+            if survivor_tracker is not None and hasattr(survivor_tracker, "apply_to_anchor"):
+                survivor_tracker.apply_to_anchor(self)
         self._steps_since_reanchor = 0
         if torch.cuda.is_available() and z0.is_cuda:
             torch.cuda.synchronize(z0.device)
@@ -627,86 +614,35 @@ class InitialProbabilityAnchor:
             if isinstance(m_val, torch.Tensor) and m_val.device != device:
                 setattr(self, m_attr, m_val.to(device))
 
-    def _transform_logits_mirror_m8(self, z2d: torch.Tensor, is_3d: bool, step_index: int) -> torch.Tensor:
-        """Pure-tensor M8 canonical L4 logit steering (zero CPU syncs, zero 0.125/0.42/5.5/0.25/1.85 constants)."""
-        M, V = z2d.shape
-        phi0_v = self.phi0[:V].float() if self.phi0 is not None else self.phi_buf[:V].float()
-        buf_v = self.phi_buf[:V].float()
-
-        # Under active SPLIT leaf, steer ONLY along the new branch (never pull back to superseded branch);
-        # otherwise blend strictly by canonical Tie(Phi0, phi_buf) in [0, 1] while keeping Phi0 immutable.
-        if self._mirror_last_state == "SPLIT" and self.mirror_split_leaves:
-            y_node = buf_v
-            branch_tie_t = torch.zeros((), device=z2d.device, dtype=torch.float32)
-        else:
-            branch_tie_t = _tensor_tie(phi0_v, buf_v).reshape(())
-            y_node = branch_tie_t * phi0_v + (1.0 - branch_tie_t) * buf_v
-
-        logp = torch.log_softmax(z2d, dim=-1)
-        probs = logp.exp()
-        entropy = -(probs * logp).sum(dim=-1, keepdim=True)  # [M, 1]
-        # Natural uncertainty gate g_H = H / (H + 1) in [0, 1): 0 at confident syntax, >= 0.5 at forks
-        g_h = entropy / (entropy + 1.0)
-        peak_lp = logp.amax(dim=-1, keepdim=True)
-        # Dynamic entropy candidate window (replaces hardcoded syntax_margin=5.5)
-        cand_mask = (logp >= (peak_lp - 2.0 * entropy.clamp_min(1.0))).to(torch.float32)
-
-        # Center logits over candidate window and compute pure-tensor Tie(z_cand, y_cand) in [0, 1]
-        mask_cnt = cand_mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        z_mean = (z2d * cand_mask).sum(dim=-1, keepdim=True) / mask_cnt
-        z_cand = (z2d - z_mean) * cand_mask
-        y_cand = y_node.unsqueeze(0) * cand_mask
-        tau_step = _tensor_tie(z_cand, y_cand)  # [M, 1], == 0 on orthogonal/opposite SPLIT -> zero force!
-
-        # Pure-tensor zero-sync 8-pair force balance at thought/logit scale (I = tau_step, S = g_H, L = branch_tie)
-        from src.rssf_dynamic_operators import is_rssf_balance_enabled, observe_thought_balance_tensor
-
-        if is_rssf_balance_enabled():
-            d3_m8, ie_m8, _br_m8 = observe_thought_balance_tensor(
-                tau_step=tau_step,
-                entropy=entropy,
-                g_h=g_h,
-                branch_tie=branch_tie_t,
-                step_index=step_index,
-            )
-            # Modulate cap_t smoothly by live 8-force balance (strictly zero-force when tau_step == 0!)
-            bal_scale = torch.where(
-                d3_m8 <= 0.0,
-                torch.full_like(d3_m8, 0.5),
-                (0.75 + 1.25 * ie_m8).clamp(0.5, 1.25),
-            )
-            self._mirror_rssf_steps += int(M)
-            self._mirror_rssf_scale_breaks = self._mirror_rssf_scale_breaks + (d3_m8.squeeze(-1) <= 0.0).sum().detach()
-            self._mirror_rssf_d3_sum = self._mirror_rssf_d3_sum + d3_m8.sum().detach()
-            self._mirror_rssf_ie_sum = self._mirror_rssf_ie_sum + ie_m8.sum().detach()
-        else:
-            bal_scale = 1.0
-        # Dynamic mirror log-odds cap (replaces hardcoded max_log_odds_shift=0.125):
-        # cap_t = g_H * tau_step * 0.5 * min(H, 1.0) * bal_scale
-        cap_t = g_h * tau_step * (0.5 * entropy.clamp_max(1.0)) * bal_scale
-        span = (y_cand.amax(dim=-1, keepdim=True) - y_cand.amin(dim=-1, keepdim=True)).clamp_min(1e-12)
-        delta = y_cand * (cap_t / span)
-
-        raw_top = z2d.argmax(dim=-1)
-        anchored = z2d + delta
-        new_top = anchored.argmax(dim=-1)
-
-        self.telemetry.total_rows_scored += int(M)
-        self.telemetry.fork_rows_gated += (tau_step.squeeze(-1) > 0.0).sum().detach()
-        self.telemetry.argmax_corrections += (raw_top != new_top).sum().detach()
-        self.telemetry.entropy_sum += entropy.sum().detach()
-        self.telemetry.initial_rows_active += (delta.abs().sum(-1) > 0).sum().detach()
-        self.telemetry.initial_logit_l1 += delta.abs().sum().detach()
-        self._mirror_zero_force_steps += (tau_step.squeeze(-1) <= 0.0).sum().detach()
-
+    def _transform_logits_mirror_m8(self,z2d: torch.Tensor,is_3d: bool,step_index: int) -> torch.Tensor:
+        """Keep original/current probabilities and their scar without prescribing logits."""
+        rows,vocab=z2d.shape
+        logp=torch.log_softmax(z2d,dim=-1)
+        probability=logp.exp()
+        entropy=torch.special.entr(probability).sum(dim=-1,keepdim=True)
+        previous=self.mirror_probability_evidence.get("working_log_probs")
+        evidence={"working_log_probs":logp[-1].detach().clone()}
+        if previous is not None:
+            evidence["previous_working_log_probs"]=previous.detach()
+        if self.initial_log_probs is not None:
+            initial=self.initial_log_probs[:vocab].detach().to(device=z2d.device,dtype=torch.float32)
+            original_probability=initial.exp()
+            alpha,residual,_delta=_tensor_directed_contact(original_probability,probability[-1])
+            evidence["initial_log_probs"]=initial
+            evidence["preserved_probability"]=alpha*original_probability
+            evidence["fresh_probability"]=residual.detach().clone()
+        self.mirror_probability_evidence=evidence
+        self.telemetry.total_rows_scored+=int(rows)
+        self.telemetry.entropy_sum+=entropy.sum().detach()
+        self._mirror_zero_force_steps+=int(rows)
         if self.phi0 is not None:
-            chosen_phi = self.phi0.gather(0, new_top[:1])[0].detach()
-            if step_index < 32:
+            top=z2d.argmax(dim=-1)
+            chosen_phi=self.phi0.gather(0,top[:1])[0].detach()
+            if step_index<32:
                 self.telemetry.phi0_chosen_early.append(chosen_phi)
             else:
                 self.telemetry.phi0_chosen_late.append(chosen_phi)
-
-        return anchored.unsqueeze(0) if is_3d else anchored
+        return z2d.unsqueeze(0) if is_3d else z2d
 
     def mirror_stats(self) -> dict[str, Any]:
         zero_force = int(self._mirror_zero_force_steps.item()) if isinstance(self._mirror_zero_force_steps, torch.Tensor) else int(self._mirror_zero_force_steps)
@@ -717,6 +653,11 @@ class InitialProbabilityAnchor:
         return {
             "scale": "M8_mirror_thought_buffer",
             "mirror_mode": self.mirror_mode,
+            "evidence_only": self.observer_only,
+            "initial_field_kind": "raw_probability" if self.observer_only else "contrastive_pmi",
+            "probability_observations": self.telemetry.total_rows_scored,
+            "probability_path_attached": self.probability_path_evidence is not None,
+            "initial_probability_path_preserved": self.initial_probability_path_evidence is not None,
             "last_mirror_state": self._mirror_last_state,
             "revisions": self._mirror_revisions,
             "equal_revisions": self._mirror_equal_revisions,
@@ -739,8 +680,13 @@ class InitialProbabilityAnchor:
             ),
         }
 
+    @property
+    def observer_only(self) -> bool:
+        """Whether decode may archive this anchor outside a static CUDA graph."""
+        return self.mirror_mode and self.rec_anchor_lambda == 0.0
+
     def transform_logits(self, logits: torch.Tensor, past_key_values: Any, step_index: int) -> torch.Tensor:
-        """Apply a bounded prior on current model candidates, retaining original evidence."""
+        """Archive V4 probabilities unchanged; legacy mode applies its explicit bounded prior."""
         if self.phi_buf is None or (not self.mirror_mode and self.alpha <= 0.0):
             return logits
         self._move_to_device(logits.device)
@@ -748,14 +694,15 @@ class InitialProbabilityAnchor:
         is_3d = logits.ndim == 3
         z2d = logits[0].float() if is_3d else logits.float()  # [M, V]
         if self.mirror_mode:
-            return self._transform_logits_mirror_m8(z2d, is_3d, step_index)
+            self._transform_logits_mirror_m8(z2d,is_3d,step_index)
+            return logits  # exact object/dtype/values: the archive does not choose the answer
         M, V = z2d.shape
         initial = self.phi0[:V].float() if self.phi0 is not None else self.phi_buf[:V].float()
         if self.input_field is not None:
             current_input = self.input_field[:V].to(initial.device)
             initial = torch.where(initial*current_input < 0, torch.zeros_like(initial), initial)
         # A fixed original channel survives even if the working field is replaced.
-        phi = self.initial_weight * initial + (1.0 - self.initial_weight) * self.phi_buf[:V].float()
+        work_field = self.phi_buf[:V].float()
 
         probs = torch.softmax(z2d, dim=-1)
         entropy = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1, keepdim=True)  # [M, 1]
@@ -765,16 +712,23 @@ class InitialProbabilityAnchor:
         syntax_mask = (z2d >= (z_max - self.syntax_margin)).to(torch.float32)
 
         raw_top = z2d.argmax(dim=-1)
-        delta = (self.alpha * gate) * (syntax_mask * phi.unsqueeze(0))
-        # Bound every pairwise log-odds change. A static vocabulary prior may
-        # resolve a close alternative, but cannot apply the old 1-2 logit shove
-        # to each new position. Preserve FP32 through sampling to avoid BF16 ties.
-        span = delta.amax(dim=-1,keepdim=True)-delta.amin(dim=-1,keepdim=True)
-        scale = (self.max_log_odds_shift/span.clamp_min(1e-12)).clamp(max=1.0)
-        delta = delta*scale
+        # Bound each pairwise log-odds channel separately before summation so a large
+        # working perturbation cannot crush the initial-channel contribution via joint clipping.
+        cap_init = float(self.initial_weight) * float(self.max_log_odds_shift)
+        cap_work = (1.0 - float(self.initial_weight)) * float(self.max_log_odds_shift)
+        raw_init = (self.alpha * self.initial_weight * gate) * (syntax_mask * initial.unsqueeze(0))
+        span_init = raw_init.amax(dim=-1, keepdim=True) - raw_init.amin(dim=-1, keepdim=True)
+        scale_init = (cap_init / span_init.clamp_min(1e-12)).clamp(max=1.0)
+        initial_delta = raw_init * scale_init
+
+        raw_work = (self.alpha * (1.0 - self.initial_weight) * gate) * (syntax_mask * work_field.unsqueeze(0))
+        span_work = raw_work.amax(dim=-1, keepdim=True) - raw_work.amin(dim=-1, keepdim=True)
+        scale_work = (cap_work / span_work.clamp_min(1e-12)).clamp(max=1.0)
+        work_delta = raw_work * scale_work
+
+        delta = initial_delta + work_delta
         anchored = z2d + delta
         new_top = anchored.argmax(dim=-1)
-        initial_delta = scale * (self.alpha * self.initial_weight * gate) * (syntax_mask * initial.unsqueeze(0))
         self.telemetry.initial_rows_active += (initial_delta.abs().sum(-1) > 0).sum().detach()
         self.telemetry.initial_logit_l1 += initial_delta.abs().sum().detach()
 
@@ -912,8 +866,13 @@ class QuintessentiaThoughtBuffer:
 
         # Capture the original task BEFORE any draft. Every wave, retry and final
         # synthesis receives this same initial field rather than its own replacement.
-        orig_anchor = InitialProbabilityAnchor(alpha=alpha_final, rec_anchor_lambda=rec_anchor_lambda,
-                                              rec_reanchor_every=12)
+        mirror_mode = getattr(self.u_eng, "q1_graphify_feedback", False) == "mirror_scales"
+        orig_anchor = InitialProbabilityAnchor(
+            alpha=alpha_final,
+            rec_anchor_lambda=rec_anchor_lambda,
+            rec_reanchor_every=12,
+            mirror_mode=mirror_mode,
+        )
         from .unified_runtime import forward_step_all_logits
         with _auxiliary_forwards(self.u_eng), torch.no_grad():
             orig_ids, _, _, _ = self.u_eng._prepare_prompt_and_cache(
@@ -979,6 +938,7 @@ class QuintessentiaThoughtBuffer:
             alpha=alpha_final,
             rec_anchor_lambda=rec_anchor_lambda,
             rec_reanchor_every=12,
+            mirror_mode=mirror_mode,
         )
 
         def _merged_prefill(u_e: Any, past_kv: Any, lg_last: torch.Tensor) -> torch.Tensor:

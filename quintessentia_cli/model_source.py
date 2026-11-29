@@ -19,6 +19,10 @@ process working set and was the source of ``0xc0000005`` crashes).
 """
 from __future__ import annotations
 
+import weakref
+
+from .host_memory_pool import pooled_empty, pooled_bytes, pooled_cpu, arena_allowance, PoolExhausted
+
 import collections.abc
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -945,23 +949,27 @@ def _pread_or_seek_into(f: Any, abs_offset: int, view: memoryview, path: str) ->
     if hasattr(os, "pread"):
         done = 0
         fd = f.fileno()
+        has_fadv = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+        # Read in bounded 16 MiB chunks and evict each chunk from Linux page cache immediately so
+        # reading a 2 GiB BF16 lm_head never spikes vmmemWSL by +4 GiB (2 GiB bytes + 2 GiB page cache)!
+        chunk_cap = 16 * 1024 * 1024
         while done < total:
-            chunk = os.pread(fd, total - done, abs_offset + done)
+            req = min(total - done, chunk_cap)
+            c_off = abs_offset + done
+            chunk = os.pread(fd, req, c_off)
             if not chunk:
-                raise OSError(f"{path}: unexpected EOF at offset {abs_offset + done}")
-            view[done : done + len(chunk)] = chunk
-            done += len(chunk)
-        if (
-            total >= _PREAD_FADVISE_MIN_BYTES
-            and hasattr(os, "posix_fadvise")
-            and hasattr(os, "POSIX_FADV_DONTNEED")
-        ):
-            try:
-                os.posix_fadvise(fd, abs_offset, total, os.POSIX_FADV_DONTNEED)
-                _PREAD_FADVISE_STATS["calls"] += 1
-                _PREAD_FADVISE_STATS["bytes"] += total
-            except OSError:
-                pass
+                raise OSError(f"{path}: unexpected EOF at offset {c_off}")
+            clen = len(chunk)
+            view[done : done + clen] = chunk
+            del chunk
+            done += clen
+            if has_fadv and clen >= _PREAD_FADVISE_MIN_BYTES:
+                try:
+                    os.posix_fadvise(fd, c_off, clen, os.POSIX_FADV_DONTNEED)
+                    _PREAD_FADVISE_STATS["calls"] += 1
+                    _PREAD_FADVISE_STATS["bytes"] += clen
+                except OSError:
+                    pass
     else:
         f.seek(abs_offset)
         done = 0
@@ -1028,10 +1036,10 @@ class PreadSafetensorsReader:
                 raise KeyError(f"{key} not in {path}")
             dtype_name, _ = _ST_DTYPES[meta["dtype"]]
             start, end = meta["data_offsets"]
-            buf = bytearray(end - start)
+            buf = pooled_bytes(end - start)
             f = self._file(path)
-            self._read_slice_range(f, base + start, memoryview(buf), path)
-        t = torch.frombuffer(buf, dtype=getattr(torch, dtype_name)) if buf else torch.empty(0, dtype=getattr(torch, dtype_name))
+            self._read_slice_range(f, base + start, memoryview(buf).cast('B'), path)
+        t = torch.frombuffer(buf, dtype=getattr(torch, dtype_name)) if buf else pooled_empty(0, dtype=getattr(torch, dtype_name))
         return t.reshape(meta["shape"])
 
     def read_entries(self, entries: dict[str, tuple[str, str]]) -> dict[str, Any]:
@@ -1079,8 +1087,8 @@ class PreadSafetensorsReader:
                 raise ValueError(f"{key}: stored byte extent does not match matrix shape")
             rows, cols = r1 - r0, c1 - c0
             width, stride = cols * item_bytes, k * item_bytes
-            buf = bytearray(rows * width)
-            target = memoryview(buf)
+            buf = pooled_bytes(rows * width)
+            target = memoryview(buf).cast('B')
             self._slice_stats["slices"] += 1
             self._slice_stats["requested_bytes"] += len(buf)
             self._slice_stats["max_slice_bytes"] = max(self._slice_stats["max_slice_bytes"], len(buf))
@@ -1093,8 +1101,8 @@ class PreadSafetensorsReader:
                     stripe_rows = max(1, self.max_read_bytes // stride)
                     for row in range(r0, r1, stripe_rows):
                         count = min(stripe_rows, r1-row)
-                        scratch = bytearray(count * stride)
-                        view = memoryview(scratch)
+                        scratch = pooled_bytes(count * stride)
+                        view = memoryview(scratch).cast('B')
                         self._slice_stats["max_scratch_bytes"] = max(self._slice_stats["max_scratch_bytes"], len(scratch))
                         self._read_slice_range(f, offset + row*stride, view, path)
                         for j in range(count):
@@ -1109,7 +1117,7 @@ class PreadSafetensorsReader:
                                                target[dst:dst+width], path)
         dtype = getattr(torch, dtype_name)
         return (torch.frombuffer(buf, dtype=dtype).reshape(rows, cols) if buf
-                else torch.empty((rows, cols), dtype=dtype))
+                else pooled_empty((rows, cols), dtype=dtype))
 
     def __call__(self, model_dir: str, stem: str, names: Iterable[str]) -> dict[str, Any]:
         """``weight_reader`` protocol used by the engine: reads ``<model_dir>/<stem>.safetensors``."""
@@ -1147,7 +1155,7 @@ class _ParallelSliceStagingPool:
         self.workers = max(1, int(workers))
         self.slot_bytes = max(4096, int(slot_bytes))
         self._slots = [
-            torch.empty(self.slot_bytes, dtype=torch.uint8, pin_memory=self.use_cuda)
+            pooled_empty(self.slot_bytes, dtype=torch.uint8, pin_memory=self.use_cuda, pool_tag='io_staging')
             for _ in range(2 if self.use_cuda else 1)
         ]
         self._views = [memoryview(s.numpy()) for s in self._slots]
@@ -1184,7 +1192,7 @@ class _ParallelSliceStagingPool:
     def _alloc_page_aligned(size: int) -> tuple[bytearray, int, int]:
         """Allocates a 4096-byte page-aligned buffer without calling `mmap.mmap`."""
         cap = max(4096, (int(size) + 4095) & ~4095)
-        raw = bytearray(cap + 4096)
+        raw = pooled_bytes(cap + 4096, tag='direct_io')
         base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(raw))
         pad = (-base_ptr) & 4095
         return raw, pad, base_ptr + pad
@@ -1226,12 +1234,21 @@ class _ParallelSliceStagingPool:
         except queue.Empty:
             fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
             cap = max(1024 * 1024, (min_aligned_bytes + 4095) & ~4095)
-            buf, pad, ptr = self._alloc_page_aligned(cap)
+            try:
+                buf, pad, ptr = self._alloc_page_aligned(cap)
+            except BaseException:
+                os.close(fd)
+                raise
             with self._lock:
                 self._all_direct_resources.append((fd, None))
         if min_aligned_bytes > cap:
             new_cap = max((min_aligned_bytes + 4095) & ~4095, cap * 2)
-            buf, pad, ptr = self._alloc_page_aligned(new_cap)
+            try:
+                new_buf, new_pad, new_ptr = self._alloc_page_aligned(new_cap)
+            except BaseException:
+                q.put((fd, buf, pad, ptr, cap))
+                raise
+            buf, pad, ptr = new_buf, new_pad, new_ptr
             cap = new_cap
         return fd, buf, pad, ptr, cap, q
 
@@ -1245,7 +1262,13 @@ class _ParallelSliceStagingPool:
         a_off = abs_offset & ~4095
         head = abs_offset - a_off
         a_len = ((head + length + 4095) & ~4095)
-        fd, buf, pad, ptr, cap, q = self._borrow_direct(path, a_len)
+        try:
+            fd, buf, pad, ptr, cap, q = self._borrow_direct(path, a_len)
+        except PoolExhausted:
+            # Aligned O_DIRECT scratch is optional. The caller can positioned-
+            # read into its existing staging slot without another arena copy.
+            _DIRECT_IO_STATS['fallbacks'] += 1
+            return False
         try:
             done = 0
             while done < a_len:
@@ -1259,7 +1282,7 @@ class _ParallelSliceStagingPool:
             if done < head + length:
                 _DIRECT_IO_STATS["fallbacks"] += 1
                 return False
-            with memoryview(buf) as mv:
+            with memoryview(buf).cast('B') as mv:
                 dst_view[:] = mv[pad + head : pad + head + length]
             _DIRECT_IO_STATS["calls"] += 1
             _DIRECT_IO_STATS["bytes"] += length
@@ -1291,7 +1314,7 @@ class _ParallelSliceStagingPool:
                     self._in_flight[i] = False
         self.slot_bytes = max(needed_bytes, self.slot_bytes * 2)
         self._slots = [
-            torch.empty(self.slot_bytes, dtype=torch.uint8, pin_memory=self.use_cuda)
+            pooled_empty(self.slot_bytes, dtype=torch.uint8, pin_memory=self.use_cuda)
             for _ in range(len(self._slots))
         ]
         self._views = [memoryview(s.numpy()) for s in self._slots]
@@ -1320,7 +1343,12 @@ class _ParallelSliceStagingPool:
         merged.append((cur_p, cur_off, cur_dst, cur_n))
         return merged
 
-    def fetch_to_device(self, tasks: list[tuple[str, int, int, int]], total_bytes: int):
+    def fetch_to_device(
+        self,
+        tasks: list[tuple[str, int, int, int]],
+        total_bytes: int,
+        on_cpu_ready: Any = None,
+    ):
         """Executes ``[(path, abs_offset, dst_offset, nbytes), ...]`` into a pinned slot and copies to device."""
         import torch
 
@@ -1361,7 +1389,11 @@ class _ParallelSliceStagingPool:
                 dst_u8 = src_u8.to(device=self.device, non_blocking=True)
                 self._events[idx].record(torch.cuda.current_stream(self.device))
                 self._in_flight[idx] = True
+                if on_cpu_ready is not None:
+                    on_cpu_ready(src_u8)
                 return dst_u8
+            if on_cpu_ready is not None:
+                on_cpu_ready(src_u8)
             return src_u8.clone()
 
     def close(self) -> None:
@@ -1728,6 +1760,13 @@ def dequantize_gguf_tensor(u8: Any, ggml_type: int, dtype: Any = None):
         return (trits * scale).to(dtype)
 
     if ggml_type == GGML_TYPE_MXFP4:
+        nbytes = int(u8.numel())
+        if u8.is_cuda and dtype == torch.bfloat16 and nbytes > 0 and (nbytes % 17) == 0:
+            try:
+                from src.quintessentia_mxfp4_nvrtc import launch_mxfp4_dequant_bf16
+                return launch_mxfp4_dequant_bf16(u8, (nbytes // 17) * 32)
+            except Exception:
+                pass
         blocks = u8.reshape(-1, 17)
         exp_u8 = blocks[:, 0:1].to(torch.int32)
         bits = torch.where(exp_u8 < 2, 0x00200000 << exp_u8, (exp_u8 - 1) << 23)
@@ -1778,6 +1817,10 @@ def _fast_moe_dispatch(
     input_weighted: bool = False,
     packed_loader=None,
     layer_idx=None,
+    fused_mxfp4_fn: Any = None,
+    gpu_l1_fast_fn: Any = None,
+    prefill_observer: Any = None,
+    prefill_batch_size: int = _MAX_EXPERT_DEQUANT_BATCH,
 ):
     """Sync-free MoE router dispatch: batched GEMV/BMM for decode (T=1) and grouped batches for prefill."""
     import torch
@@ -1792,6 +1835,10 @@ def _fast_moe_dispatch(
         return torch.zeros_like(hidden_states)
 
     if T == 1:
+        if gpu_l1_fast_fn is not None and not input_weighted:
+            out_l1 = gpu_l1_fast_fn(self_exp, hidden_states[0], top_k_index, top_k_weights)
+            if out_l1 is not None:
+                return out_l1.to(dtype=hidden_states.dtype)
         # Single-token decode: one D2H read of K integers, zero one_hot/torch.where syncs, batched cuBLAS calls.
         observe = getattr(packed_loader, "observed_route_rows", None)
         observed = observe(layer_idx, top_k_index) if observe is not None else None
@@ -1809,6 +1856,11 @@ def _fast_moe_dispatch(
         comp_dtype = hidden_states.dtype
         w = top_k_weights[0, valid_pos]
         x = hidden_states[0]
+
+        if fused_mxfp4_fn is not None and not input_weighted and hidden_states.device.type == "cuda":
+            fused_out = fused_mxfp4_fn(self_exp, x, exp_ids, w)
+            if fused_out is not None:
+                return fused_out.to(dtype=hidden_states.dtype)
 
         def _run_t1_sub(sub_ids: list[int], sub_w: Any):
             gate_w, up_w, down_w = load_batch_fn(sub_ids, hidden_states.device, comp_dtype, True)
@@ -1870,6 +1922,9 @@ def _fast_moe_dispatch(
     if not by_expert:
         return torch.zeros_like(hidden_states)
 
+    if prefill_observer is not None:
+        prefill_observer({eid: len(bucket[0]) for eid, bucket in by_expert.items()})
+
     hit_list = sorted(by_expert)
     dev = hidden_states.device
     comp_dtype = hidden_states.dtype
@@ -1892,8 +1947,13 @@ def _fast_moe_dispatch(
     all_pos_gpu = torch.tensor(flat_pos, dtype=torch.long, device=dev)
     all_w_gpu = top_k_weights[all_tok_gpu, all_pos_gpu, None]
 
-    for b0 in range(0, len(hit_list), _MAX_EXPERT_DEQUANT_BATCH):
-        batch_ids = hit_list[b0 : b0 + _MAX_EXPERT_DEQUANT_BATCH]
+    eff_prefill_bs = (
+        _MAX_EXPERT_DEQUANT_BATCH
+        if is_short_step
+        else max(_MAX_EXPERT_DEQUANT_BATCH, int(prefill_batch_size or _MAX_EXPERT_DEQUANT_BATCH))
+    )
+    for b0 in range(0, len(hit_list), eff_prefill_bs):
+        batch_ids = hit_list[b0 : b0 + eff_prefill_bs]
         gate_w, up_w, down_w = load_batch_fn(batch_ids, dev, comp_dtype, is_short_step)
         biases = bias_lookup_fn(batch_ids, dev, comp_dtype) if bias_lookup_fn is not None else None
         for local_i in range(len(batch_ids)):
@@ -2154,14 +2214,19 @@ class _HFExpertCacheAndLoader:
     def lookup_biases(self, layer_idx: int, exp_ids: list[int], dev: Any, comp_dtype: Any):
         import torch
 
-        entry = self._biases.get(layer_idx)
-        if entry is None:
+        biases_map = getattr(self, "_biases", None)
+        if not isinstance(biases_map, dict):
             return None
-        gb, ub, db = entry
-        idx_t = torch.tensor(exp_ids, dtype=torch.long, device=self.device)
-        g_sel = gb.index_select(0, idx_t).to(device=dev, dtype=comp_dtype) if gb is not None else None
-        u_sel = ub.index_select(0, idx_t).to(device=dev, dtype=comp_dtype) if ub is not None else None
-        d_sel = db.index_select(0, idx_t).to(device=dev, dtype=comp_dtype) if db is not None else None
+        entry = biases_map.get(layer_idx)
+        if entry is None or len(entry) < 3:
+            return None
+        gb, ub, db = entry[0], entry[1], entry[2]
+        if gb is None and ub is None and db is None:
+            return None
+        idx_cpu = torch.tensor(exp_ids, dtype=torch.long, device="cpu")
+        g_sel = gb.index_select(0, idx_cpu.to(gb.device)).to(device=dev, dtype=comp_dtype) if gb is not None else None
+        u_sel = ub.index_select(0, idx_cpu.to(ub.device)).to(device=dev, dtype=comp_dtype) if ub is not None else None
+        d_sel = db.index_select(0, idx_cpu.to(db.device)).to(device=dev, dtype=comp_dtype) if db is not None else None
         return g_sel, u_sel, d_sel
 
     def _fetch_raw_experts(self, layer_idx: int, exp_ids: list[int], dtype: Any):
@@ -2855,6 +2920,7 @@ class _GGUFExpertCacheAndLoader:
         self._staging = _ParallelSliceStagingPool(
             slot_bytes=max(4096, _MAX_EXPERT_DEQUANT_BATCH * max_expert_bytes),
             device=self.device,
+            workers=max(8, _IO_WORKERS),
         )
 
         if self.device.type == "cuda" and max_expert_bytes > 0 and budget_bytes >= max_expert_bytes * _MAX_EXPERT_DEQUANT_BATCH:
@@ -2862,40 +2928,1105 @@ class _GGUFExpertCacheAndLoader:
         else:
             num_slots = 0
 
+        from .slot_arena import allocate_slot_arena
         self.num_slots = num_slots
         self.arena = (
-            torch.empty((num_slots, max_expert_bytes), dtype=torch.uint8, device=self.device)
+            allocate_slot_arena(
+                (num_slots, max_expert_bytes), dtype=torch.uint8, device=self.device)
             if num_slots > 0
             else None
         )
+        self.num_slots = int(self.arena.shape[0]) if self.arena is not None else 0
         self._lru: "OrderedDict[tuple[int, int], int]" = OrderedDict()
+        # Combinatorial Multi-Cube L2 Host RAM + LFU-LRU Core Cube + Precision-Gated Prefetcher
+        self.host_hits = 0
+        self.prefetch_hits = 0
+        self.prefetch_submitted = 0
+        self.prefetch_ready_at_demand = 0
+        self.prefetch_late_at_demand = 0
+        self.gpu_l1_fast_layers = 0
+        self._total_experts = total_experts
+        self._host_slots = 0
+        self._host_arena: Any = None
+        self._host_lru: "OrderedDict[tuple[int, int], int]" = OrderedDict()
+        self._host_free_slots: list[int] = []
+        self._h2d_pin: Any = None
+        self._d2h_pin: Any = None
+        self._h2d_event: Any = None
+        self._stage_gpu: Any = None
+        self._freq: dict[tuple[int, int], int] = {}
+        self._freq_ticks = 0
+        self._force_l1_refresh = False
+        self._prefill_l1_targets: dict[int, set[int]] = {}
+        self._prefill_l2_targets: dict[int, set[int]] = {}
+        self._route_trans: dict[tuple[int, int], dict[int, int]] = {}
+        self._route_trans_h: dict[tuple[int, int, int], dict[int, int]] = {}  # (horizon 1..3, src_layer, src_eid) -> {dst_eid: cnt}
+        self._last_layer_top1: dict[int, int] = {}
+        self._last_layer_eids: dict[int, tuple[int, ...]] = {}
+        self._pregating_layers: list[Any] = []
+        self._pregating_hooks: list[Any] = []
+        self._pregating_active: bool = False
+        self._l1_slot_map_gpu: dict[int, Any] = {}
+        self._l1_eids_by_layer: dict[int, set[int]] = {}
+        self._l1_eids_tracked: bool = False
+        if self.arena is not None and self.device.type == "cuda":
+            for _li, _meta in self._layer_meta.items():
+                self._l1_slot_map_gpu[_li] = torch.full(
+                    (int(_meta["num_experts"]),), -1, dtype=torch.int32, device=self.device
+                )
+        self._cache_lock = threading.RLock()
+        self._closed = False
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_pool: ThreadPoolExecutor | None = None
+        self._prefetch_futures: dict[tuple[int, int], Any] = {}
+        self._prefetch_ready: "OrderedDict[tuple[int, int], Any]" = OrderedDict()
+        self._pf_fd_lock = threading.Lock()
+        self._pf_fds: dict[str, int] = {}
+        # Fixed zero-allocation pinned DMA pool for background O_DIRECT prefetch (0 page faults, 0 main-thread memcpy!)
+        self._pf_slot_lock = threading.Lock()
+        self._pf_pool_bufs: list[Any] = []
+        self._pf_free_slots: list[tuple[int, Any]] = []
+        self._pf_pool_cap = 16
+
+    def configure_gpu_cache(self, budget_bytes: int) -> int:
+        """Install an optional bounded-block L1 and its routing maps together."""
+        import torch
+        from .slot_arena import allocate_slot_arena
+        with self._cache_lock:
+            if self._closed or self.arena is not None or self.max_expert_bytes <= 0:
+                return self.num_slots
+            slots = min(self._total_experts,max(0,int(budget_bytes))//self.max_expert_bytes)
+            if slots < 4 or self.device.type != 'cuda':
+                return 0
+            arena = allocate_slot_arena((slots,self.max_expert_bytes),dtype=torch.uint8,device=self.device)
+            self.arena = arena
+            self.num_slots = int(arena.shape[0]) if arena is not None else 0
+            if arena is not None:
+                for layer,meta in self._layer_meta.items():
+                    self._l1_slot_map_gpu[layer] = torch.full(
+                        (int(meta['num_experts']),),-1,dtype=torch.int32,device=self.device)
+            return self.num_slots
+
+    def configure_host_cache(self, host_budget_bytes: int) -> int:
+        """Allocate a strict zero-swap L2 Host RAM uint8 arena (populated CPU-side with ZERO D2H)."""
+        import torch
+
+        with self._cache_lock:
+            if self._closed or self._host_arena is not None or self.max_expert_bytes <= 0 or host_budget_bytes <= 0:
+                return self._host_slots
+            from .cache_budget import read_host_cache_memory, safe_host_arena_bytes
+            memory = read_host_cache_memory()
+            pin_bytes = (
+                max(4, _MAX_EXPERT_DEQUANT_BATCH) * self.max_expert_bytes
+                if self.device.type == "cuda" and self._h2d_pin is None else 0
+            )
+            avail_cap = arena_allowance(host_budget_bytes, pin_bytes,
+                                       lambda: safe_host_arena_bytes(host_budget_bytes, memory, auxiliary_bytes=pin_bytes))
+            self._host_cache_budget_probe = {
+                **memory.as_dict(), "requested_bytes": int(host_budget_bytes),
+                "dma_workspace_bytes": pin_bytes, "arena_allowance_bytes": avail_cap,
+            }
+            rem_experts = max(0, self._total_experts - self.num_slots)
+            n_h = min(rem_experts, avail_cap // self.max_expert_bytes)
+            if n_h <= 0:
+                return 0
+            try:
+                self._host_arena = pooled_empty((n_h, self.max_expert_bytes), dtype=torch.uint8, pool_tag='moe_l2')
+                self._host_slots = n_h
+                self._host_free_slots = list(range(n_h - 1, -1, -1))
+                if self.device.type == "cuda":
+                    if self._h2d_pin is None:
+                        self._h2d_pin = pooled_empty(
+                            (max(4, _MAX_EXPERT_DEQUANT_BATCH), self.max_expert_bytes),
+                            dtype=torch.uint8,
+                            pin_memory=True,
+                            pool_tag='expert_dma',
+                        )
+                    if self._h2d_event is None:
+                        self._h2d_event = torch.cuda.Event()
+            except Exception:
+                self._host_arena = None
+                self._host_slots = 0
+                self._host_free_slots.clear()
+            return self._host_slots
 
     def stats(self) -> dict[str, Any]:
-        total = self.hits + self.misses
-        arena_bytes = int(self.arena.numel()) if self.arena is not None else 0
-        return {
-            "slots": self.num_slots,
-            "used_slots": len(self._lru),
-            "arena_mib": round(arena_bytes / (1024 ** 2), 1),
-            "hits": self.hits,
-            "misses": self.misses,
-            "hit_rate_pct": round(100.0 * self.hits / max(1, total), 1) if total > 0 else 0.0,
-        }
+        with self._cache_lock:
+            total = self.hits + self.host_hits + self.prefetch_hits + self.misses
+            arena_bytes = int(self.arena.numel()) if self.arena is not None else 0
+            host_bytes = int(self._host_arena.numel()) if self._host_arena is not None else 0
+            eff_hits = self.hits + self.host_hits + self.prefetch_hits
+            cold_demands = self.prefetch_hits + self.misses
+            return {
+                "slots": self.num_slots,
+                "used_slots": len(self._lru),
+                "arena_mib": round(arena_bytes / (1024 ** 2), 1),
+                "arena_blocks": len(self.arena.blocks) if hasattr(self.arena, 'blocks') else int(self.arena is not None),
+                "largest_arena_allocation_mib": round(max(
+                    (b.numel()*b.element_size() for b in self.arena.blocks), default=0
+                ) / (1024**2), 1) if hasattr(self.arena, 'blocks') else round(arena_bytes/(1024**2),1),
+                "host_slots": self._host_slots,
+                "used_host_slots": len(self._host_lru),
+                "host_arena_mib": round(host_bytes / (1024 ** 2), 1),
+                "hits": self.hits,
+                "host_hits": self.host_hits,
+                "prefetch_hits": self.prefetch_hits,
+                "prefetch_submitted": self.prefetch_submitted,
+                "prefetch_ready_at_demand": self.prefetch_ready_at_demand,
+                "prefetch_late_at_demand": self.prefetch_late_at_demand,
+                "prefetch_precision_pct": round(100.0 * self.prefetch_hits / max(1, self.prefetch_submitted), 1)
+                if self.prefetch_submitted > 0 else 0.0,
+                "prefetch_recall_pct": round(100.0 * self.prefetch_hits / max(1, cold_demands), 1)
+                if cold_demands > 0 else 0.0,
+                "prefetch_source": "pre_gating" if self._pregating_active else "markov",
+                "gpu_l1_fast_layers": self.gpu_l1_fast_layers,
+                "misses": self.misses,
+                "hit_rate_pct": round(100.0 * eff_hits / max(1, total), 1) if total > 0 else 0.0,
+            }
+
+    def _peek_l1_victim(self, protected: set[tuple[int, int]]) -> tuple[tuple[int, int] | None, int, int]:
+        """LFU-LRU Core Cube scan: inspect oldest 12 unprotected LRU entries and find lowest-frequency victim."""
+        best_key: tuple[int, int] | None = None
+        best_slot = -1
+        best_freq = 1 << 30
+        scanned = 0
+        for k, s in self._lru.items():
+            if k in protected:
+                continue
+            f = self._freq.get(k, 1)
+            if f < best_freq:
+                best_freq = f
+                best_key = k
+                best_slot = s
+                if f <= 1:
+                    break
+            scanned += 1
+            if scanned >= 12:
+                break
+        return best_key, best_slot, best_freq
+
+    def _should_admit_l1(self, key: tuple[int, int], protected: set[tuple[int, int]], *, from_l2: bool = False) -> bool:
+        """Adaptive 2Q/SLRU L1 Core admission:
+        - Free L1 slot -> always admit.
+        - Force L1 refresh (Mirror SPLIT re-tokenization) -> always admit so L1 tracks the new semantic branch.
+        - Promoted from L2 RAM (proven 2nd+ reuse) -> always admit into L1 Core (prevents topic ossification!).
+        - Cold disk read -> admit only if already seen before (freq >= 2); first-time guests stage into L2 RAM first.
+        """
+        if self.arena is None or self.num_slots <= 0:
+            return False
+        if self._force_l1_refresh:
+            return True
+        if len(self._lru) < self.num_slots:
+            return True
+        if from_l2:
+            return True
+        return self._freq.get(key, 1) >= 2
+
+    def _set_l1_slot_gpu(self, key: tuple[int, int], slot: int) -> None:
+        self._l1_eids_tracked = True
+        layer_set = self._l1_eids_by_layer.setdefault(key[0], set())
+        if int(slot) >= 0:
+            layer_set.add(int(key[1]))
+        else:
+            layer_set.discard(int(key[1]))
+        tbl = self._l1_slot_map_gpu.get(key[0])
+        if tbl is not None and 0 <= key[1] < int(tbl.shape[0]):
+            tbl[key[1]] = int(slot)
+
+    def _insert_l2_single_u8(self, key: tuple[int, int], row_u8: Any) -> None:
+        if self._host_arena is None:
+            return
+        tot = int(row_u8.numel())
+        if tot <= 0 or tot > int(self._host_arena.shape[1]):
+            return
+        if key in self._lru or key in self._host_lru:
+            return
+        if self._host_free_slots:
+            h_slot = self._host_free_slots.pop()
+        elif self._host_lru:
+            _, h_slot = self._host_lru.popitem(last=False)
+        else:
+            return
+        self._host_arena[h_slot, :tot].copy_(row_u8)
+        self._host_lru[key] = h_slot
+
+    def _admit_l1_slot(self, key: tuple[int, int], protected: set[tuple[int, int]]) -> int:
+        """Zero-D2H L1 admission: replaces lowest-frequency LRU victim (same-layer preferred on SPLIT refresh)."""
+        with self._cache_lock:
+            if key in self._host_lru:
+                self._host_free_slots.append(self._host_lru.pop(key))
+            evicted_key: tuple[int, int] | None = None
+            if len(self._lru) < self.num_slots:
+                s_idx = len(self._lru)
+            else:
+                v_key = None
+                s_idx = -1
+                if self._force_l1_refresh:
+                    # Preserve per-layer L1 balance during SPLIT refresh by evicting oldest unprotected slot of SAME layer
+                    # whenever this layer already holds >= target quota.
+                    tgt_l = key[0]
+                    per_l = max(4, self.num_slots // max(1, len(self._layer_meta)))
+                    same_l = [(k, s) for k, s in self._lru.items() if k[0] == tgt_l]
+                    if len(same_l) >= per_l:
+                        for k_c, s_c in same_l:
+                            if k_c not in protected:
+                                v_key, s_idx = k_c, s_c
+                                break
+                if v_key is None:
+                    v_key, s_idx, _ = self._peek_l1_victim(protected)
+                if v_key is None:
+                    evicted_key, s_idx = self._lru.popitem(last=False)
+                else:
+                    evicted_key = v_key
+                    del self._lru[v_key]
+            if evicted_key is not None:
+                self._set_l1_slot_gpu(evicted_key, -1)
+            self._lru[key] = s_idx
+            self._set_l1_slot_gpu(key, s_idx)
+            return s_idx
+
+    def _insert_l2_from_cpu_grouped(
+        self,
+        layer_idx: int,
+        src_u8: Any,
+        disk_eids: list[int],
+        store_indices: list[int],
+        bg: int,
+        bu: int,
+        bd: int,
+    ) -> None:
+        """CPU-side zero-D2H L2 shadow insert overlapped directly with PCIe H2D transfer."""
+        if self._host_arena is None or not store_indices:
+            return
+        k = len(disk_eids)
+        u_dst0 = k * bg
+        d_dst0 = k * (bg + bu)
+        tot = bg + bu + bd
+        for idx in store_indices:
+            key = (layer_idx, disk_eids[idx])
+            if key in self._lru or key in self._host_lru:
+                continue
+            if self._host_free_slots:
+                h_slot = self._host_free_slots.pop()
+            elif self._host_lru:
+                _, h_slot = self._host_lru.popitem(last=False)
+            else:
+                return
+            row = self._host_arena[h_slot]
+            row[:bg].copy_(src_u8[idx * bg : (idx + 1) * bg])
+            row[bg : bg + bu].copy_(src_u8[u_dst0 + idx * bu : u_dst0 + (idx + 1) * bu])
+            row[bg + bu : tot].copy_(src_u8[d_dst0 + idx * bd : d_dst0 + (idx + 1) * bd])
+            self._host_lru[key] = h_slot
+
+    def _get_pf_fd(self, path: str) -> int:
+        with self._pf_fd_lock:
+            fd = self._pf_fds.get(path)
+            if fd is None:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                self._pf_fds[path] = fd
+            return fd
+
+    def _borrow_pf_slot(self, tot: int):
+        """Borrow a pre-allocated pinned CPU slot for background O_DIRECT prefetch (0 mmap/page-faults)."""
+        import torch
+
+        with self._pf_slot_lock:
+            if not self._pf_pool_bufs and self.max_expert_bytes > 0:
+                pin_ok = self.device.type == "cuda"
+                n_cap = max(4, int(self._pf_pool_cap))
+                sz = max(int(tot), int(self.max_expert_bytes))
+                for sid in range(n_cap):
+                    buf = pooled_empty(sz, dtype=torch.uint8, pin_memory=pin_ok)
+                    self._pf_pool_bufs.append(buf)
+                    self._pf_free_slots.append((sid, None))
+            if not self._pf_free_slots:
+                return None, None
+            sid, ev = self._pf_free_slots.pop()
+            buf = self._pf_pool_bufs[sid]
+        if ev is not None:
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
+        return sid, buf
+
+    def _release_pf_slot(self, sid: int, ev: Any = None) -> None:
+        if sid is None or sid < 0:
+            return
+        with self._pf_slot_lock:
+            if sid < len(self._pf_pool_bufs):
+                self._pf_free_slots.append((sid, ev))
+
+    def _recycle_future_slot(self, fut: Any) -> None:
+        """Ensure any pinned buffer returned by a stale/discarded future is returned to the pool."""
+        def _cb(done_f):
+            try:
+                if done_f.cancelled():
+                    return
+                res = done_f.result()
+                if isinstance(res, tuple) and len(res) == 2:
+                    self._release_pf_slot(res[0], None)
+            except Exception:
+                pass
+
+        if fut.done():
+            _cb(fut)
+        else:
+            fut.add_done_callback(_cb)
+
+    def _read_single_expert_cpu_u8(self, layer_idx: int, eid: int):
+        """Background thread-safe positioned read of 1 expert `[gate|up|down]` via O_DIRECT into a reusable pinned slot."""
+        meta = self._layer_meta[layer_idx]
+        bg, bu, bd, tot = int(meta["bg"]), int(meta["bu"]), int(meta["bd"]), int(meta["tot"])
+        sid, out = self._borrow_pf_slot(tot)
+        if out is None:
+            return None
+        try:
+            mv = memoryview(out.numpy())[:tot]
+            if meta["kind"] == "3d":
+                specs = (
+                    (str(meta["gate"].get("shard_path") or self.default_gguf_str), int(meta["gate"]["abs_offset"]) + eid * bg, 0, bg),
+                    (str(meta["up"].get("shard_path") or self.default_gguf_str), int(meta["up"]["abs_offset"]) + eid * bu, bg, bu),
+                    (str(meta["down"].get("shard_path") or self.default_gguf_str), int(meta["down"]["abs_offset"]) + eid * bd, bg + bu, bd),
+                )
+            else:
+                ent = meta["by_id"][eid]
+                specs = (
+                    (str(ent["gate"].get("shard_path") or self.default_gguf_str), int(ent["gate"]["abs_offset"]), 0, bg),
+                    (str(ent["up"].get("shard_path") or self.default_gguf_str), int(ent["up"]["abs_offset"]), bg, bu),
+                    (str(ent["down"].get("shard_path") or self.default_gguf_str), int(ent["down"]["abs_offset"]), bg + bu, bd),
+                )
+            staging = getattr(self, "_staging", None)
+            if staging is not None:
+                for spec in specs:
+                    staging._read_one(spec, mv)
+                return (sid, out)
+            for path, off, dst, nbytes in specs:
+                fd = self._get_pf_fd(path)
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+                    except OSError:
+                        pass
+                pos = 0
+                if hasattr(os, "pread"):
+                    while pos < nbytes:
+                        chunk = os.pread(fd, nbytes - pos, off + pos)
+                        if not chunk:
+                            break
+                        mv[dst + pos : dst + pos + len(chunk)] = chunk
+                        pos += len(chunk)
+                else:
+                    with self._pf_fd_lock:
+                        os.lseek(fd, off, os.SEEK_SET)
+                        while pos < nbytes:
+                            chunk = os.read(fd, nbytes - pos)
+                            if not chunk:
+                                break
+                            mv[dst + pos : dst + pos + len(chunk)] = chunk
+                            pos += len(chunk)
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    try:
+                        os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+            return (sid, out)
+        except Exception:
+            self._release_pf_slot(sid, None)
+            raise
+
+    def bind_external_expert_cache(self, cache: Any) -> None:
+        """Share residency knowledge, not ownership or control of the Q1/ABC path."""
+        self._external_expert_cache_ref = weakref.ref(cache) if cache is not None else None
+
+    def _external_expert_cache(self):
+        ref = getattr(self, '_external_expert_cache_ref', None)
+        return ref() if ref is not None else None
+
+    def _has_external_expert_cache(self) -> bool:
+        return self.device.type == 'cuda' and self._external_expert_cache() is not None
+
+    def _expert_is_resident(self, key) -> bool:
+        if key in self._lru or key in self._host_lru:
+            return True
+        cache = self._external_expert_cache()
+        return cache is not None and (key in cache._lru or key in cache._host_lru)
+
+    def attach_pregating_layers(self, layers: Any) -> int:
+        """Attach zero-substitution Pre-Gating prefetch hooks across all MoE layers (model-agnostic num_layers).
+
+        At exact layer L (T=1), applies future layers' tiny resident routers + post_attention_layernorm
+        to the exact live residual output h_L:
+          - Verified on GPTOSS-120B: L->L+1 top-4 = 91.0% prec / 90.0% cold-miss recall,
+            L->L+2 top-4 = 82.6% prec / 81.0% cold-miss recall, L->L+3 top-2 = 90.4% prec!
+        ONLY queues cold experts (absent from L1 & L2) for background disk read with POSIX_FADV_DONTNEED;
+        NEVER substitutes missing experts (100% exact mode preserved).
+        """
+        for hk in self._pregating_hooks:
+            try:
+                hk.remove()
+            except Exception:
+                pass
+        self._pregating_hooks.clear()
+        self._pregating_layers = list(layers)
+        self._pregating_active = False
+        if not hasattr(os, "pread") and getattr(self, "_staging", None) is None:
+            return 0
+        # Verify at least 2 layers have resident router/gate + post_attention_layernorm
+        eligible = 0
+        for li, lyr in enumerate(self._pregating_layers):
+            mlp = getattr(lyr, "mlp", None)
+            rtr = getattr(mlp, "router", None) or getattr(mlp, "gate", None)
+            norm = getattr(lyr, "post_attention_layernorm", None)
+            if rtr is not None and hasattr(rtr, "weight") and norm is not None and li in self._layer_meta:
+                eligible += 1
+        if eligible < 2:
+            return 0
+
+        for li, lyr in enumerate(self._pregating_layers):
+            if li not in self._layer_meta:
+                continue
+
+            def _make_hook(layer_id: int):
+                def _post_layer_hook(_m, _inp, out):
+                    if os.environ.get("QUINTESSENTIA_DISABLE_PREFETCH") == "1" or os.environ.get("QUINTESSENTIA_DISABLE_PREGATING") == "1":
+                        return
+                    h = out[0] if isinstance(out, tuple) else out
+                    if h is None or h.ndim != 3 or int(h.shape[1]) != 1:
+                        return
+                    if h.device != self.device:
+                        return
+                    self._schedule_pregating_prefetch(layer_id, h[0, 0])
+                return _post_layer_hook
+
+            self._pregating_hooks.append(lyr.register_forward_hook(_make_hook(li)))
+        self._pregating_active = True
+        return len(self._pregating_hooks)
+
+    def prefetch_expert_regions(self, regions: dict[int, list[int]], *, current_layer: int) -> int:
+        """Queue raw host reads from prefill forecasts, independently of GPU B.
+
+        No expert is executed/admitted to a compute cache here. Actual routing
+        consumes matching bytes; stale predictions release their DMA leases.
+        """
+        if self._closed or os.environ.get('QUINTESSENTIA_DISABLE_PREFETCH') == '1':
+            return 0
+        keep = set(map(int, regions)) | {int(current_layer)}
+        keys = []
+        with self._cache_lock:
+            for layer, eids in regions.items():
+                meta = self._layer_meta.get(int(layer))
+                if meta is None:
+                    continue
+                for eid in eids:
+                    key = (int(layer), int(eid))
+                    if 0 <= key[1] < meta['num_experts'] and not self._expert_is_resident(key) and key not in keys:
+                        keys.append(key)
+        with self._prefetch_lock:
+            for key in list(self._prefetch_futures):
+                if key[0] not in keep:
+                    future = self._prefetch_futures.pop(key)
+                    future.cancel()
+                    self._recycle_future_slot(future)
+            for key in list(self._prefetch_ready):
+                if key[0] not in keep:
+                    old = self._prefetch_ready.pop(key)
+                    if isinstance(old, tuple) and len(old) == 2:
+                        self._release_pf_slot(old[0], None)
+            if self._prefetch_pool is None:
+                self._prefetch_pool = ThreadPoolExecutor(max_workers=4)
+            budget = max(0, min(4, 12 - len(self._prefetch_futures) - len(self._prefetch_ready)))
+            added = 0
+            for key in keys:
+                if added >= budget:
+                    break
+                if key in self._prefetch_ready or key in self._prefetch_futures:
+                    continue
+                self._prefetch_futures[key] = self._prefetch_pool.submit(self._read_single_expert_cpu_u8, *key)
+                self.prefetch_submitted += 1
+                added += 1
+            return added
+
+    def _schedule_pregating_prefetch(self, layer_idx: int, h_res_1d: Any) -> None:
+        """Apply future layers' resident routers (L+2 top-4, L+3 top-2, L+1 top-4) to exact h_L and prefetch cold misses."""
+        import torch
+        import torch.nn.functional as F
+
+        n_layers = len(self._pregating_layers)
+        if layer_idx + 1 >= n_layers or (self.arena is None and not self._has_external_expert_cache()):
+            return
+        # Skip while inside CUDA graph capture (hooks are inactive in exact CUDAGraph anyway, safety guard)
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return
+
+        # Horizon plan tuned from Bench10 + Margin Gate (eliminates low-confidence wasted NVMe reads!):
+        #   L+2 & L+3 give ~44-66 ms lead time so reads finish BEFORE demand (zero single-thread stall!).
+        base_margin = float(os.environ.get("QUINTESSENTIA_PREGATING_MARGIN", "0.2"))
+        if os.environ.get("QUINTESSENTIA_PREGATING_NO_L1", "1") == "1":
+            plan = ((2, 4, 1.0), (3, 2, 1.3))
+        else:
+            plan = ((2, 4, 1.0), (3, 2, 1.4), (1, 4, 0.5))
+        h_vec = h_res_1d.detach().unsqueeze(0)
+        idx_tensors: list[tuple[int, Any, Any]] = []
+        with torch.no_grad():
+            for horizon, k_pred, m_scale in plan:
+                tgt = layer_idx + horizon
+                if tgt >= n_layers or tgt not in self._layer_meta:
+                    continue
+                tgt_lyr = self._pregating_layers[tgt]
+                mlp = getattr(tgt_lyr, "mlp", None)
+                rtr = getattr(mlp, "router", None) or getattr(mlp, "gate", None)
+                norm = getattr(tgt_lyr, "post_attention_layernorm", None)
+                if rtr is None or norm is None:
+                    continue
+                rw = getattr(rtr, "weight", None)
+                if rw is None or rw.device != h_vec.device:
+                    continue
+                rb = getattr(rtr, "bias", None)
+                h_n = norm(h_vec)
+                if h_n.dtype != rw.dtype:
+                    h_n = h_n.to(rw.dtype)
+                lg = F.linear(h_n, rw, rb)[0]
+                n_exp = int(lg.shape[0])
+                top_k_act = int(getattr(rtr, "top_k", getattr(mlp, "top_k", 4)))
+                k_eff = min(k_pred, n_exp)
+                k_pull = min(max(k_eff, top_k_act + 1), n_exp)
+                tk = torch.topk(lg, k_pull, dim=-1)
+                if base_margin > 0.0 and k_pull > top_k_act:
+                    boundary = tk.values[top_k_act]
+                    keep = (tk.values[:k_eff] - boundary) >= (base_margin * m_scale)
+                else:
+                    keep = torch.ones((k_eff,), dtype=torch.bool, device=lg.device)
+                idx_tensors.append((tgt, tk.indices[:k_eff], keep))
+
+        if not idx_tensors:
+            return
+        # Single tiny D2H transfer for all predicted expert ids + keep mask across horizons (~100 bytes!)
+        cat_ids = torch.cat([t for _, t, _ in idx_tensors], dim=0).cpu().tolist()
+        cat_keep = torch.cat([m for _, _, m in idx_tensors], dim=0).cpu().tolist()
+        to_fetch: list[tuple[int, int]] = []
+        off = 0
+        with self._cache_lock:
+            for tgt, t, _ in idx_tensors:
+                cnt = int(t.numel())
+                for eid, ok in zip(cat_ids[off : off + cnt], cat_keep[off : off + cnt]):
+                    if not ok:
+                        continue
+                    k = (tgt, int(eid))
+                    if self._expert_is_resident(k) or k in to_fetch:
+                        continue
+                    to_fetch.append(k)
+                off += cnt
+
+        if not to_fetch:
+            return
+        with self._prefetch_lock:
+            if self._closed:
+                return
+            if self._prefetch_pool is None:
+                pg_workers = max(1, min(8, int(os.environ.get("QUINTESSENTIA_PREGATING_WORKERS", "2"))))
+                self._prefetch_pool = ThreadPoolExecutor(max_workers=pg_workers, thread_name_prefix="quint-moe-pg")
+            stale_r = [rk for rk in self._prefetch_ready if rk[0] <= layer_idx or (layer_idx == 0 and rk[0] > 4)]
+            for rk in stale_r:
+                old_r = self._prefetch_ready.pop(rk, None)
+                if isinstance(old_r, tuple) and len(old_r) == 2:
+                    self._release_pf_slot(old_r[0], None)
+            stale_f = [fk for fk in self._prefetch_futures if fk[0] <= layer_idx or (layer_idx == 0 and fk[0] > 4)]
+            for fk in stale_f:
+                f_old = self._prefetch_futures.pop(fk, None)
+                if f_old is not None:
+                    if not f_old.done():
+                        f_old.cancel()
+                    self._recycle_future_slot(f_old)
+            while len(self._prefetch_ready) > 12:
+                _, old_r = self._prefetch_ready.popitem(last=False)
+                if isinstance(old_r, tuple) and len(old_r) == 2:
+                    self._release_pf_slot(old_r[0], None)
+            # Cap live in-flight futures to fixed pinned pool size (<=12 * 12.6 MiB ≈ 151 MiB)
+            if len(self._prefetch_futures) >= 12:
+                return
+            budget = min(4, 12 - len(self._prefetch_futures))
+            added = 0
+            for k in to_fetch:
+                if k in self._prefetch_ready or k in self._prefetch_futures:
+                    continue
+                fut = self._prefetch_pool.submit(self._read_single_expert_cpu_u8, k[0], k[1])
+                self._prefetch_futures[k] = fut
+                self.prefetch_submitted += 1
+                added += 1
+                if added >= budget:
+                    break
+
+    def _schedule_next_layer_prefetch(self, layer_idx: int, active_eids: Any) -> None:
+        """Multi-horizon Markov L -> L+2, L+3, L+1 prefetch (fallback when Pre-Gating hooks are not active)."""
+        if self._closed or self._pregating_active or os.environ.get("QUINTESSENTIA_DISABLE_PREFETCH") == "1":
+            return
+        if not hasattr(os, "pread") and getattr(self, "_staging", None) is None:
+            return
+        eids = [int(active_eids)] if isinstance(active_eids, int) else [int(e) for e in active_eids]
+        if not eids:
+            return
+        to_fetch: list[tuple[int, int]] = []
+        # Prioritize horizon d=2, then d=3 (enough NVMe lead time!), then d=1 as fallback
+        with self._cache_lock:
+            for horizon in (2, 3, 1):
+                tgt_layer = layer_idx + horizon
+                if tgt_layer not in self._layer_meta:
+                    continue
+                score_map: dict[int, float] = {}
+                weight_norm = 0.0
+                for rank, src_eid in enumerate(eids):
+                    trans = self._route_trans_h.get((horizon, layer_idx, src_eid))
+                    if not trans and horizon == 1:
+                        trans = self._route_trans.get((layer_idx, src_eid))
+                    if not trans:
+                        continue
+                    total_out = sum(trans.values())
+                    if total_out < 3:
+                        continue
+                    rw = 1.0 / float(rank + 1)
+                    weight_norm += rw
+                    denom = max(1.0, float(total_out) / max(1.0, float(len(eids))))
+                    for e_next, cnt in trans.items():
+                        if cnt < 2:
+                            continue
+                        prob_est = min(1.0, float(cnt) / denom)
+                        score_map[e_next] = score_map.get(e_next, 0.0) + rw * prob_est
+                if not score_map or weight_norm <= 0.0:
+                    continue
+                cands = sorted(
+                    ((e_next, sc / weight_norm) for e_next, sc in score_map.items()),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )
+                min_conf = 0.45 if horizon >= 2 else 0.50
+                for e_next, conf in cands:
+                    if conf < min_conf:
+                        break
+                    k = (tgt_layer, e_next)
+                    if self._expert_is_resident(k) or k in to_fetch:
+                        continue
+                    to_fetch.append(k)
+                    if len(to_fetch) >= 2:
+                        break
+                if len(to_fetch) >= 2:
+                    break
+        if not to_fetch:
+            return
+        with self._prefetch_lock:
+            if self._closed:
+                return
+            if self._prefetch_pool is None:
+                self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="quint-moe-pf")
+            stale_r = [rk for rk in self._prefetch_ready if rk[0] <= layer_idx or (layer_idx == 0 and rk[0] > 4)]
+            for rk in stale_r:
+                old_r = self._prefetch_ready.pop(rk, None)
+                if isinstance(old_r, tuple) and len(old_r) == 2:
+                    self._release_pf_slot(old_r[0], None)
+            stale_f = [fk for fk in self._prefetch_futures if fk[0] <= layer_idx or (layer_idx == 0 and fk[0] > 4)]
+            for fk in stale_f:
+                f_old = self._prefetch_futures.pop(fk, None)
+                if f_old is not None:
+                    if not f_old.done():
+                        f_old.cancel()
+                    self._recycle_future_slot(f_old)
+            while len(self._prefetch_ready) > 8:
+                _, old_r = self._prefetch_ready.popitem(last=False)
+                if isinstance(old_r, tuple) and len(old_r) == 2:
+                    self._release_pf_slot(old_r[0], None)
+            if len(self._prefetch_futures) >= 12:
+                return
+            budget = min(len(to_fetch), 12 - len(self._prefetch_futures))
+            added = 0
+            for k in to_fetch:
+                if k in self._prefetch_ready or k in self._prefetch_futures:
+                    continue
+                fut = self._prefetch_pool.submit(self._read_single_expert_cpu_u8, k[0], k[1])
+                self._prefetch_futures[k] = fut
+                self.prefetch_submitted += 1
+                added += 1
+                if added >= budget:
+                    break
+
+    def _pop_prefetched_cpu(self, key: tuple[int, int]):
+        with self._prefetch_lock:
+            t = self._prefetch_ready.pop(key, None)
+            if t is not None:
+                self.prefetch_ready_at_demand += 1
+                return t
+            fut = self._prefetch_futures.pop(key, None)
+        if fut is not None:
+            was_ready = fut.done()
+            try:
+                res = fut.result(timeout=5.0)
+                if res is not None:
+                    if was_ready:
+                        self.prefetch_ready_at_demand += 1
+                    else:
+                        self.prefetch_late_at_demand += 1
+                return res
+            except Exception:
+                self._recycle_future_slot(fut)
+                return None
+        return None
+
+    def try_forward_fused_mxfp4_t1_all_l1_gpu(
+        self,
+        layer_idx: int,
+        self_exp: Any,
+        x: Any,
+        top_k_index: Any,
+        top_k_weights: Any,
+        has_bias: bool,
+    ):
+        """Zero-tolist GPU-only L1 fast path for exact T=1 MoE decode when ALL selected experts reside in L1 VRAM.
+
+        Returns None immediately on ANY L1 miss so the caller falls through to exact L2/prefetch/disk fetch
+        (ZERO expert substitution!).
+        """
+        import torch
+
+        if self.arena is None or self.device.type != "cuda":
+            return None
+        tbl = self._l1_slot_map_gpu.get(layer_idx)
+        meta = self._layer_meta.get(layer_idx)
+        if tbl is None or meta is None:
+            return None
+        if (
+            int(meta["gate"]["ggml_type"]) != GGML_TYPE_MXFP4
+            or int(meta["up"]["ggml_type"]) != GGML_TYPE_MXFP4
+            or int(meta["down"]["ggml_type"]) != GGML_TYPE_MXFP4
+        ):
+            return None
+        if getattr(self_exp, "has_post_expert_norm", False) and hasattr(self_exp, "norm"):
+            return None
+        if getattr(self, "_l1_eids_tracked", False):
+            if len(self._l1_eids_by_layer.get(layer_idx, ())) < int(top_k_index.shape[-1]):
+                return None
+        idx0 = top_k_index[0].to(dtype=torch.long)
+        n_exp = int(tbl.shape[0])
+        if n_exp <= 0 or idx0.numel() == 0:
+            return None
+        # Reject out-of-range expert indices explicitly rather than clamping them to 0 / n_exp - 1.
+        in_range = (idx0 >= 0) & (idx0 < n_exp)
+        safe_idx = torch.where(in_range, idx0, 0)
+        slots_gpu = torch.where(in_range, tbl.index_select(0, safe_idx), -1)
+        if bool((slots_gpu < 0).any().item()):
+            return None  # At least one expert missing from L1 or out-of-range -> exact L2/disk path!
+
+        from src.quintessentia_mxfp4_nvrtc import launch_mxfp4_combinatorial_moe_t1
+
+        bg, bu, tot = int(meta["bg"]), int(meta["bu"]), int(meta["tot"])
+        _, inter_dim, hidden_dim = meta["gate"]["torch_shape"]
+        gb = ub = db = None
+        biases_map = getattr(self, "_biases", None)
+        if has_bias and isinstance(biases_map, dict) and layer_idx in biases_map:
+            b_ent = biases_map.get(layer_idx)
+            if b_ent is not None and len(b_ent) >= 3:
+                def _pick_bias(bt):
+                    if bt is None:
+                        return None
+                    sel = bt.index_select(0, safe_idx.to(bt.device))
+                    if sel.device != x.device or sel.dtype != x.dtype:
+                        sel = sel.to(device=x.device, dtype=x.dtype)
+                    return sel
+                gb = _pick_bias(b_ent[0])
+                ub = _pick_bias(b_ent[1])
+                db = _pick_bias(b_ent[2])
+
+        if hasattr(self_exp, "alpha") and hasattr(self_exp, "limit"):
+            alpha_v = float(self_exp.alpha)
+            limit_v = float(self_exp.limit)
+            up_plus_one = True
+        else:
+            alpha_v = 1.0
+            limit_v = 0.0
+            up_plus_one = False
+
+        self.hits += int(idx0.numel())
+        self.gpu_l1_fast_layers += 1
+        return launch_mxfp4_combinatorial_moe_t1(
+            x=x,
+            arena=self.arena,
+            stage=self._stage_gpu,
+            slot_ids_gpu=slots_gpu,
+            router_weights=top_k_weights[0],
+            inter_dim=int(inter_dim),
+            hidden_dim=int(hidden_dim),
+            arena_stride=int(self.arena.shape[1]),
+            stage_stride=int(self._stage_gpu.shape[1]) if self._stage_gpu is not None else tot,
+            gate_off=0,
+            up_off=bg,
+            down_off=bg + bu,
+            gate_bias=gb,
+            up_bias=ub,
+            down_bias=db,
+            alpha=alpha_v,
+            limit=limit_v,
+            up_plus_one=up_plus_one,
+        )
+
+    def forward_fused_mxfp4_t1(
+        self,
+        layer_idx: int,
+        self_exp: Any,
+        x: Any,
+        exp_ids: list[int],
+        weights: Any,
+        biases: Any,
+    ):
+        """Unified Combinatorial Multi-Cube MXFP4 T=1 execution across L1 VRAM, L2 Host RAM, Prefetch, and Disk."""
+        import torch
+
+        dev = _canonical_device(x.device)
+        if dev.type != "cuda" or dev != self.device:
+            return None
+        meta = self._layer_meta.get(layer_idx)
+        if meta is None:
+            return None
+        if (
+            int(meta["gate"]["ggml_type"]) != GGML_TYPE_MXFP4
+            or int(meta["up"]["ggml_type"]) != GGML_TYPE_MXFP4
+            or int(meta["down"]["ggml_type"]) != GGML_TYPE_MXFP4
+        ):
+            return None
+        if getattr(self_exp, "has_post_expert_norm", False) and hasattr(self_exp, "norm"):
+            return None
+        _, inter_dim, hidden_dim = meta["gate"]["torch_shape"]
+        if (inter_dim & 31) != 0 or (hidden_dim & 31) != 0:
+            return None
+
+        from src.quintessentia_mxfp4_nvrtc import launch_mxfp4_combinatorial_moe_t1
+
+        tot = int(meta["tot"])
+        bg, bu, bd = int(meta["bg"]), int(meta["bu"]), int(meta["bd"])
+
+        # Update combinatorial multi-horizon Markov (L-1, L-2, L-3 -> L) transition tables across ALL active experts
+        for horizon in (1, 2, 3):
+            prev_eids = self._last_layer_eids.get(layer_idx - horizon)
+            if prev_eids:
+                for src_eid in prev_eids:
+                    tmap_h = self._route_trans_h.setdefault((horizon, layer_idx - horizon, src_eid), {})
+                    for eid in exp_ids:
+                        tmap_h[eid] = tmap_h.get(eid, 0) + 1
+                    if horizon == 1:
+                        tmap = self._route_trans.setdefault((layer_idx - 1, src_eid), {})
+                        for eid in exp_ids:
+                            tmap[eid] = tmap.get(eid, 0) + 1
+        if exp_ids:
+            self._last_layer_top1[layer_idx] = exp_ids[0]
+            self._last_layer_eids[layer_idx] = tuple(int(e) for e in exp_ids)
+        self._freq_ticks += len(exp_ids)
+        if self._freq_ticks >= 4096:
+            self._freq_ticks = 0
+            for fk in list(self._freq.keys()):
+                nv = (self._freq[fk] + 1) >> 1
+                self._freq[fk] = nv
+        for eid in exp_ids:
+            k = (layer_idx, eid)
+            self._freq[k] = self._freq.get(k, 0) + 1
+
+        # Partition exp_ids across L1 VRAM Core / L2 Host RAM Shadow / Async Prefetch / Cold Disk
+        protected = {(layer_idx, eid) for eid in exp_ids}
+        can_admit = self.arena is not None and self.num_slots >= len(exp_ids)
+        l2_eids: list[int] = []
+        pf_cpu_map: dict[int, Any] = {}
+        disk_eids: list[int] = []
+        seen_miss: set[int] = set()
+
+        with self._cache_lock:
+            for eid in exp_ids:
+                key = (layer_idx, eid)
+                if self.arena is not None and key in self._lru:
+                    self.hits += 1
+                    self._lru.move_to_end(key)
+                elif eid not in seen_miss:
+                    seen_miss.add(eid)
+                    if self._host_arena is not None and key in self._host_lru:
+                        self.host_hits += 1
+                        l2_eids.append(eid)
+                    else:
+                        pf_t = self._pop_prefetched_cpu(key)
+                        if pf_t is not None:
+                            self.prefetch_hits += 1
+                            pf_cpu_map[eid] = pf_t
+                        else:
+                            self.misses += 1
+                            disk_eids.append(eid)
+
+        # Ensure reusable GPU staging buffer exists for frequency-gated transient experts (slot < 0)
+        need_s = len(l2_eids) + len(pf_cpu_map) + len(disk_eids)
+        if need_s > 0:
+            if self._stage_gpu is None or self._stage_gpu.shape[0] < need_s or self._stage_gpu.shape[1] < tot:
+                self._stage_gpu = torch.empty((max(need_s, 8), max(tot, self.max_expert_bytes)), dtype=torch.uint8, device=dev)
+
+        stage_map: dict[int, int] = {}
+        next_stage = 0
+
+        # 1a. Promote L2 Host RAM hits via dedicated pinned H2D (ZERO D2H!)
+        if l2_eids:
+            if self._h2d_event is not None:
+                self._h2d_event.synchronize()
+            l2_count = len(l2_eids)
+            if self._h2d_pin is None or self._h2d_pin.shape[0] < l2_count or self._h2d_pin.shape[1] < tot:
+                self._h2d_pin = pooled_empty(
+                    (max(l2_count, 8), max(tot, self.max_expert_bytes)),
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+            if self._h2d_event is None and dev.type == "cuda":
+                self._h2d_event = torch.cuda.Event()
+            l2_plans: list[tuple[int, bool]] = []
+            with self._cache_lock:
+                for idx_r, eid in enumerate(l2_eids):
+                    key = (layer_idx, eid)
+                    admit = can_admit and self._should_admit_l1(key, protected, from_l2=True)
+                    if admit:
+                        h_slot = self._host_lru.pop(key)
+                        self._h2d_pin[idx_r, :tot].copy_(self._host_arena[h_slot, :tot])
+                        self._host_free_slots.append(h_slot)
+                    else:
+                        h_slot = self._host_lru[key]
+                        self._host_lru.move_to_end(key)
+                        self._h2d_pin[idx_r, :tot].copy_(self._host_arena[h_slot, :tot])
+                    l2_plans.append((eid, admit))
+                pin_batch = self._h2d_pin[:l2_count, :tot]
+                for i_r, (eid, admit) in enumerate(l2_plans):
+                    if admit:
+                        s_idx = self._admit_l1_slot((layer_idx, eid), protected)
+                        self.arena[s_idx, :tot].copy_(pin_batch[i_r], non_blocking=True)
+                    else:
+                        self._stage_gpu[next_stage, :tot].copy_(pin_batch[i_r], non_blocking=True)
+                        stage_map[eid] = -(next_stage + 1)
+                        next_stage += 1
+            if self._h2d_event is not None:
+                self._h2d_event.record()
+
+        # 1b. Promote Async Prefetch hits DIRECTLY from pre-allocated pinned slots via async PCIe DMA
+        #     (ZERO CPU memcpy into _h2d_pin, ZERO main-thread L2 copy, ZERO page faults!)
+        if pf_cpu_map:
+            pf_sids_to_release: list[int] = []
+            for eid, pf_item in pf_cpu_map.items():
+                if isinstance(pf_item, tuple) and len(pf_item) == 2:
+                    pf_sid, pf_t = pf_item
+                else:
+                    pf_sid, pf_t = -1, pf_item
+                key = (layer_idx, eid)
+                admit = can_admit and self._should_admit_l1(key, protected, from_l2=False)
+                if admit:
+                    s_idx = self._admit_l1_slot(key, protected)
+                    self.arena[s_idx, :tot].copy_(pf_t[:tot], non_blocking=True)
+                else:
+                    self._stage_gpu[next_stage, :tot].copy_(pf_t[:tot], non_blocking=True)
+                    stage_map[eid] = -(next_stage + 1)
+                    next_stage += 1
+                    self._insert_l2_single_u8(key, pf_t[:tot])
+                if pf_sid >= 0:
+                    pf_sids_to_release.append(pf_sid)
+            if pf_sids_to_release:
+                pf_ev = torch.cuda.Event() if dev.type == "cuda" else None
+                if pf_ev is not None:
+                    pf_ev.record()
+                for pf_sid in pf_sids_to_release:
+                    self._release_pf_slot(pf_sid, pf_ev)
+
+        # 2. Fetch cold disk misses in ONE parallel O_DIRECT batch; shadow-insert transient ones into L2 on CPU
+        #    overlapped directly with PCIe H2D transfer (ZERO D2H, ZERO L1 Core pollution!).
+        if disk_eids:
+            disk_admit: list[bool] = [
+                can_admit and self._should_admit_l1((layer_idx, eid), protected)
+                for eid in disk_eids
+            ]
+            store_l2_idxs = [i for i, adm in enumerate(disk_admit) if not adm]
+            cb = (
+                (lambda src_u8: self._insert_l2_from_cpu_grouped(layer_idx, src_u8, disk_eids, store_l2_idxs, bg, bu, bd))
+                if (self._host_arena is not None and store_l2_idxs)
+                else None
+            )
+            mg, mu, md = self._fetch_grouped_u8(meta, disk_eids, on_cpu_ready=cb)
+            miss_packed = torch.cat([mg, mu, md], dim=1)
+            admit_rows: list[int] = []
+            target_slots: list[int] = []
+            for idx_d, eid in enumerate(disk_eids):
+                if disk_admit[idx_d]:
+                    target_slots.append(self._admit_l1_slot((layer_idx, eid), protected))
+                    admit_rows.append(idx_d)
+                else:
+                    self._stage_gpu[next_stage, :tot].copy_(miss_packed[idx_d])
+                    stage_map[eid] = -(next_stage + 1)
+                    next_stage += 1
+            if target_slots:
+                slot_t = torch.tensor(target_slots, dtype=torch.long, device=dev)
+                if len(admit_rows) == len(disk_eids):
+                    self.arena[:, :tot].index_copy_(0, slot_t, miss_packed)
+                else:
+                    row_t = torch.tensor(admit_rows, dtype=torch.long, device=dev)
+                    self.arena[:, :tot].index_copy_(0, slot_t, miss_packed.index_select(0, row_t))
+
+        # 3. Kick off async combinatorial Markov L->L+1 prefetch while GPU runs fused MXFP4 kernels!
+        if exp_ids:
+            self._schedule_next_layer_prefetch(layer_idx, exp_ids)
+
+        # 4. Build unified combinatorial slot_ids across L1 VRAM (>=0) and Staging (<0)
+        slot_ids = [
+            self._lru[(layer_idx, eid)] if (self.arena is not None and (layer_idx, eid) in self._lru) else stage_map[eid]
+            for eid in exp_ids
+        ]
+
+        gb = biases[0] if (biases is not None and biases[0] is not None) else None
+        ub = biases[1] if (biases is not None and biases[1] is not None) else None
+        db = biases[2] if (biases is not None and biases[2] is not None) else None
+
+        if hasattr(self_exp, "alpha") and hasattr(self_exp, "limit"):
+            alpha_v = float(self_exp.alpha)
+            limit_v = float(self_exp.limit)
+            up_plus_one = True
+        else:
+            alpha_v = 1.0
+            limit_v = 0.0
+            up_plus_one = False
+
+        return launch_mxfp4_combinatorial_moe_t1(
+            x=x,
+            arena=self.arena,
+            stage=self._stage_gpu,
+            slot_ids=slot_ids,
+            router_weights=weights,
+            inter_dim=int(inter_dim),
+            hidden_dim=int(hidden_dim),
+            arena_stride=int(self.arena.shape[1]) if self.arena is not None else tot,
+            stage_stride=int(self._stage_gpu.shape[1]) if self._stage_gpu is not None else tot,
+            gate_off=0,
+            up_off=bg,
+            down_off=bg + bu,
+            gate_bias=gb,
+            up_bias=ub,
+            down_bias=db,
+            alpha=alpha_v,
+            limit=limit_v,
+            up_plus_one=up_plus_one,
+            zero_block_thresh=0.0,
+        )
 
     def lookup_biases(self, layer_idx: int, exp_ids: list[int], dev: Any, comp_dtype: Any):
         import torch
 
-        entry = self._biases.get(layer_idx)
-        if entry is None:
+        biases_map = getattr(self, "_biases", None)
+        if not isinstance(biases_map, dict):
             return None
-        gb, ub, db = entry
-        idx_t = torch.tensor(exp_ids, dtype=torch.long, device=self.device)
-        g_sel = gb.index_select(0, idx_t).to(device=dev, dtype=comp_dtype) if gb is not None else None
-        u_sel = ub.index_select(0, idx_t).to(device=dev, dtype=comp_dtype) if ub is not None else None
-        d_sel = db.index_select(0, idx_t).to(device=dev, dtype=comp_dtype) if db is not None else None
+        entry = biases_map.get(layer_idx)
+        if entry is None or len(entry) < 3:
+            return None
+        gb, ub, db = entry[0], entry[1], entry[2]
+        if gb is None and ub is None and db is None:
+            return None
+        idx_cpu = torch.tensor(exp_ids, dtype=torch.long, device="cpu")
+        g_sel = gb.index_select(0, idx_cpu.to(gb.device)).to(device=dev, dtype=comp_dtype) if gb is not None else None
+        u_sel = ub.index_select(0, idx_cpu.to(ub.device)).to(device=dev, dtype=comp_dtype) if ub is not None else None
+        d_sel = db.index_select(0, idx_cpu.to(db.device)).to(device=dev, dtype=comp_dtype) if db is not None else None
         return g_sel, u_sel, d_sel
 
-    def _fetch_grouped_u8(self, meta: dict[str, Any], exp_ids: list[int]):
+    def _fetch_grouped_u8(self, meta: dict[str, Any], exp_ids: list[int], on_cpu_ready: Any = None):
         """Reads ``[all_gates | all_ups | all_downs]`` so consecutive experts coalesce into sequential NVMe reads."""
         k = len(exp_ids)
         bg, bu, bd, tot = meta["bg"], meta["bu"], meta["bd"], meta["tot"]
@@ -2925,7 +4056,7 @@ class _GGUFExpertCacheAndLoader:
                 (str(by_id[eid]["down"].get("shard_path") or self.default_gguf_str), int(by_id[eid]["down"]["abs_offset"]), d_dst0 + idx * bd, bd)
                 for idx, eid in enumerate(exp_ids)
             ]
-        u8 = self._staging.fetch_to_device(g_tasks + u_tasks + d_tasks, k * tot)
+        u8 = self._staging.fetch_to_device(g_tasks + u_tasks + d_tasks, k * tot, on_cpu_ready=on_cpu_ready)
         return (
             u8[:u_dst0].reshape(k, bg),
             u8[u_dst0:d_dst0].reshape(k, bu),
@@ -2955,8 +4086,32 @@ class _GGUFExpertCacheAndLoader:
         if not exp_ids:
             return {}, 0
         meta = self._layer_meta[int(layer_idx)]
-        g2, u2, d2 = self._fetch_grouped_u8(meta, list(exp_ids))
-        raw_map = {int(eid): (g2[i], u2[i], d2[i]) for i, eid in enumerate(exp_ids)}
+        import torch
+        raw_map = {}
+        missing = []
+        bg, bu, tot = int(meta['bg']), int(meta['bu']), int(meta['tot'])
+        for eid in exp_ids:
+            item = self._pop_prefetched_cpu((int(layer_idx),int(eid)))
+            if item is None:
+                missing.append(int(eid))
+                continue
+            sid, host = item if isinstance(item,tuple) and len(item)==2 else (-1,item)
+            row = host[:tot]
+            if self.device.type=='cpu':
+                packed=pooled_empty(row.shape,dtype=row.dtype,device='cpu',pool_tag='queued_raw_copy')
+                packed.copy_(row)
+            else:
+                packed=row.to(self.device,non_blocking=row.is_pinned())
+            raw_map[int(eid)] = (packed[:bg],packed[bg:bg+bu],packed[bg+bu:tot])
+            self.prefetch_hits += 1
+            if sid >= 0:
+                event = torch.cuda.Event() if self.device.type=='cuda' else None
+                if event is not None:
+                    event.record(torch.cuda.current_stream(self.device))
+                self._release_pf_slot(sid,event)
+        if missing:
+            g2, u2, d2 = self._fetch_grouped_u8(meta, missing)
+            raw_map.update({eid:(g2[i],u2[i],d2[i]) for i,eid in enumerate(missing)})
         return raw_map, int(len(exp_ids) * meta["tot"])
 
     def dequant_raw_u8(
@@ -2987,84 +4142,231 @@ class _GGUFExpertCacheAndLoader:
             for j, eid in enumerate(exp_ids)
         }
 
+    def observe_prefill_counts(self, layer_idx: int, counts: dict[int, int]) -> None:
+        """Pick balanced per-layer L1/L2 prefill warming targets without inflating decode LFU counters."""
+        if not counts:
+            return
+        # Seed freq gently (capped at 1) so prefill warms all 36 layers evenly without ossifying L1 against decode!
+        for eid in counts:
+            k = (layer_idx, int(eid))
+            if k not in self._freq:
+                self._freq[k] = 1
+        n_layers = max(1, len(self._layer_meta))
+        q_l1 = max(1, self.num_slots // n_layers) if self.num_slots > 0 else 0
+        q_l2 = max(1, self._host_slots // n_layers) if self._host_slots > 0 else 0
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        l1_set = {int(e) for e, _ in ranked[:q_l1]}
+        l2_set = {int(e) for e, _ in ranked[q_l1 : q_l1 + q_l2]}
+        self._prefill_l1_targets[layer_idx] = l1_set
+        self._prefill_l2_targets[layer_idx] = l2_set
+
     def load_batch(self, layer_idx: int, batch_ids: list[int], dev: Any, comp_dtype: Any, allow_evict: bool):
         import torch
 
         dev = _canonical_device(dev)
         meta = self._layer_meta[layer_idx]
-        tot = meta["tot"]
+        bg, bu, bd, tot = int(meta["bg"]), int(meta["bu"]), int(meta["bd"]), int(meta["tot"])
         k = len(batch_ids)
-        if self.arena is None or dev != self.device:
-            self.misses += k
-            g2, u2, d2 = self._fetch_grouped_u8(meta, batch_ids)
-            return self._dequant_split(
-                g2.to(device=dev).reshape(-1),
-                u2.to(device=dev).reshape(-1),
-                d2.to(device=dev).reshape(-1),
-                k,
-                meta,
-                comp_dtype,
-            )
+        with self._cache_lock:
+            if ((self.arena is None or dev != self.device) and self._host_arena is None
+                    and not (dev == self.device and self._has_external_expert_cache())):
+                self.misses += k
+                g2, u2, d2 = self._fetch_grouped_u8(meta, batch_ids)
+                return self._dequant_split(
+                    g2.to(device=dev).reshape(-1),
+                    u2.to(device=dev).reshape(-1),
+                    d2.to(device=dev).reshape(-1),
+                    k,
+                    meta,
+                    comp_dtype,
+                )
 
-        miss_ids: list[int] = []
-        seen_miss: set[int] = set()
-        for eid in batch_ids:
-            key = (layer_idx, eid)
-            if key in self._lru:
-                self.hits += 1
-                if allow_evict:
-                    self._lru.move_to_end(key)
-            else:
-                self.misses += 1
-                if eid not in seen_miss:
+            use_l1 = self.arena is not None and dev == self.device
+            l2_eids: list[int] = []
+            pf_cpu_map: dict[int, Any] = {}
+            miss_ids: list[int] = []
+            seen_miss: set[int] = set()
+            for eid in batch_ids:
+                key = (layer_idx, eid)
+                if use_l1 and key in self._lru:
+                    self.hits += 1
+                    if allow_evict:
+                        self._lru.move_to_end(key)
+                elif eid not in seen_miss:
                     seen_miss.add(eid)
-                    miss_ids.append(eid)
+                    if self._host_arena is not None and key in self._host_lru:
+                        self.host_hits += 1
+                        l2_eids.append(eid)
+                    else:
+                        pf_t = self._pop_prefetched_cpu(key)
+                        if pf_t is not None:
+                            self.prefetch_hits += 1
+                            pf_cpu_map[eid] = pf_t
+                        else:
+                            self.misses += 1
+                            miss_ids.append(eid)
 
-        if not miss_ids:
-            slots = torch.tensor([self._lru[(layer_idx, eid)] for eid in batch_ids], dtype=torch.long, device=dev)
-            packed = self.arena.index_select(0, slots)[:, :tot]
-            return self._dequant_packed(packed, meta, comp_dtype)
+            if use_l1 and not l2_eids and not pf_cpu_map and not miss_ids:
+                slots = torch.tensor([self._lru[(layer_idx, eid)] for eid in batch_ids], dtype=torch.long, device=dev)
+                packed = self.arena.index_select(0, slots)[:, :tot]
+                return self._dequant_packed(packed, meta, comp_dtype)
 
-        can_admit = (allow_evict and self.num_slots >= len(batch_ids)) or (
-            len(self._lru) + len(miss_ids) <= self.num_slots
-        )
-        mg, mu, md = self._fetch_grouped_u8(meta, miss_ids)
+            protected = {(layer_idx, eid) for eid in batch_ids}
+            pf_l1 = self._prefill_l1_targets.get(layer_idx) if (use_l1 and not allow_evict) else None
+            pf_l2 = self._prefill_l2_targets.get(layer_idx) if not allow_evict else None
+            can_admit = use_l1 and (
+                (allow_evict and self.num_slots >= len(batch_ids))
+                or (len(self._lru) + len(l2_eids) + len(pf_cpu_map) + len(miss_ids) <= self.num_slots)
+            )
+            transient_u8: dict[int, Any] = {}
 
-        if not can_admit and miss_ids == batch_ids:
-            return self._dequant_split(mg.reshape(-1), mu.reshape(-1), md.reshape(-1), k, meta, comp_dtype)
-
-        miss_packed = torch.cat([mg, mu, md], dim=1)
-
-        if can_admit:
-            target_slots: list[int] = []
-            for eid in miss_ids:
-                if len(self._lru) < self.num_slots:
-                    s_idx = len(self._lru)
+            for eid in l2_eids:
+                key = (layer_idx, eid)
+                if pf_l1 is not None:
+                    admit = can_admit and eid in pf_l1 and (len(self._lru) < self.num_slots or self._should_admit_l1(key, protected, from_l2=True))
                 else:
-                    _, s_idx = self._lru.popitem(last=False)
-                self._lru[(layer_idx, eid)] = s_idx
-                target_slots.append(s_idx)
-            slot_t = torch.tensor(target_slots, dtype=torch.long, device=dev)
-            self.arena[:, :tot].index_copy_(0, slot_t, miss_packed)
-            all_slots = torch.tensor([self._lru[(layer_idx, eid)] for eid in batch_ids], dtype=torch.long, device=dev)
-            packed = self.arena.index_select(0, all_slots)[:, :tot]
-            return self._dequant_packed(packed, meta, comp_dtype)
+                    admit = can_admit and self._should_admit_l1(key, protected, from_l2=True)
+                if admit:
+                    h_slot = self._host_lru.pop(key)
+                    row_cpu = self._host_arena[h_slot, :tot]
+                    s_idx = self._admit_l1_slot(key, protected)
+                    self.arena[s_idx, :tot].copy_(row_cpu, non_blocking=(dev.type == "cuda"))
+                    self._host_free_slots.append(h_slot)
+                else:
+                    h_slot = self._host_lru[key]
+                    self._host_lru.move_to_end(key)
+                    transient_u8[eid] = self._host_arena[h_slot, :tot].to(device=dev, non_blocking=(dev.type == "cuda"))
 
-        miss_pos = {eid: idx for idx, eid in enumerate(miss_ids)}
-        packed = torch.empty((k, tot), dtype=torch.uint8, device=dev)
-        for i, eid in enumerate(batch_ids):
-            key = (layer_idx, eid)
-            if key in self._lru:
-                packed[i].copy_(self.arena[self._lru[key], :tot])
-            else:
-                packed[i].copy_(miss_packed[miss_pos[eid]])
-        return self._dequant_packed(packed, meta, comp_dtype)
+            if pf_cpu_map:
+                pf_sids: list[int] = []
+                for eid, pf_item in pf_cpu_map.items():
+                    if isinstance(pf_item, tuple) and len(pf_item) == 2:
+                        pf_sid, pf_t = pf_item
+                    else:
+                        pf_sid, pf_t = -1, pf_item
+                    key = (layer_idx, eid)
+                    if pf_l1 is not None:
+                        admit = can_admit and eid in pf_l1 and (len(self._lru) < self.num_slots or self._should_admit_l1(key, protected, from_l2=False))
+                    else:
+                        admit = can_admit and self._should_admit_l1(key, protected, from_l2=False)
+                    if admit:
+                        s_idx = self._admit_l1_slot(key, protected)
+                        self.arena[s_idx, :tot].copy_(pf_t[:tot], non_blocking=(dev.type == "cuda"))
+                    else:
+                        transient_u8[eid] = pf_t[:tot].to(device=dev, non_blocking=(dev.type == "cuda"))
+                        if self._host_arena is not None and (pf_l2 is None or eid in pf_l2):
+                            self._insert_l2_single_u8(key, pf_t[:tot])
+                    if pf_sid >= 0:
+                        pf_sids.append(pf_sid)
+                if pf_sids:
+                    pf_ev = torch.cuda.Event() if dev.type == "cuda" else None
+                    if pf_ev is not None:
+                        pf_ev.record()
+                    for pf_sid in pf_sids:
+                        self._release_pf_slot(pf_sid, pf_ev)
+
+            if miss_ids:
+                if pf_l1 is not None:
+                    admit_flags = [
+                        can_admit and eid in pf_l1 and (len(self._lru) < self.num_slots or self._should_admit_l1((layer_idx, eid), protected))
+                        for eid in miss_ids
+                    ]
+                else:
+                    admit_flags = [
+                        can_admit and self._should_admit_l1((layer_idx, eid), protected)
+                        for eid in miss_ids
+                    ]
+                if pf_l2 is not None:
+                    store_l2_idxs = [i for i, eid in enumerate(miss_ids) if (eid in pf_l2) and not admit_flags[i]]
+                else:
+                    store_l2_idxs = [i for i, adm in enumerate(admit_flags) if not adm]
+                cb = (
+                    (lambda src_u8: self._insert_l2_from_cpu_grouped(layer_idx, src_u8, miss_ids, store_l2_idxs, bg, bu, bd))
+                    if (self._host_arena is not None and store_l2_idxs)
+                    else None
+                )
+                mg, mu, md = self._fetch_grouped_u8(meta, miss_ids, on_cpu_ready=cb)
+                if not any(admit_flags) and not l2_eids and not pf_cpu_map and miss_ids == batch_ids:
+                    return self._dequant_split(
+                        mg.to(device=dev).reshape(-1),
+                        mu.to(device=dev).reshape(-1),
+                        md.to(device=dev).reshape(-1),
+                        k,
+                        meta,
+                        comp_dtype,
+                    )
+                miss_packed = torch.cat([mg, mu, md], dim=1)
+                if miss_packed.device != dev:
+                    miss_packed = miss_packed.to(device=dev)
+                admit_rows = [idx_m for idx_m, adm in enumerate(admit_flags) if adm]
+                if admit_rows:
+                    t_slots = [self._admit_l1_slot((layer_idx, miss_ids[idx_m]), protected) for idx_m in admit_rows]
+                    slot_t = torch.tensor(t_slots, dtype=torch.long, device=dev)
+                    row_t = torch.tensor(admit_rows, dtype=torch.long, device=dev)
+                    self.arena[:, :tot].index_copy_(0, slot_t, miss_packed.index_select(0, row_t))
+                for idx_m, eid in enumerate(miss_ids):
+                    if not admit_flags[idx_m]:
+                        transient_u8[eid] = miss_packed[idx_m]
+
+            packed = torch.empty((k, tot), dtype=torch.uint8, device=dev)
+            for i, eid in enumerate(batch_ids):
+                key = (layer_idx, eid)
+                if use_l1 and key in self._lru:
+                    packed[i].copy_(self.arena[self._lru[key], :tot])
+                else:
+                    packed[i].copy_(transient_u8[eid])
+            return self._dequant_packed(packed, meta, comp_dtype)
 
     def close(self) -> None:
+        self._closed = True
+        for hk in self._pregating_hooks:
+            try:
+                hk.remove()
+            except Exception:
+                pass
+        self._pregating_hooks.clear()
+        self._pregating_active = False
+        with self._prefetch_lock:
+            pool = self._prefetch_pool
+            self._prefetch_pool = None
+            for fk, f_old in list(self._prefetch_futures.items()):
+                if f_old is not None:
+                    if not f_old.done():
+                        f_old.cancel()
+                    self._recycle_future_slot(f_old)
+            self._prefetch_futures.clear()
+            for _, old_r in list(self._prefetch_ready.items()):
+                if isinstance(old_r, tuple) and len(old_r) == 2:
+                    self._release_pf_slot(old_r[0], None)
+            self._prefetch_ready.clear()
+        if pool is not None:
+            try:
+                pool.shutdown(wait=True, cancel_futures=True)
+            except Exception:
+                pass
+        with self._pf_slot_lock:
+            self._pf_pool_bufs.clear()
+            self._pf_free_slots.clear()
+        with self._pf_fd_lock:
+            for _fd in self._pf_fds.values():
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+            self._pf_fds.clear()
         self._staging.close()
-        self._lru.clear()
-        self._biases.clear()
-        self.arena = None
+        with self._cache_lock:
+            self._lru.clear()
+            self._l1_eids_by_layer.clear()
+            self._host_lru.clear()
+            self._host_free_slots.clear()
+            self._biases.clear()
+            self.arena = None
+            self._host_arena = None
+            self._h2d_pin = None
+            self._d2h_pin = None
+            self._h2d_event = None
+        self._stage_gpu = None
 
 
 class GGUFModelSource:
@@ -3352,7 +4654,7 @@ class GGUFModelSource:
         return f
 
     def _read_into(self, abs_offset: int, buf: bytearray | memoryview, shard_path: str | None = None) -> None:
-        view = buf if isinstance(buf, memoryview) else memoryview(buf)
+        view = buf if isinstance(buf, memoryview) else memoryview(buf).cast('B')
         if len(view) == 0:
             return
         target = str(shard_path or self.gguf_path)
@@ -3468,9 +4770,9 @@ class GGUFModelSource:
         raw_dt = self._raw_torch_dtype(ggml_type)
         target_dev = torch.device(device) if device is not None else torch.device("cpu")
         if raw_dt is not None:
-            t = torch.frombuffer(buf, dtype=raw_dt) if buf else torch.empty(0, dtype=raw_dt)
+            t = torch.frombuffer(buf, dtype=raw_dt) if buf else pooled_empty(0, dtype=raw_dt)
             return t.reshape(shape).to(device=target_dev, dtype=dtype)
-        u8 = torch.frombuffer(buf, dtype=torch.uint8) if buf else torch.empty(0, dtype=torch.uint8)
+        u8 = torch.frombuffer(buf, dtype=torch.uint8) if buf else pooled_empty(0, dtype=torch.uint8)
         if target_dev.type == "cuda":
             u8 = u8.to(device=target_dev)
         return dequantize_gguf_tensor(u8, ggml_type, dtype=dtype).reshape(shape)
@@ -3498,9 +4800,10 @@ class GGUFModelSource:
         needs_fp32 = any(isinstance(op, (SubtractOne, LogNegate)) for op in ops)
         work_dtype = torch.float32 if needs_fp32 else target_dtype
 
-        buf = bytearray(int(info["nbytes"]))
+        buf = pooled_bytes(int(info["nbytes"]))
         self._read_into(int(info["abs_offset"]), buf, shard_path=info.get("shard_path"))
         tensor = self._decode_bytes(buf, int(info["ggml_type"]), info["torch_shape"], dtype=work_dtype, device=device)
+        del buf
 
         if conv_entry is not None:
             conv, src_pat = conv_entry
@@ -3558,15 +4861,15 @@ class GGUFModelSource:
         stride = self._row_byte_stride(info)
         gt = int(info["ggml_type"])
         if gt == GGML_TYPE_I2_S:
-            buf = bytearray(count * stride + 32)
-            row_buf = memoryview(buf)[: count * stride]
+            buf = pooled_bytes(count * stride + 32)
+            row_buf = memoryview(buf).cast('B')[: count * stride]
             self._read_into(int(info["abs_offset"]) + r0 * stride, row_buf, shard_path=info.get("shard_path"))
-            trailer = memoryview(buf)[count * stride :]
+            trailer = memoryview(buf).cast('B')[count * stride :]
             self._read_into(
                 int(info["abs_offset"]) + int(info["nbytes"]) - 32, trailer, shard_path=info.get("shard_path")
             )
             return self._decode_bytes(buf, gt, (count, cols), dtype=target_dtype, device=dev)
-        buf = bytearray(count * stride)
+        buf = pooled_bytes(count * stride)
         self._read_into(int(info["abs_offset"]) + r0 * stride, buf, shard_path=info.get("shard_path"))
         return self._decode_bytes(buf, gt, (count, cols), dtype=target_dtype, device=dev)
 
@@ -3578,15 +4881,15 @@ class GGUFModelSource:
         _, cols = info["torch_shape"]
         flat_cpu = indices.detach().to(device="cpu", dtype=torch.long).reshape(-1)
         if flat_cpu.numel() == 0:
-            return torch.empty((*indices.shape, cols), dtype=target_dtype)
+            return pooled_empty((*indices.shape, cols), dtype=target_dtype)
 
         uniq_ids, inverse = torch.unique(flat_cpu, sorted=True, return_inverse=True)
         uniq_list = uniq_ids.tolist()
         stride = self._row_byte_stride(info)
         base = int(info["abs_offset"])
         shard = info.get("shard_path")
-        buf = bytearray(len(uniq_list) * stride)
-        view = memoryview(buf)
+        buf = pooled_bytes(len(uniq_list) * stride)
+        view = memoryview(buf).cast('B')
 
         # Coalesce contiguous token IDs into single positioned reads.
         pos = 0
@@ -3616,8 +4919,8 @@ class GGUFModelSource:
         base = int(info["abs_offset"])
         shard = info.get("shard_path")
         k = len(expert_ids)
-        buf = bytearray(k * exp_bytes)
-        view = memoryview(buf)
+        buf = pooled_bytes(k * exp_bytes)
+        view = memoryview(buf).cast('B')
 
         pos = 0
         while pos < k:
@@ -3693,18 +4996,52 @@ class GGUFModelSource:
             def _sliced_experts_forward(
                 self_exp,
                 hidden_states: torch.Tensor,
-                top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor,
+                top_k_index: torch.Tensor | None = None,
+                top_k_weights: torch.Tensor | None = None,
+                *,
+                router_indices: torch.Tensor | None = None,
+                routing_weights: torch.Tensor | None = None,
                 _layer_idx=layer_idx,
                 _num_exp=num_exp_layer,
                 _has_bias=has_bias,
             ) -> torch.Tensor:
+                idx_t = router_indices if top_k_index is None else top_k_index
+                w_t = routing_weights if top_k_weights is None else top_k_weights
                 n_e = int(getattr(self_exp, "num_experts", _num_exp))
+                fused_fn = (
+                    (
+                        lambda s_e, x_v, e_ids, w_v: loader.forward_fused_mxfp4_t1(
+                            _layer_idx,
+                            s_e,
+                            x_v,
+                            e_ids,
+                            w_v,
+                            loader.lookup_biases(_layer_idx, e_ids, x_v.device, x_v.dtype) if _has_bias else None,
+                        )
+                    )
+                    if (not quant_bits and hasattr(loader, "forward_fused_mxfp4_t1"))
+                    else None
+                )
+                gpu_l1_fn = (
+                    (
+                        lambda s_e, x_v, idx_g, w_g: loader.try_forward_fused_mxfp4_t1_all_l1_gpu(
+                            _layer_idx, s_e, x_v, idx_g, w_g, _has_bias
+                        )
+                    )
+                    if (not quant_bits and hasattr(loader, "try_forward_fused_mxfp4_t1_all_l1_gpu"))
+                    else None
+                )
+                exp_b = int(getattr(loader, "max_expert_bytes", 0) or 0)
+                pf_bs = (
+                    max(_MAX_EXPERT_DEQUANT_BATCH, min(32, (64 * 1024 * 1024) // max(1, exp_b)))
+                    if exp_b > 0
+                    else _MAX_EXPERT_DEQUANT_BATCH
+                )
                 return _fast_moe_dispatch(
                     self_exp,
                     hidden_states,
-                    top_k_index,
-                    top_k_weights,
+                    idx_t,
+                    w_t,
                     n_e,
                     lambda ids, dev, dt, evict: loader.load_batch(_layer_idx, ids, dev, dt, evict),
                     packed_loader=loader if quant_bits else None,
@@ -3712,9 +5049,20 @@ class GGUFModelSource:
                     bias_lookup_fn=(
                         (lambda ids, dev, dt: loader.lookup_biases(_layer_idx, ids, dev, dt)) if _has_bias else None
                     ),
+                    fused_mxfp4_fn=fused_fn,
+                    gpu_l1_fast_fn=gpu_l1_fn,
+                    prefill_observer=(
+                        (lambda cnts: loader.observe_prefill_counts(_layer_idx, cnts))
+                        if hasattr(loader, "observe_prefill_counts")
+                        else None
+                    ),
+                    prefill_batch_size=pf_bs,
                 )
 
             experts_mod.forward = types.MethodType(_sliced_experts_forward, experts_mod)
+
+        if not quant_bits and hasattr(loader, "attach_pregating_layers"):
+            loader.attach_pregating_layers(layers)
 
 
 def open_model_source(model_dir: str | Path):

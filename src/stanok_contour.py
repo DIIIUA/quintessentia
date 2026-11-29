@@ -1318,13 +1318,19 @@ class AgentRingMutualFeedback:
         partners: Tuple[GraphNode, GraphNode],
     ) -> None:
         li = key[0]
-        prev = self._decayed_ring_energy(key)
+        age = max(0, cur_step - self._last_seen.get(key, cur_step))
+        factor = (self._decay ** min(age, 32)) if age > 0 else 1.0
+        prev = self.ring_energy.get(key, 0.0) * factor
         e_new = prev + UNI_PHI * w_ring
         self.ring_energy[key] = e_new
+        flat_prev = self.flat_ring_energy.get(key, 0.0) * factor
+        c90_prev = self.corner90_ring_energy.get(key, 0.0) * factor
         if is_corner90:
-            self.corner90_ring_energy[key] = self.corner90_ring_energy.get(key, 0.0) * self._decay + UNI_PHI * w_ring
+            self.flat_ring_energy[key] = flat_prev
+            self.corner90_ring_energy[key] = c90_prev + UNI_PHI * w_ring
         else:
-            self.flat_ring_energy[key] = self.flat_ring_energy.get(key, 0.0) * self._decay + UNI_PHI * w_ring
+            self.flat_ring_energy[key] = flat_prev + UNI_PHI * w_ring
+            self.corner90_ring_energy[key] = c90_prev
         self._last_seen[key] = cur_step
         self.agent_ring_count[key] += 1
         if 0 <= li < self.num_layers and e_new > self._layer_peak_ring[li]:

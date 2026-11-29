@@ -644,6 +644,7 @@ def _std_norms() -> list[WeightTransform]:
         WeightRenaming(r"^output_norm\.", "model.norm."),
         WeightRenaming(r"\.attn_norm\.", ".input_layernorm."),
         WeightRenaming(r"\.ffn_norm\.", ".post_attention_layernorm."),
+        WeightRenaming(r"\.post_attention_norm\.", ".post_attention_layernorm."),
         WeightRenaming(r"\.attn_q_norm\.", ".self_attn.q_norm."),
         WeightRenaming(r"\.attn_k_norm\.", ".self_attn.k_norm."),
     ]

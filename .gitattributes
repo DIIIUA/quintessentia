@@ -1,3 +1,6 @@
+.gitattributes text eol=lf
 quint text eol=lf
 *.sh text eol=lf
-quint.cmd text eol=crlf
+*.ps1 text eol=lf
+*.yml text eol=lf
+*.cmd text eol=crlf

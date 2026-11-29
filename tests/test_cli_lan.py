@@ -133,3 +133,94 @@ def test_hud_backend_rssf_extract_and_standby_env():
     )
     assert standby_win["env"] == "Windows" or standby_win["source"] == "live_json"
 
+
+def test_doctor_flags_order_and_cli_conflicts(tmp_path, monkeypatch):
+    import json
+    import pytest
+    from types import SimpleNamespace
+    import src.mtp_diagnostics as md
+    import quintessentia_cli.unified_runtime as ur
+    from quintessentia_cli.cli import _engine_from_args, _sync_hud_bundle_to, build_parser, cmd_doctor, start_hud_console_heartbeat, stop_hud_console_heartbeat
+    import quintessentia_cli.cli as cli_mod
+
+    p = build_parser()
+    doc_args = p.parse_args([
+        "doctor", "--model", str(tmp_path), "--no-mtp", "--speculation", "off",
+        "--mtp-head-budget-mib", "256", "--prefill-wavefront", "--rssf", "off", "--no-q1-early-stop",
+    ])
+    assert doc_args.no_mtp is True and doc_args.speculation == "off"
+    assert doc_args.mtp_head_budget_mib == 256 and doc_args.prefill_wavefront is True
+    assert doc_args.rssf == "off" and doc_args.q1_early_stop is False
+
+    # Conflicting explicit CLI options must fail cleanly instead of silent overrides (DEF-017)
+    for bad_argv in (
+        ["ask", "--q1-planes", "8", "--cube-root-bits", "4", "hi"],
+        ["ask", "--min-q1-planes", "6", "--max-q1-planes", "4", "hi"],
+        ["ask", "--q1-kl-target", "0.05", "--no-auto-fit-q1", "hi"],
+        ["ask", "--weight-format", "bf16", "--rest-tol", "0.1", "hi"],
+        ["ask", "--speculation", "native", "--no-mtp", "hi"],
+    ):
+        with pytest.raises(ValueError):
+            _engine_from_args(p.parse_args(bad_argv))
+
+    # Doctor runs resolve_auto_v4_plan -> plan_for_checkpoint -> diagnose_checkpoint_mtp and uses fallback 5 (DEF-016)
+    seen_order = []
+    (tmp_path / "config.json").write_text('{"model_type": "llama", "num_hidden_layers": 2, "hidden_size": 32}', encoding="utf-8")
+    monkeypatch.setattr(cli_mod, "resolve_model_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(cli_mod, "detect_format", lambda *a: "hf")
+    monkeypatch.setattr("quintessentia_cli.model_source.runtime_profile", lambda *a: {"fast_qwen": False})
+    monkeypatch.setattr(cli_mod, "resolve_auto_v4_plan", lambda **k: seen_order.append("v4") or {"weight_format": "q1_cubes", "feedback_mode": "mirror_scales", "q1_planes": None, "cube_root_bits": 8, "auto_fit_q1_planes": False, "q1_imprint_puzzle": False, "auto_v4_selected": False, "reason": "test"})
+    monkeypatch.setattr(ur, "plan_for_checkpoint", lambda *a, **kw: seen_order.append(("plan", kw.get("weight_format"), kw.get("q1_planes"))) or ({}, SimpleNamespace(full_residency=True, resident_layers=2, layers_total=2, ring_slots=0, mode="normal", total_bytes=1, free_bytes=1, reserve_bytes=0, enable_mtp=False, weights_bytes=1024, as_dict=lambda: {}), False))
+    monkeypatch.setattr(md, "diagnose_checkpoint_mtp", lambda *a, **kw: seen_order.append(("mtp", kw.get("weight_format"), kw.get("q1_planes"))) or SimpleNamespace(to_dict=lambda: {}, summary_line=lambda: "ok"))
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("torch.cuda.get_device_name", lambda *a: "MockGPU")
+    monkeypatch.setattr("quintessentia_cli.gpu_memory.measure_gpu_memory", lambda *a: {"free_bytes": 8 * 1024**3, "total_bytes": 8 * 1024**3, "source": "cuda_only"})
+    out_json = tmp_path / "doc.json"
+    assert cmd_doctor(p.parse_args(["doctor", "--model", str(tmp_path), "--rssf", "off", "--json-out", str(out_json)])) == 0
+    assert seen_order == ["v4", ("plan", "q1_cubes", 5), ("mtp", "q1_cubes", 5)]
+    doc_rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc_rep["rssf_balance_enabled"] is False
+
+    # DEF-020: --install-desktop writes QUINTESSENTIA_PYTHON and heartbeat handles SIGBREAK
+    hud_dir = tmp_path / "hud_install"
+    _sync_hud_bundle_to(hud_dir, include_launchers=True)
+    assert "QUINTESSENTIA_PYTHON" in (hud_dir / "launch.vbs").read_text(encoding="utf-8")
+    import signal
+    reg_sigs = []
+    monkeypatch.setattr(signal, "signal", lambda s, fn: reg_sigs.append(s))
+    start_hud_console_heartbeat()
+    stop_hud_console_heartbeat(signal_stop=False)
+    if hasattr(signal, "SIGBREAK"):
+        assert signal.SIGBREAK in reg_sigs
+
+
+def test_udp_beacon_windows_exclusive_and_ephemeral_port():
+    import os
+    import pytest
+    b1 = UDPLANBeacon(lambda: {"service": "quintessentia"}, ["127.0.0.1"], beacon_port=0, interval_s=60)
+    b1.start()
+    try:
+        assert b1.beacon_port > 0
+        if os.name == "nt":
+            b2 = UDPLANBeacon(lambda: {"service": "quintessentia"}, ["127.0.0.1"], beacon_port=b1.beacon_port, interval_s=60)
+            with pytest.raises(OSError):
+                b2.start()
+            b2.stop()
+    finally:
+        b1.stop()
+
+
+def test_hud_owner_heartbeat_identifies_its_pid_namespace(tmp_path, monkeypatch):
+    import types
+    from quintessentia_cli import cli
+
+    cache = tmp_path / "hud_cache"
+    cache.mkdir()
+    for platform, domain in (("posix", "posix"), ("nt", "windows")):
+        monkeypatch.setattr(cli, "os", types.SimpleNamespace(name=platform, getpid=lambda: 2147483646))
+        cli._touch_hud_owner_flags([cache])
+        payload = (cache / "console_owner_alive.flag").read_text(encoding="ascii")
+        actual_domain, pid, timestamp = payload.split(":")
+        assert (actual_domain, int(pid)) == (domain, 2147483646)
+        assert float(timestamp) > 0
+

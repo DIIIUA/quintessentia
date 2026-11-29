@@ -17,6 +17,8 @@ Eliminates three major long-context bottlenecks on consumer GPUs (4-16 GB):
 """
 from __future__ import annotations
 
+from .host_memory_pool import active_pool, pooled_empty
+
 import os
 from typing import Any
 
@@ -286,6 +288,11 @@ class _SharedGPUStagingPool:
         slot_id = (self._last_slot + 1) % self.num_slots
         self._last_slot = slot_id
         gk, gv, cap = self._slots[slot_id]
+        dev_norm = (
+            torch.device(f"cuda:{torch.cuda.current_device() if device.index is None else int(device.index)}")
+            if device.type == "cuda"
+            else device
+        )
         if (
             gk is None
             or gv is None
@@ -295,7 +302,7 @@ class _SharedGPUStagingPool:
             or gk.shape[3] != d
             or gv.shape[3] != v_dim
             or gk.dtype != dtype
-            or gk.device != device
+            or gk.device != dev_norm
         ):
             # Preallocate straight to `initial_capacity` on first touch -> ZERO reallocations & ZERO fragmentation!
             target = max(need, cap, self._initial_capacity) if cap == 0 else max(need, cap + 4096)
@@ -303,8 +310,26 @@ class _SharedGPUStagingPool:
             # Drop old slot tensor BEFORE allocating new one to avoid peak 2x overlap.
             self._slots[slot_id] = (None, None, 0)
             del gk, gv
-            gk = torch.empty((b, new_cap, h, d), dtype=dtype, device=device)
-            gv = torch.empty((b, new_cap, h, v_dim), dtype=dtype, device=device)
+            try:
+                gk = torch.empty((b, new_cap, h, d), dtype=dtype, device=device)
+                gv = torch.empty((b, new_cap, h, v_dim), dtype=dtype, device=device)
+            except torch.cuda.OutOfMemoryError:
+                # V can fail after K succeeds. Drop the partial pair before
+                # empty_cache and before evaluating the fallback allocation.
+                gk = gv = None
+                # Reclaim all other idle staging slots and fall back to exact `need` without +4096 padding.
+                self.release_all()
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                new_cap = max(1, int(need))
+                try:
+                    gk = torch.empty((b, new_cap, h, d), dtype=dtype, device=device)
+                    gv = torch.empty((b, new_cap, h, v_dim), dtype=dtype, device=device)
+                except torch.cuda.OutOfMemoryError:
+                    # Callers can retain the traceback while handling OOM;
+                    # its frame must not keep a half-allocated pair alive.
+                    gk = gv = None
+                    raise
             self._slots[slot_id] = (gk, gv, new_cap)
         return slot_id, gk, gv
 
@@ -313,8 +338,21 @@ class _SharedGPUStagingPool:
         self._last_slot = -1
 
 
+def _same_device(a: torch.device | None, b: torch.device | None) -> bool:
+    if a is None or b is None:
+        return a == b
+    if a.type != b.type:
+        return False
+    if a.type != "cuda":
+        return True
+    ia = 0 if a.index is None else int(a.index)
+    ib = 0 if b.index is None else int(b.index)
+    return ia == ib
+
+
 def _build_kv_classes():
     from transformers.cache_utils import DynamicCache, DynamicLayer
+    _shared_same_device = _same_device
 
     class PreallocatedGPUDynamicLayer(DynamicLayer):
         """Full-attention KV layer resident in GDDR6 with geometric preallocation (zero `torch.cat`).
@@ -345,6 +383,8 @@ def _build_kv_classes():
         def set_chunk_pad(self, chunk_pad: int) -> None:
             return
 
+        _same_device = staticmethod(_shared_same_device)
+
         def _ensure_gpu_capacity(
             self, b: int, h: int, need: int, d: int, dtype: torch.dtype, dev: torch.device, dv: int | None = None
         ) -> None:
@@ -357,18 +397,20 @@ def _build_kv_classes():
                 and self._gpu_k.shape[2] == h
                 and self._gpu_k.shape[3] == d
                 and self._gpu_v.shape[3] == v_dim
-                and self._gpu_k.device == dev
+                and self._same_device(self._gpu_k.device, dev)
             ):
                 return
             if self._cap == 0:
                 new_cap = max(need, self._initial_capacity)
             else:
-                new_cap = max(need, self._cap + max(2048, self._cap // 4))
+                # Grow conservatively on large contexts (>=16K) so 8 GB GPUs never jump +25% (+256 MiB) needlessly.
+                extra = 1024 if self._cap >= 16384 else max(2048, self._cap // 4)
+                new_cap = max(need, self._cap + extra)
             step = 1024 if new_cap >= 1024 else 256
             new_cap = ((new_cap + step - 1) // step) * step
             # Store in BSHD `(b, cap, h, d/v_dim)` layout so `[:, :n, :, :]` is 100% contiguous for fast DMA & views.
-            nk = torch.empty((b, new_cap, h, d), dtype=dtype, device=dev)
-            nv = torch.empty((b, new_cap, h, v_dim), dtype=dtype, device=dev)
+            nk = pooled_empty((b, new_cap, h, d), dtype=dtype, device=dev, pool_tag='kv')
+            nv = pooled_empty((b, new_cap, h, v_dim), dtype=dtype, device=dev, pool_tag='kv')
             if self._gpu_k is not None and self._seq_len > 0:
                 n = self._seq_len
                 nk[:, :n, :, :].copy_(self._gpu_k[:, :n, :, :])
@@ -376,7 +418,14 @@ def _build_kv_classes():
             self._gpu_k = nk
             self._gpu_v = nv
             self._cap = new_cap
-            self.device = dev
+            self.device = nk.device
+            # Rebind public views immediately so the previous `_gpu_k`/`_gpu_v` storage is freed at once!
+            if self._seq_len > 0:
+                self.keys = nk[:, :self._seq_len, :, :].transpose(1, 2)
+                self.values = nv[:, :self._seq_len, :, :].transpose(1, 2)
+            else:
+                self.keys = None
+                self.values = None
 
         def seed_from_cpu_tensors(
             self, k_cpu: torch.Tensor, v_cpu: torch.Tensor, target_device: torch.device, *, is_bshd: bool = False
@@ -475,6 +524,7 @@ def _build_kv_classes():
         """
 
         is_quintessentia_pinned_layer = True
+        _same_device = staticmethod(_shared_same_device)
 
         def __init__(
             self,
@@ -514,15 +564,25 @@ def _build_kv_classes():
             # Guard OS headroom so pinned `cudaHostAlloc` (WSL2 `dxgkrnl` shmem) can NEVER starve the host kernel.
             v_dim = d if dv is None else int(dv)
             use_pin = self._pin_memory and torch.cuda.is_available()
+            if active_pool() is not None:
+                return (pooled_empty((b, cap, h, d), dtype=dtype, device='cpu', pool_tag='kv'),
+                        pooled_empty((b, cap, h, v_dim), dtype=dtype, device='cpu', pool_tag='kv'))
             if use_pin:
                 elem_b = torch.empty((), dtype=dtype).element_size()
                 need_b = int(b * cap * h * (d + v_dim) * elem_b)
-                avail_ram = _available_host_ram_bytes()
+                from .cache_budget import read_host_cache_memory
+                def pin_headroom():
+                    memory = read_host_cache_memory()
+                    available = memory.available_bytes
+                    if memory.commit_available_bytes is not None:
+                        available = min(available,memory.commit_available_bytes)
+                    return max(0,available)
+                avail_ram = pin_headroom()
                 os_floor = int(1.5 * _GIB)
-                if avail_ram > 0 and (avail_ram - need_b) < os_floor:
+                if (avail_ram - need_b) < os_floor:
                     empty_host_pinned_cache()
-                    avail_ram = _available_host_ram_bytes()
-                if avail_ram > 0 and (avail_ram - need_b) < os_floor:
+                    avail_ram = pin_headroom()
+                if (avail_ram - need_b) < os_floor:
                     use_pin = False
             try:
                 nk = torch.empty((b, cap, h, d), dtype=dtype, device="cpu", pin_memory=use_pin)
@@ -660,7 +720,13 @@ def _build_kv_classes():
             b, _, h, d = self._cpu_k.shape
             dv = int(self._cpu_v.shape[3])
             gpu_need = n + self._chunk_pad
-            gk, gv = self._acquire_gpu_staging(b, h, gpu_need, d, self._cpu_k.dtype, self.device, dv=dv)
+            try:
+                gk, gv = self._acquire_gpu_staging(b, h, gpu_need, d, self._cpu_k.dtype, self.device, dv=dv)
+            except torch.cuda.OutOfMemoryError:
+                # Prefetch is strictly optional; skip gracefully on tight VRAM so update() can proceed cleanly.
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return
             nb = self._cpu_k.is_pinned()
             gk[:, :n, :, :].copy_(self._cpu_k[:, :n, :, :], non_blocking=nb)
             gv[:, :n, :, :].copy_(self._cpu_v[:, :n, :, :], non_blocking=nb)
@@ -695,7 +761,7 @@ def _build_kv_classes():
             elif (
                 self._gpu_k_buf is not None
                 and self._prefetched_len == old_len
-                and self._gpu_k_buf.device == dev
+                and self._same_device(self._gpu_k_buf.device, dev)
                 and self._gpu_k_buf.shape[1] >= new_len
             ):
                 self._gpu_k_buf[:, old_len:new_len, :, :].copy_(k_new_bshd)
@@ -704,7 +770,7 @@ def _build_kv_classes():
                 out_v = self._gpu_v_buf[:, :new_len, :, :].transpose(1, 2)
             else:
                 gk, gv = self._acquire_gpu_staging(b, h, new_len, d, key_states.dtype, dev, dv=dv)
-                if self._gpu_k_buf is not None and self._prefetched_len == old_len and self._gpu_k_buf.device == dev:
+                if self._gpu_k_buf is not None and self._prefetched_len == old_len and self._same_device(self._gpu_k_buf.device, dev):
                     gk[:, :old_len, :, :].copy_(self._gpu_k_buf[:, :old_len, :, :])
                     gv[:, :old_len, :, :].copy_(self._gpu_v_buf[:, :old_len, :, :])
                 else:
@@ -1008,6 +1074,21 @@ def _get_classes() -> tuple[type, type, type]:
     if _CACHED_CLASSES is None:
         _CACHED_CLASSES = _build_kv_classes()
     return _CACHED_CLASSES
+
+
+def make_pooled_cpu_kv_cache(config: Any, initial_capacity: int = 256):
+    """Reuse the preallocated full-attention implementation on host tensors.
+
+    Sliding/recurrent architectures keep their native state classes. Their fixed
+    metadata/state cost is outside this ordinary full-attention KV arena.
+    """
+    from transformers.cache_utils import DynamicCache, DynamicLayer
+    cls = next(c for c in _get_classes() if c.__name__ == 'PreallocatedGPUDynamicLayer')
+    cache = DynamicCache(config=config)
+    for index, layer in enumerate(cache.layers):
+        if type(layer) is DynamicLayer:
+            cache.layers[index] = cls(initial_capacity=initial_capacity, target_device=torch.device('cpu'))
+    return cache
 
 
 def make_offloaded_kv_cache(

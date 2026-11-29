@@ -6,8 +6,11 @@
 param(
     [string]$ConfigPath = "",
     [string]$CacheDir = "",
-    [switch]$CapturePreview
+    [switch]$CapturePreview,
+    [string]$SnapshotPath = ""
 )
+
+if ($SnapshotPath -and -not $CapturePreview) { throw 'SnapshotPath is only supported with CapturePreview.' }
 
 $ErrorActionPreference = "Stop"
 
@@ -35,7 +38,8 @@ $ShowFlagPath = Join-Path $CacheDir "show_window.flag"
 
 # Single-instance mutex: second launch wakes the running HUD instead of spawning duplicates
 $created = $false
-$InstanceMutex = New-Object System.Threading.Mutex($true, "Local\QuintessentiaLiveHUD_v2", [ref]$created)
+$mutexName = if ($SnapshotPath) { 'Local\QuintessentiaHudPreview_' + [Guid]::NewGuid().ToString('N') } else { 'Local\QuintessentiaLiveHUD_v2' }
+$InstanceMutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
 if (-not $created) {
     $wakeDirs = @(
         $CacheDir,
@@ -100,10 +104,31 @@ $UiPidPath = Join-Path $CacheDir "hud_ui.pid"
 $BackendScript = Join-Path $ScriptDir "hud_backend.py"
 try { Set-Content -LiteralPath $UiPidPath -Value "$PID" -Encoding ASCII } catch {}
 try { if (Test-Path $StopFlagPath) { Remove-Item -Force $StopFlagPath -ErrorAction SilentlyContinue } } catch {}
+function Test-OwnerAliveFlag([string]$FlagPath, [double]$DeadFallbackAgeSec = 15.0) {
+    if (-not (Test-Path $FlagPath)) { return $false }
+    try {
+        $rawOwn = Get-Content -LiteralPath $FlagPath -Raw -ErrorAction SilentlyContinue
+        $ageOwn = ((Get-Date) - (Get-Item -LiteralPath $FlagPath).LastWriteTime).TotalSeconds
+        if ($rawOwn -match '^\s*(windows|posix):(\d+)\s*:') {
+            $ownerDomain = $Matches[1]
+            $ownerPid = [int]$Matches[2]
+            if ($ageOwn -gt [Math]::Max($DeadFallbackAgeSec, 30.0)) { return $false }
+            # Get-Process sees host Windows PIDs, not Linux PIDs from WSL.
+            if ($ownerDomain -eq 'posix') { return $true }
+            return ($null -ne (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue))
+        }
+        if ($rawOwn -match '^\s*(\d+)\s*:') {
+            $ownerPid = [int]$Matches[1]
+            $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if (-not $proc) { return $false }
+            return ($ageOwn -le [Math]::Max($DeadFallbackAgeSec, 30.0))
+        }
+        return ($ageOwn -le $DeadFallbackAgeSec)
+    } catch { return $false }
+}
 try {
-    if (Test-Path $OwnerAlivePath) {
-        $ageOwn = ((Get-Date) - (Get-Item -LiteralPath $OwnerAlivePath).LastWriteTime).TotalSeconds
-        if ($ageOwn -gt 8.0) { Remove-Item -Force $OwnerAlivePath -ErrorAction SilentlyContinue }
+    if ((Test-Path $OwnerAlivePath) -and (-not (Test-OwnerAliveFlag $OwnerAlivePath 15.0))) {
+        Remove-Item -Force $OwnerAlivePath -ErrorAction SilentlyContinue
     }
 } catch {}
 
@@ -143,7 +168,7 @@ function Resolve-PythonExe {
     throw "Python executable not found. Set QUINTESSENTIA_PYTHON or install Python 3.10+."
 }
 
-$PythonExe = Resolve-PythonExe
+$PythonExe = if ($SnapshotPath) { $null } else { Resolve-PythonExe }
 
 function Read-Utf8Json([string]$Path) {
     if (-not (Test-Path $Path)) { return $null }
@@ -205,6 +230,7 @@ $script:Config = Load-Config
 $script:BackendProc = $null
 $script:LastBackendStart = [DateTime]::MinValue
 function Start-HudBackend {
+    if ($SnapshotPath) { return }
     try {
         if ($script:BackendProc -and -not $script:BackendProc.HasExited) { return }
     } catch {}
@@ -492,28 +518,28 @@ function Save-WindowState {
       <UniformGrid Grid.Row="2" Rows="1" Columns="4" Margin="0,0,0,9">
         <Border Background="#CC141B24" BorderBrush="#3338BDF8" BorderThickness="1" CornerRadius="10" Padding="9,7" Margin="0,0,4,0">
           <StackPanel>
-            <TextBlock Text="SPEED (TOK/S)" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E"/>
+            <TextBlock Text="LIVE DECODE / TOK/S" FontFamily="Consolas" FontSize="9.5" Foreground="#AABACD"/>
             <TextBlock x:Name="KpiToks" Text="0.00" FontFamily="Consolas" FontWeight="Bold" FontSize="20" Foreground="#38BDF8" Margin="0,1,0,1"/>
             <TextBlock x:Name="KpiToksSub" Text="avg 0.0 | pk 0.0" FontFamily="Consolas" FontSize="9" Foreground="#7DD3FC" TextTrimming="CharacterEllipsis"/>
           </StackPanel>
         </Border>
         <Border Background="#CC141B24" BorderBrush="#3358A6FF" BorderThickness="1" CornerRadius="10" Padding="9,7" Margin="2,0,2,0">
           <StackPanel>
-            <TextBlock Text="TOKENS / TTFT" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E"/>
+            <TextBlock Text="OUTPUT TOKENS" FontFamily="Consolas" FontSize="9.5" Foreground="#AABACD"/>
             <TextBlock x:Name="KpiTokens" Text="0" FontFamily="Consolas" FontWeight="Bold" FontSize="20" Foreground="#F0F6FC" Margin="0,1,0,1"/>
             <TextBlock x:Name="KpiTtft" Text="TTFT 0.00s | T0" FontFamily="Consolas" FontSize="9" Foreground="#94A3B8" TextTrimming="CharacterEllipsis"/>
           </StackPanel>
         </Border>
         <Border Background="#CC141B24" BorderBrush="#3334D399" BorderThickness="1" CornerRadius="10" Padding="9,7" Margin="2,0,2,0">
           <StackPanel>
-            <TextBlock x:Name="KpiEngineLbl" Text="Q1 CUBES DEPTH" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E"/>
-            <TextBlock x:Name="KpiEngineVal" Text="k=5" FontFamily="Consolas" FontWeight="Bold" FontSize="20" Foreground="#34D399" Margin="0,1,0,1"/>
-            <TextBlock x:Name="KpiEngineSub" Text="lm5 | 0p" FontFamily="Consolas" FontSize="9" Foreground="#6EE7B7" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="KpiEngineLbl" Text="INPUT CONTEXT" FontFamily="Consolas" FontSize="9.5" Foreground="#AABACD"/>
+            <TextBlock x:Name="KpiEngineVal" Text="0" FontFamily="Consolas" FontWeight="Bold" FontSize="20" Foreground="#34D399" Margin="0,1,0,1"/>
+            <TextBlock x:Name="KpiEngineSub" Text="cached 0 tok" FontFamily="Consolas" FontSize="9" Foreground="#6EE7B7" TextTrimming="CharacterEllipsis"/>
           </StackPanel>
         </Border>
         <Border Background="#CC141B24" BorderBrush="#33FBBF24" BorderThickness="1" CornerRadius="10" Padding="9,7" Margin="4,0,0,0">
           <StackPanel>
-            <TextBlock x:Name="KpiPowerLbl" Text="GPU POWER / PCIe" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E"/>
+            <TextBlock x:Name="KpiPowerLbl" Text="GPU POWER" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E"/>
             <TextBlock x:Name="KpiPower" Text="0 W" FontFamily="Consolas" FontWeight="Bold" FontSize="20" Foreground="#FBBF24" Margin="0,1,0,1"/>
             <TextBlock x:Name="KpiGpuMeta" Text="0C | 0MHz" FontFamily="Consolas" FontSize="9" Foreground="#FDE68A" TextTrimming="CharacterEllipsis"/>
           </StackPanel>
@@ -526,7 +552,7 @@ function Save-WindowState {
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
-              <RowDefinition Height="72"/>
+              <RowDefinition Height="92"/>
               <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <Grid Grid.Row="0" Margin="0,0,0,4">
@@ -539,7 +565,7 @@ function Save-WindowState {
               <TextBlock x:Name="ChartLeftScaleTxt" Text="max 10 t/s | GPU 0%" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E" HorizontalAlignment="Right"/>
             </Grid>
             <Border Grid.Row="1" Background="#660B1018" CornerRadius="6" Padding="3">
-              <Canvas x:Name="SpeedCanvas" Width="278" Height="64" ClipToBounds="True"/>
+              <Canvas x:Name="SpeedCanvas" Width="278" Height="84" ClipToBounds="True"/>
             </Border>
             <TextBlock x:Name="ChartLeftFootTxt" Grid.Row="2" Text="Peak session: 0.00 tok/s  |  NVML direct" FontFamily="Consolas" FontSize="9" Foreground="#6E7681" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
           </Grid>
@@ -549,7 +575,7 @@ function Save-WindowState {
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
-              <RowDefinition Height="72"/>
+              <RowDefinition Height="92"/>
               <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <Grid Grid.Row="0" Margin="0,0,0,4">
@@ -557,14 +583,14 @@ function Save-WindowState {
                 <Ellipse Width="6" Height="6" Fill="#34D399" Margin="0,0,5,0" VerticalAlignment="Center"/>
                 <TextBlock Text="VRAM" FontFamily="Consolas" FontWeight="Bold" FontSize="10" Foreground="#34D399"/>
                 <Ellipse Width="6" Height="6" Fill="#FBBF24" Margin="10,0,5,0" VerticalAlignment="Center"/>
-                <TextBlock Text="PCIe MB/s" FontFamily="Consolas" FontWeight="Bold" FontSize="10" Foreground="#FBBF24"/>
+                <TextBlock Text="PCIe MiB/s" FontFamily="Consolas" FontWeight="Bold" FontSize="10" Foreground="#FBBF24"/>
               </StackPanel>
-              <TextBlock x:Name="ChartRightScaleTxt" Text="PCIe 0 MB/s" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E" HorizontalAlignment="Right"/>
+              <TextBlock x:Name="ChartRightScaleTxt" Text="PCIe 0 MiB/s" FontFamily="Consolas" FontSize="9.5" Foreground="#8B949E" HorizontalAlignment="Right"/>
             </Grid>
             <Border Grid.Row="1" Background="#660B1018" CornerRadius="6" Padding="3">
-              <Canvas x:Name="MemCanvas" Width="278" Height="64" ClipToBounds="True"/>
+              <Canvas x:Name="MemCanvas" Width="278" Height="84" ClipToBounds="True"/>
             </Border>
-            <TextBlock x:Name="ChartRightFootTxt" Grid.Row="2" Text="TX 0 | RX 0 MB/s  |  Peak 0 MB/s" FontFamily="Consolas" FontSize="9" Foreground="#6E7681" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="ChartRightFootTxt" Grid.Row="2" Text="TX 0 | RX 0 MiB/s  |  Peak 0 MiB/s" FontFamily="Consolas" FontSize="9" Foreground="#6E7681" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
           </Grid>
         </Border>
       </UniformGrid>
@@ -603,12 +629,12 @@ function Save-WindowState {
               </Grid.ColumnDefinitions>
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <TextBlock Text="BALANCE" FontFamily="Consolas" FontWeight="Bold" FontSize="9" Foreground="#8B949E" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="BalanceValTxt" Text="standby (8-pair + EC/FDS)" FontFamily="Consolas" FontWeight="Bold" FontSize="9.5" Foreground="#7DD3FC" VerticalAlignment="Center"/>
+                <TextBlock x:Name="BalanceValTxt" Text="awaiting sample" FontFamily="Consolas" FontWeight="Bold" FontSize="9.5" Foreground="#7DD3FC" VerticalAlignment="Center"/>
                 <Border x:Name="CollapseBadge" Background="#44F43F5E" BorderBrush="#99F43F5E" BorderThickness="1" CornerRadius="4" Padding="5,0" Margin="8,0,0,0" Visibility="Collapsed" VerticalAlignment="Center">
                   <TextBlock x:Name="CollapseBadgeTxt" Text="ARCHIVE WIPE" FontFamily="Consolas" FontWeight="Bold" FontSize="8.5" Foreground="#FDA4AF"/>
                 </Border>
               </StackPanel>
-              <TextBlock x:Name="BalanceRightTxt" Grid.Column="1" Text="KV --  |  M0..M8" FontFamily="Consolas" FontSize="9" Foreground="#94A3B8" VerticalAlignment="Center"/>
+              <TextBlock x:Name="BalanceRightTxt" Grid.Column="1" Text="KV --" FontFamily="Consolas" FontSize="9" Foreground="#94A3B8" VerticalAlignment="Center"/>
             </Grid>
           </Border>
 
@@ -793,9 +819,26 @@ $StreamBodyTxt = $HudWin.FindName("StreamBodyTxt")
 # ==============================================================================
 # PRE-BUILT IN-PLACE CHARTS (ZERO Children.Clear(), ZERO FLICKER, ZERO GC CHURN)
 # ==============================================================================
+function Set-HudStreamBody([System.Windows.Controls.TextBox]$Box, [string]$Body, [bool]$FollowTail) {
+    $savedOffset = $Box.VerticalOffset
+    $Box.Text = $Body
+    if ($FollowTail) {
+        $Box.CaretIndex = $Box.Text.Length
+        $Box.ScrollToEnd()
+        # Text replacement invalidates the extent. Follow after WPF layout,
+        # rather than restoring an offset measured against the old text.
+        $scroll = { $Box.CaretIndex = $Box.Text.Length; $Box.ScrollToEnd() }.GetNewClosure()
+        [void]$Box.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [System.Action]$scroll)
+    } else {
+        $Box.ScrollToVerticalOffset($savedOffset)
+    }
+}
+
 function Init-DualChart([System.Windows.Controls.Canvas]$Canvas, [string]$ColorA, [string]$FillA, [string]$ColorB) {
-    $W = 278.0; $H = 64.0
-    foreach ($gy in @(16.0, 32.0, 48.0)) {
+    $W = 278.0; $H = 84.0
+    $Canvas.Background = [System.Windows.Media.Brushes]::Transparent
+    $Canvas.Cursor = [System.Windows.Input.Cursors]::Cross
+    foreach ($gy in @(($H * .25), ($H * .50), ($H * .75))) {
         $gl = New-Object System.Windows.Shapes.Line
         $gl.X1 = 0; $gl.X2 = $W; $gl.Y1 = $gy; $gl.Y2 = $gy
         $gl.Stroke = Get-FrozenBrush "#15FFFFFF"; $gl.StrokeThickness = 1
@@ -825,14 +868,57 @@ function Init-DualChart([System.Windows.Controls.Canvas]$Canvas, [string]$ColorA
     $dotA.Visibility = "Collapsed"
     $Canvas.Children.Add($dotA) | Out-Null
 
-    return [pscustomobject]@{
-        W = $W; H = $H; AreaA = $areaA; PolyA = $polyA; PolyB = $polyB; DotA = $dotA
+    $cross = New-Object System.Windows.Shapes.Line
+    $cross.Y1 = 0; $cross.Y2 = $H; $cross.Stroke = Get-FrozenBrush '#99E2E8F0'
+    $cross.StrokeThickness = 1; $cross.StrokeDashArray = New-Object System.Windows.Media.DoubleCollection
+    $cross.StrokeDashArray.Add(3); $cross.StrokeDashArray.Add(3)
+    $cross.IsHitTestVisible = $false; $cross.Visibility = 'Collapsed'
+    $Canvas.Children.Add($cross) | Out-Null
+    $hoverA = New-Object System.Windows.Shapes.Ellipse
+    $hoverA.Width = 7; $hoverA.Height = 7; $hoverA.Fill = Get-FrozenBrush $ColorA
+    $hoverA.Stroke = [System.Windows.Media.Brushes]::White; $hoverA.StrokeThickness = 1
+    $hoverA.IsHitTestVisible = $false; $hoverA.Visibility = 'Collapsed'
+    $Canvas.Children.Add($hoverA) | Out-Null
+    $hoverB = New-Object System.Windows.Shapes.Ellipse
+    $hoverB.Width = 7; $hoverB.Height = 7; $hoverB.Fill = Get-FrozenBrush $ColorB
+    $hoverB.Stroke = [System.Windows.Media.Brushes]::White; $hoverB.StrokeThickness = 1
+    $hoverB.IsHitTestVisible = $false; $hoverB.Visibility = 'Collapsed'
+    $Canvas.Children.Add($hoverB) | Out-Null
+    $tip = New-Object System.Windows.Controls.ToolTip
+    $tip.PlacementTarget = $Canvas; $tip.Placement = 'MousePoint'
+    $tip.StaysOpen = $true; $tip.Background = Get-FrozenBrush '#FF101B2B'
+    $tip.Foreground = Get-FrozenBrush '#FFF0F6FC'; $tip.BorderBrush = Get-FrozenBrush '#FF38BDF8'
+    $tip.Padding = '10,7,10,7'; $tip.FontFamily = 'Consolas'; $tip.FontSize = 11
+    $chart = [pscustomobject]@{
+        W=$W; H=$H; AreaA=$areaA; PolyA=$polyA; PolyB=$polyB; DotA=$dotA; Canvas=$Canvas
+        Cross=$cross; HoverA=$hoverA; HoverB=$hoverB; Tip=$tip; SeriesA=@(); SeriesB=@(); Times=@(); Xs=@()
+        MaxA=1.0; MaxB=1.0; LabelA=''; LabelB=''; UnitA=''; UnitB=''; Footer=$null; FooterText=''
+        Hovered=$false; MouseX=0.0; HoverIndex=-1
     }
+    $Canvas.Tag = $chart
+    $Canvas.Add_MouseMove({ param($sender,$eventArgs); Update-HudChartHover $sender.Tag ($eventArgs.GetPosition($sender).X) })
+    $Canvas.Add_MouseLeave({ param($sender,$eventArgs); Hide-HudChartHover $sender.Tag })
+    return $chart
 }
 
-function Update-DualChart($Chart, $SeriesA, [double]$MaxA, $SeriesB, [double]$MaxB) {
+function Update-DualChart($Chart, $SeriesA, [double]$MaxA, $SeriesB, [double]$MaxB, $Times = @()) {
     $W = $Chart.W; $H = $Chart.H; $pad = 4.0
     $spanH = $H - 2.0 * $pad
+    $Chart.SeriesA = @($SeriesA); $Chart.SeriesB = @($SeriesB); $Chart.Times = @($Times)
+    $Chart.MaxA = $MaxA; $Chart.MaxB = $MaxB
+    $n = [Math]::Min($Chart.SeriesA.Count, $Chart.SeriesB.Count)
+    $xs = @()
+    for ($i=0; $i -lt $n; $i++) {
+        if ($Times.Count -eq $n -and $n -gt 1 -and ([double]$Times[-1] -gt [double]$Times[0])) {
+            $xs += $W * (([double]$Times[$i] - [double]$Times[0]) / ([double]$Times[-1] - [double]$Times[0]))
+        } else { $xs += $(if ($n -gt 1) { $W * $i / ($n - 1.0) } else { $W }) }
+    }
+    $Chart.Xs = $xs
+    if ($n -lt 2) {
+        $Chart.PolyA.Points.Clear(); $Chart.PolyB.Points.Clear(); $Chart.AreaA.Points.Clear()
+        $Chart.DotA.Visibility = 'Collapsed'; Hide-HudChartHover $Chart
+        return
+    }
 
     if ($SeriesA -and $SeriesA.Count -ge 2) {
         $nA = $SeriesA.Count
@@ -842,7 +928,7 @@ function Update-DualChart($Chart, $SeriesA, [double]$MaxA, $SeriesB, [double]$Ma
         $aPts.Add((New-Object System.Windows.Point(0, $H)))
         $lastX = 0.0; $lastY = $H - $pad
         for ($i = 0; $i -lt $nA; $i++) {
-            $x = ($i / [double]($nA - 1)) * $W
+            $x = $Chart.Xs[$i]
             $v = [Math]::Max(0.0, [Math]::Min($MaxA, [double]$SeriesA[$i]))
             $y = ($H - $pad) - ($v * $invA * $spanH)
             $pt = New-Object System.Windows.Point($x, $y)
@@ -862,22 +948,60 @@ function Update-DualChart($Chart, $SeriesA, [double]$MaxA, $SeriesB, [double]$Ma
         $invB = 1.0 / [Math]::Max(1e-6, $MaxB)
         $ptsB = New-Object System.Windows.Media.PointCollection($nB)
         for ($i = 0; $i -lt $nB; $i++) {
-            $x = ($i / [double]($nB - 1)) * $W
+            $x = $Chart.Xs[$i]
             $v = [Math]::Max(0.0, [Math]::Min($MaxB, [double]$SeriesB[$i]))
             $y = ($H - $pad) - ($v * $invB * $spanH)
             $ptsB.Add((New-Object System.Windows.Point($x, $y)))
         }
         $Chart.PolyB.Points = $ptsB
     }
+    if ($Chart.Hovered) { Update-HudChartHover $Chart $Chart.MouseX }
+}
+
+function Hide-HudChartHover($Chart) {
+    $Chart.Hovered = $false; $Chart.Tip.IsOpen = $false
+    $Chart.Cross.Visibility = 'Collapsed'; $Chart.HoverA.Visibility = 'Collapsed'; $Chart.HoverB.Visibility = 'Collapsed'
+    if ($Chart.Footer) { $Chart.Footer.Text = $Chart.FooterText }
+}
+
+function Update-HudChartHover($Chart, [double]$MouseX) {
+    if ($Chart.Xs.Count -lt 1) { return }
+    $Chart.Hovered = $true; $Chart.MouseX = $MouseX
+    $best = 0; $distance = [double]::MaxValue
+    for ($i=0; $i -lt $Chart.Xs.Count; $i++) {
+        $d = [Math]::Abs([double]$Chart.Xs[$i] - $MouseX)
+        if ($d -lt $distance) { $distance = $d; $best = $i }
+    }
+    $Chart.HoverIndex = $best
+    $x = [double]$Chart.Xs[$best]
+    $Chart.Cross.X1 = $x; $Chart.Cross.X2 = $x; $Chart.Cross.Visibility = 'Visible'
+    $valueA = [double]$Chart.SeriesA[$best]; $valueB = [double]$Chart.SeriesB[$best]
+    $ya = $Chart.H - 4.0 - ([Math]::Min($Chart.MaxA, [Math]::Max(0,$valueA)) / [Math]::Max(1e-6,$Chart.MaxA)) * ($Chart.H - 8.0)
+    $yb = $Chart.H - 4.0 - ([Math]::Min($Chart.MaxB, [Math]::Max(0,$valueB)) / [Math]::Max(1e-6,$Chart.MaxB)) * ($Chart.H - 8.0)
+    [System.Windows.Controls.Canvas]::SetLeft($Chart.HoverA,$x-3.5); [System.Windows.Controls.Canvas]::SetTop($Chart.HoverA,$ya-3.5)
+    [System.Windows.Controls.Canvas]::SetLeft($Chart.HoverB,$x-3.5); [System.Windows.Controls.Canvas]::SetTop($Chart.HoverB,$yb-3.5)
+    $Chart.HoverA.Visibility = 'Visible'; $Chart.HoverB.Visibility = 'Visible'
+    $when = if ($Chart.Times.Count -eq $Chart.Xs.Count) {
+        [DateTimeOffset]::FromUnixTimeMilliseconds([long]([double]$Chart.Times[$best]*1000)).ToLocalTime().ToString('HH:mm:ss.fff')
+    } else { 'sample ' + ($best+1) }
+    $a = Fmt '{0:F2} {1}' @($valueA,$Chart.UnitA)
+    $b = Fmt '{0:F1} {1}' @($valueB,$Chart.UnitB)
+    $Chart.Tip.Content = "$when`n$($Chart.LabelA): $a`n$($Chart.LabelB): $b"
+    $Chart.Tip.IsOpen = $true
+    if ($Chart.Footer) { $Chart.Footer.Text = "$when | $a | $b" }
 }
 
 $script:SpeedChart = Init-DualChart $SpeedCanvas "#FF38BDF8" "#5538BDF8" "#CCA78BFA"
 $script:MemChart   = Init-DualChart $MemCanvas   "#FF34D399" "#5034D399" "#EEFBBF24"
+$script:SpeedChart.LabelA='Decode'; $script:SpeedChart.UnitA='tok/s'; $script:SpeedChart.LabelB='GPU'; $script:SpeedChart.UnitB='%'
+$script:SpeedChart.Footer=$ChartLeftFootTxt
+$script:MemChart.LabelA='VRAM'; $script:MemChart.UnitA='MiB'; $script:MemChart.LabelB='PCIe'; $script:MemChart.UnitB='MiB/s'
+$script:MemChart.Footer=$ChartRightFootTxt
 
 # Layer Residency Strip (rebuild only when layer count or residency changes)
 $script:LastLayerSig = ""
-function Update-LayerStrip([int]$Total, [int]$Resident, [bool]$IsActive) {
-    $sig = "${Total}:${Resident}:${IsActive}"
+function Update-LayerStrip([int]$Total, [int]$Resident, [bool]$IsActive, [bool]$IsMoe = $false) {
+    $sig = "${Total}:${Resident}:${IsActive}:${IsMoe}"
     if ($sig -eq $script:LastLayerSig) { return }
     $script:LastLayerSig = $sig
     $LayerStripCanvas.Children.Clear()
@@ -905,7 +1029,7 @@ function Update-LayerStrip([int]$Total, [int]$Resident, [bool]$IsActive) {
         $LayerStripCanvas.Children.Add($rect) | Out-Null
     }
     if ($Resident -ge $Total) {
-        $LayerSummaryTxt.Text = "$Resident/$Total VRAM"
+        $LayerSummaryTxt.Text = if ($IsMoe) { "$Resident/$Total TRUNK" } else { "$Resident/$Total VRAM" }
         $LayerSummaryTxt.Foreground = Get-FrozenBrush "#34D399"
     } else {
         $strCnt = $Total - $Resident
@@ -1122,12 +1246,8 @@ $AnimTimer.Add_Tick({
     $WslRamFill.Width  = [Math]::Max(3.0, $script:CurWslW)
     $HostRamFill.Width = [Math]::Max(3.0, $script:CurHostW)
 
-    if ($script:TargetToks -le 0.01 -and $script:CurToks -gt 0.0) {
-        $script:CurToks *= 0.80
-        if ($script:CurToks -lt 0.05) { $script:CurToks = 0.0 }
-    } else {
-        $script:CurToks += ($script:TargetToks - $script:CurToks) * 0.35
-    }
+    # Numeric measurements stay exact. Animate bars, not the reported rate.
+    $script:CurToks = $script:TargetToks
     $KpiToks.Text = Fmt "{0:F2}" @($script:CurToks)
     if ($script:IsGenerating -and ($script:LastPhase -eq "GENERATING" -or $script:LastPhase -eq "THINKING")) {
         $KpiToks.Foreground = Get-FrozenBrush "#38BDF8"
@@ -1157,8 +1277,7 @@ $AnimTimer.Add_Tick({
     # If HUD was launched from Quintessentia console, auto-close cleanly when console exits (even on [X] close)
     if (Test-Path $OwnerAlivePath) {
         try {
-            $ownAge = ((Get-Date) - (Get-Item -LiteralPath $OwnerAlivePath).LastWriteTime).TotalSeconds
-            if ($ownAge -gt 3.5) {
+            if (-not (Test-OwnerAliveFlag $OwnerAlivePath 15.0)) {
                 Remove-Item -Force $OwnerAlivePath -ErrorAction SilentlyContinue
                 Close-HudCleanly
                 return
@@ -1191,7 +1310,7 @@ $AnimTimer.Add_Tick({
         if ($dead) { Start-HudBackend }
     }
 
-    $hud = Read-Utf8Json $HudJsonPath
+    $hud = Read-Utf8Json $(if ($SnapshotPath) { $SnapshotPath } else { $HudJsonPath })
     if (-not $hud -or ([double]$hud.updated_ts -eq $script:LastHudTs)) { return }
     $script:LastHudTs = [double]$hud.updated_ts
     $ClockTxt.Text = [string]$hud.updated_at
@@ -1207,7 +1326,7 @@ $AnimTimer.Add_Tick({
     $script:IsGenerating = $isAct
 
     # Status pill & outer frame accent
-    $StatusTxt.Text = $phase
+    $StatusTxt.Text = if ($SnapshotPath) { 'PREVIEW' } else { $phase }
     if ($phase -eq "GENERATING") {
         $StatusDot.Fill = Get-FrozenBrush "#10B981"; $StatusTxt.Foreground = Get-FrozenBrush "#34D399"
         $StatusPill.Background = Get-FrozenBrush "#2610B981"; $StatusPill.BorderBrush = Get-FrozenBrush "#7710B981"
@@ -1284,9 +1403,10 @@ $AnimTimer.Add_Tick({
 
     $lTot = [int]$r.layers_total
     $lRes = [int]$r.resident_layers
+    $isMoeModel = [bool]$r.is_moe
     if ($lTot -gt 0) {
         if ($lRes -ge $lTot) {
-            $ResBadgeTxt.Text = "$lRes/$lTot GPU"
+            $ResBadgeTxt.Text = if ($isMoeModel) { "$lRes/$lTot TRUNK" } else { "$lRes/$lTot GPU" }
             $ResBadge.Background = Get-FrozenBrush "#2634D399"; $ResBadge.BorderBrush = Get-FrozenBrush "#4434D399"
             $ResBadgeTxt.Foreground = Get-FrozenBrush "#6EE7B7"
         } elseif ($lRes -eq 0) {
@@ -1312,14 +1432,17 @@ $AnimTimer.Add_Tick({
     $script:TargetToks = if ($isDecoding) { [double]$r.tok_s } else { 0.0 }
     $sessPk = [double]$hud.session_peak_tok_s
     if ($isDecoding) {
-        $KpiToksSub.Text = Fmt "live | pk {0:F1}" @($sessPk)
+        $KpiToksSub.Text = Fmt "avg {0:F1} | pk {1:F1}" @([double]$r.avg_tok_s, $sessPk)
+        $KpiToksSub.ToolTip = 'Live and stream average count actual token IDs, including MTP batches. Peak is measured separately.'
         $KpiToksSub.Foreground = Get-FrozenBrush "#38BDF8"
     } elseif ($isAct -and $phase -eq "PREFILL") {
         $ppSpd = if ($null -ne $r.prefill_tok_s) { [double]$r.prefill_tok_s } else { 0.0 }
         $KpiToksSub.Text = if ($ppSpd -gt 1.0) { Fmt "pp {0:F0} | pk {1:F1}" @($ppSpd, $sessPk) } else { Fmt "prefill | pk {0:F1}" @($sessPk) }
         $KpiToksSub.Foreground = Get-FrozenBrush "#FCD34D"
     } elseif ([double]$r.avg_tok_s -gt 0.01) {
+        $avgLabel = if ($r.avg_basis -eq 'stream') { 'stream avg' } else { 'decode avg' }
         $KpiToksSub.Text = Fmt "avg {0:F1} | pk {1:F1}" @([double]$r.avg_tok_s, $sessPk)
+        $KpiToksSub.ToolTip = Fmt '{0}: {1:F2} tok/s | engine decode: {2:F2} tok/s. Full request latency includes prefill and delivery.' @($avgLabel, [double]$r.avg_tok_s, [double]$r.engine_avg_tok_s)
         $KpiToksSub.Foreground = Get-FrozenBrush "#7DD3FC"
     } else {
         $KpiToksSub.Text = Fmt "idle | pk {0:F1}" @($sessPk)
@@ -1330,25 +1453,18 @@ $AnimTimer.Add_Tick({
     $ttftS = ([double]$r.ttft_ms) / 1000.0
     $KpiTtft.Text = Fmt "TTFT {0:F2}s | T{1}" @($ttftS, [int]$r.turn)
 
-    if ([bool]$r.is_moe) {
-        $KpiEngineLbl.Text = "MOE Q1 CACHE"
-        $KpiEngineVal.Text = "$($r.moe_hits)/$($r.moe_misses)"
-        $KpiEngineSub.Text = "k=$kVal $dotSep $($r.num_experts)e $dotSep h2:$($r.moe_host_hits)"
-    } else {
-        $KpiEngineLbl.Text = "Q1 CUBES DEPTH"
-        $KpiEngineVal.Text = if ($kVal -gt 0) { "k=$kVal" } else { [string]$r.weight_format }
-        $diffVal = [int]$r.diff_calls
-        $diffStr = if ($diffVal -ge 1000000) { Fmt "{0:F1}M{1}" @(($diffVal / 1000000.0), $deltaSym) } elseif ($diffVal -ge 1000) { Fmt "{0:F0}k{1}" @(($diffVal / 1000.0), $deltaSym) } elseif ($diffVal -gt 0) { "${diffVal}${deltaSym}" } else { "r$([int]$r.root_bits)b" }
-        $KpiEngineSub.Text = "lm$([int]$r.lm_head_planes) $dotSep $([int]$r.q1_projections)p $dotSep $diffStr"
-        $KpiEngineSub.ToolTip = "LM head planes: $([int]$r.lm_head_planes) | Q1 projections: $([int]$r.q1_projections) | Differential Q1 calls: $diffVal"
-    }
+    $KpiEngineLbl.Text = 'INPUT CONTEXT'
+    $KpiEngineVal.Text = Fmt '{0:N0}' @([int]$r.prompt_tokens)
+    $KpiEngineSub.Text = Fmt 'cached {0:N0} tok' @([int]$r.cached_prefix_tokens)
+    $KpiEngineSub.ToolTip = 'Actual prompt length and reused KV prefix. This is not an advertised context limit.'
+    $PlanesBadge.ToolTip = "LM head planes: $([int]$r.lm_head_planes) | Q1 projections: $([int]$r.q1_projections) | MoE GPU hits: $($r.moe_hits) | host hits: $($r.moe_host_hits) | misses: $($r.moe_misses)"
 
     $hasNvml = [bool]$g.nvml_direct
     if ($hasNvml) {
-        $KpiPowerLbl.Text = "GPU POWER / PCIe"
+        $KpiPowerLbl.Text = "GPU POWER"
         $KpiPower.Text = Fmt "{0:F0} W" @([double]$g.power_w)
-        $KpiGpuMeta.Text = Fmt "{0:F0}{1}C | {2:F0}M | {3:F0}MB/s" @([double]$g.temp_c, $deg, [double]$g.clock_mhz, [double]$g.pcie_total_mbs)
-        $KpiGpuMeta.ToolTip = Fmt "Temp: {0:F0}{1}C | Core: {2:F0} MHz | PCIe: {3:F1} MB/s" @([double]$g.temp_c, $deg, [double]$g.clock_mhz, [double]$g.pcie_total_mbs)
+        $KpiGpuMeta.Text = Fmt "{0:F0}{1}C | {2:F0} MHz" @([double]$g.temp_c, $deg, [double]$g.clock_mhz)
+        $KpiGpuMeta.ToolTip = Fmt "Temp: {0:F0}{1}C | Core: {2:F0} MHz | PCIe: {3:F1} MiB/s" @([double]$g.temp_c, $deg, [double]$g.clock_mhz, [double]$g.pcie_total_mbs)
     } else {
         $KpiPowerLbl.Text = "HOST CPU / RAM"
         $KpiPower.Text = Fmt "{0:F0}%" @([double]$s.cpu_pct)
@@ -1360,29 +1476,34 @@ $AnimTimer.Add_Tick({
     $gpuHist = @($hud.gpu_history)
     $vramHist = @($hud.vram_history)
     $pcieHist = @($hud.pcie_history)
+    $sampleTimes = @($hud.history_times)
 
     $maxTok = 10.0
     foreach ($tv in $tokHist) { if ([double]$tv -gt $maxTok) { $maxTok = [double]$tv } }
     $maxTok = [Math]::Ceiling($maxTok / 5.0) * 5.0
-    Update-DualChart $script:SpeedChart $tokHist $maxTok $gpuHist 100.0
+    Update-DualChart $script:SpeedChart $tokHist $maxTok $gpuHist 100.0 $sampleTimes
     $ChartLeftLegendB.Text = if ($hasNvml) { "GPU %" } else { "CPU %" }
     $utilDisp = if ($hasNvml) { [double]$g.util_pct } else { [double]$s.cpu_pct }
-    $ChartLeftScaleTxt.Text = Fmt "max {0:F0} t/s | {1} {2:F0}%" @($maxTok, $(if ($hasNvml) { "GPU" } else { "CPU" }), $utilDisp)
-    $ChartLeftFootTxt.Text = Fmt "Peak session: {0:F2} tok/s  |  {1}" @($sessPk, $(if ($hasNvml) { "NVML direct" } else { "Win32 CPU" }))
+    $ChartLeftScaleTxt.Text = Fmt '0-{0:F0} tok/s | 0-100%' @($maxTok)
+    $script:SpeedChart.LabelB = if ($hasNvml) { 'GPU' } else { 'CPU' }
+    $duration = if ($sampleTimes.Count -gt 1) { [double]$sampleTimes[-1] - [double]$sampleTimes[0] } else { 0.0 }
+    $script:SpeedChart.FooterText = Fmt '{0:F1}s history | hover to inspect' @($duration)
+    if (-not $script:SpeedChart.Hovered) { $ChartLeftFootTxt.Text = $script:SpeedChart.FooterText }
 
     $vTot = [Math]::Max(1.0, [double]$g.vram_total_mib)
     $maxPcie = 250.0
     foreach ($pv in $pcieHist) { if ([double]$pv -gt $maxPcie) { $maxPcie = [double]$pv } }
     $maxPcie = [Math]::Ceiling($maxPcie / 250.0) * 250.0
-    Update-DualChart $script:MemChart $vramHist $vTot $pcieHist $maxPcie
-    $ChartRightScaleTxt.Text = Fmt "PCIe {0:F0} MB/s" @([double]$g.pcie_total_mbs)
-    $ChartRightFootTxt.Text = Fmt "TX {0:F0} | RX {1:F0} MB/s  |  Peak {2:F0} MB/s" @([double]$g.pcie_tx_mbs, [double]$g.pcie_rx_mbs, [double]$hud.session_peak_pcie_mbs)
+    Update-DualChart $script:MemChart $vramHist $vTot $pcieHist $maxPcie $sampleTimes
+    $ChartRightScaleTxt.Text = Fmt '{0:F1} GiB | {1:F0} MiB/s' @(($vTot/1024.0),$maxPcie)
+    $script:MemChart.FooterText = Fmt 'TX {0:F1} | RX {1:F1} MiB/s' @([double]$g.pcie_tx_mbs,[double]$g.pcie_rx_mbs)
+    if (-not $script:MemChart.Hovered) { $ChartRightFootTxt.Text = $script:MemChart.FooterText }
 
     # Hardware bars
     if ($hasNvml -and [double]$g.vram_total_mib -gt 1.0) {
         $vUsed = [double]$g.vram_used_mib
         $vRatio = [Math]::Min(1.0, [Math]::Max(0.0, $vUsed / $vTot))
-        $GpuLineTxt.Text = Fmt "{0}  |  GPU {1:F0}%  |  MEM {2:F0}%  |  Fan {3}%  |  {4:F0}/{5:F0}W" @(
+        $GpuLineTxt.Text = Fmt "{0}  |  GPU {1:F0}%  |  MEM {2:F0}%  |  Fan {3}%  |  limit {5:F0}W" @(
             $g.name, [double]$g.util_pct, [double]$g.mem_util_pct, [int]$g.fan_pct, [double]$g.power_w, [double]$g.power_cap_w
         )
         $VramRightTxt.Text = Fmt "{0:F0} / {1:F0} MiB ({2:F0}%)" @($vUsed, $vTot, ($vRatio * 100.0))
@@ -1396,7 +1517,7 @@ $AnimTimer.Add_Tick({
         $VramBarFill.Background = Get-FrozenBrush "#FF38BDF8"
     }
 
-    Update-LayerStrip $lTot $lRes $isAct
+    Update-LayerStrip $lTot $lRes $isAct $isMoeModel
 
     # Multi-Scale RSSF Balance & KV Archive Strip
     $d3Val = $r.rssf_d3_margin
@@ -1424,7 +1545,7 @@ $AnimTimer.Add_Tick({
             $BalanceStrip.BorderBrush = Get-FrozenBrush "#3334D399"
         }
     } else {
-        $BalanceValTxt.Text = "8-pair + EC/FDS ready"
+        $BalanceValTxt.Text = "awaiting balance sample"
         $BalanceValTxt.Foreground = Get-FrozenBrush "#7DD3FC"
         $BalanceStrip.BorderBrush = Get-FrozenBrush "#2638BDF8"
     }
@@ -1443,7 +1564,7 @@ $AnimTimer.Add_Tick({
         $pTag = if ($kvP -gt 0) { " +${kvP}p" } else { "" }
         "KV ${kvG}G/${kvO}R${pTag}"
     } else { "KV auto" }
-    $scPart = if ($scalesArr.Count -gt 0) { ($scalesArr -join $dotSep) } else { "M0..M8" }
+    $scPart = if ($scalesArr.Count -gt 0) { ($scalesArr -join $dotSep) } else { "no scale sample" }
     $BalanceRightTxt.Text = "$kvPart  |  $scPart"
 
     # Left bottom bar: WSL2 VM RAM only for Linux/WSL2 runs; pure CPU Load for Windows version (+ System RAM on right)
@@ -1488,7 +1609,7 @@ $AnimTimer.Add_Tick({
         if ($script:ClearedSig) { $script:ClearedSig = "" }
 
         if ($r.source -eq "live_json" -and ($ans -or $thk -or $phase -eq "PREFILL")) {
-            $turnKey = "$([string]$r.model)|$turnNum"
+            $turnKey = "$($r.pid)|$([string]$r.model)|$turnNum"
             $ansRestarted = ($script:CurrentEntryAnswer.Length -gt 0 -and $ans.Length -gt 0 -and (-not $ans.StartsWith($script:CurrentEntryAnswer.Substring(0, [Math]::Min(24, $script:CurrentEntryAnswer.Length)))))
             $thkRestarted = ($script:CurrentEntryThinking.Length -gt 0 -and $thk.Length -gt 0 -and $script:CurrentEntryAnswer.Length -eq 0 -and (-not $thk.StartsWith($script:CurrentEntryThinking.Substring(0, [Math]::Min(24, $script:CurrentEntryThinking.Length)))))
             $phaseRestarted = (($script:LastStreamPhase -eq "DONE" -or $script:LastStreamPhase -eq "IDLE") -and ($phase -eq "PREFILL" -or $phase -eq "THINKING" -or $phase -eq "GENERATING"))
@@ -1500,7 +1621,9 @@ $AnimTimer.Add_Tick({
                 if ($script:CurrentEntryAnswer) { $prevParts += $script:CurrentEntryAnswer }
                 if ($prevParts.Count -gt 0) {
                     $archived = "$($script:CurrentEntryHeader)`r`n$($prevParts -join "`r`n")"
-                    $script:StreamHistory.Add($archived) | Out-Null
+                    if ($script:StreamHistory.Count -eq 0 -or $script:StreamHistory[$script:StreamHistory.Count-1] -ne $archived) {
+                        $script:StreamHistory.Add($archived) | Out-Null
+                    }
                     while ($script:StreamHistory.Count -gt 200) {
                         $script:StreamHistory.RemoveAt(0)
                     }
@@ -1541,16 +1664,10 @@ $AnimTimer.Add_Tick({
 
         if ($body -and $body -ne $script:LastStreamText) {
             $wasAtBottom = ($StreamBodyTxt.ExtentHeight -le ($StreamBodyTxt.ViewportHeight + 6.0)) -or (($StreamBodyTxt.VerticalOffset + $StreamBodyTxt.ViewportHeight) -ge ($StreamBodyTxt.ExtentHeight - 28.0))
-            $savedOff = $StreamBodyTxt.VerticalOffset
             $script:LastStreamText = $body
-            $StreamBodyTxt.Text = $body
+            Set-HudStreamBody $StreamBodyTxt $body ($isDecoding -or $wasAtBottom)
             $histCnt = $script:StreamHistory.Count + $(if ($script:CurrentEntryHeader) { 1 } else { 0 })
-            $StreamSubTxt.Text = if ($histCnt -gt 0) { "history: $histCnt $dotSep scroll / Ctrl+C" } else { "scroll $dotSep Ctrl+C / dbl-click copy" }
-            if ($wasAtBottom) {
-                $StreamBodyTxt.ScrollToEnd()
-            } else {
-                $StreamBodyTxt.ScrollToVerticalOffset($savedOff)
-            }
+            $StreamSubTxt.Text = if ($isDecoding) { "FOLLOW LIVE $dotSep $histCnt turns" } elseif ($histCnt -gt 0) { "history: $histCnt $dotSep scroll / Ctrl+C" } else { "scroll $dotSep Ctrl+C / dbl-click copy" }
         }
     }
     $StreamHeaderTxt.Text = if ($r.source -eq "live_json") { "LIVE OUTPUT STREAM  $dotSep  $phase" } else { "QUINTESSENTIA STREAM  $dotSep  STANDBY" }
@@ -1605,7 +1722,18 @@ if ($CapturePreview) {
     $CapTimer.Interval = [TimeSpan]::FromMilliseconds(1600)
     $CapTimer.Add_Tick({
         $CapTimer.Stop()
+        if ($SnapshotPath) {
+            Update-HudChartHover $script:SpeedChart ($script:SpeedChart.W * .55)
+            $HudWin.UpdateLayout()
+            Write-Utf8Json (Join-Path $CacheDir 'ui-check.json') ([pscustomobject]@{
+                fixture=$true; liveRate=$KpiToks.Text; average=$KpiToksSub.Text; context=$KpiEngineVal.Text
+                hoverIndex=$script:SpeedChart.HoverIndex; hoverText=[string]$script:SpeedChart.Tip.Content
+                streamAtBottom=(($StreamBodyTxt.VerticalOffset+$StreamBodyTxt.ViewportHeight) -ge ($StreamBodyTxt.ExtentHeight-2))
+                historySamples=$script:SpeedChart.SeriesA.Count
+            })
+        }
         Capture-HudScreenshot
+        if ($SnapshotPath) { $script:SpeedChart.Tip.IsOpen=$false; Close-HudCleanly }
     })
     $CapTimer.Start()
 }

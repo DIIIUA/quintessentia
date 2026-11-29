@@ -1,10 +1,11 @@
-"""Version 4 (Final — Conveyor-Free): Strictly Isolated Multi-Scale Mirror Equality Architecture.
+"""V4: isolated observations, open hypotheses and physical execution boundaries.
 
-ZERO Conveyor (`Q1RoleCycleArena` / `A -> B -> C(0) -> A` REMOVED in V4!).
+Optional physical A -> B -> C(0) -> A relay adopts the existing post-prefill
+raw-byte warmup; independent source read queuing is retained.
 ZERO Graphify (`OnlineGraphifyTopology` / `SpiralSphereMutualFeedback` / `face_edges` / `corner90_edges` REMOVED!).
 ZERO Cross-Scale Bus (`UnifiedProbabilityBus` / `StanokContainmentContour` REMOVED!).
 
-Every scale runs its OWN self-contained bracketless Mirror Equality read from the center:
+The semantic reference is read from the center; numeric adapters must preserve actual facts:
 
     Outcome_(t-1) + ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1) + Outcome_(t+1)
                     ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1)
@@ -15,13 +16,13 @@ HARD ARCHITECTURAL LAW (ZERO CROSS-SCALE COUPLING):
   - Scales touch ONLY through physical machine reality (real GPU sensors, real compute/IO timings,
     real CUDA events, real resident cache presence, real layer tensors).
 
-The legacy conveyor is replaced by TWO DISTINCT, INDEPENDENT mirror-born mechanisms (M1 & M2),
+The legacy conveyor is replaced by TWO DISTINCT, INDEPENDENT mechanisms (M1 & M2),
 alongside the isolated warmup & layer execution scales (M3, M4, M5):
 
   1. M1 — `MirrorLoadDispatcher` (Replaces conveyor pacing + static VRAM thermostat):
      Reads ONLY hardware load sensors (NVML/CUDA free/total VRAM + GPU/memory-bus utilization)
-     and physical compute-vs-IO timings (`t_gpu_ms`, `t_io_ms`). Decides by center-read Mirror
-     Equality:
+     and physical compute-vs-IO timings (`t_gpu_ms`, `t_io_ms`). Archives observations separately
+     from forecast and safety policy:
        - `dispatch_mode`: `"DIRECT_BURST"` | `"OVERLAP_ASYNC"` | `"THROTTLE_DAMP"` | `"SHED_PROTECT"`
        - `batch_span` (adaptive burst width) and `in_flight_cap` (1..2 async streams)
        - `target_budget_bytes` & `shed_bytes_needed` (preventive damping BEFORE floor contact!).
@@ -29,7 +30,7 @@ alongside the isolated warmup & layer execution scales (M3, M4, M5):
   2. M2 — `MirrorRegionBreathingPool` (Replaces rigid 3-slot A/B/C(0) conveyor ring):
      Manages live GPU memory regions directly via hardware CUDA Events (`ready_event`,
      `consumer_event`, `record_stream`) with NO `A -> B -> C(0) -> A` ring, NO `rotate()`, and
-     NO forced empty standby slot. Decides each region's lifecycle by its own Mirror Equality:
+     NO forced empty standby slot. Retains possible reuse within real byte/event bounds:
        - `"PIN_REUSE"`        : region already live in pool -> instant zero-copy pointer reuse
        - `"DIRECT_ADMIT"`     : admit freshly prepared GPU region directly to compute stream
        - `"HOLD_WARM_REGION"` : keep recurring region warm in pool across steps
@@ -37,14 +38,14 @@ alongside the isolated warmup & layer execution scales (M3, M4, M5):
                                 consumer event completes, returning bytes to GPU immediately.
 
   3. M3 — `MirrorColdWarmupScale`:
-     Startup warmup (NVRTC CUDA JIT + cold resident trunk layers), stopping on warm plateau `EQUAL`.
+     Startup warmup bounded by actual readiness, observed equal latency or an explicit time budget.
 
   4. M4 — `MirrorPostPrefillRegionWarmupScale`:
      Targeted post-prefill region warmup using immutable per-layer prefill maps + fresh decode scars.
 
   5. M5 — `MirrorIsolatedMoEOverlayV4`:
      Layer-local exact BF16 prefill + activation-verified Q1 crystallization + Kernel #6 anchored
-     differential Q1 decode + strict local `line_spine` Mirror Equality (Two-Slit entry cone).
+     differential Q1 decode. Actual selected experts remain unresolved until computed.
 """
 from __future__ import annotations
 
@@ -63,6 +64,8 @@ import uuid
 
 import torch
 import torch.nn.functional as F
+
+from src.observation_field import ObservationField
 
 from src.pure_mirror_agents_nvrtc import (
     launch_pure_mirror_diff_q1_gemv,
@@ -87,10 +90,11 @@ from src.rssf_dynamic_operators import (
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class MirrorBalanceResult:
-    """Result of one canonical 2-contour bracketless Mirror Equality evaluation (L4).
+    """Result of the retained Gemini numerical L4 adapter.
 
-    Zero hand-tuned magic thresholds — uses ONLY the natural mirror threshold 1/2 (0.5)
-    and sign of Tie(a, b) with non-commutative directed contacts alpha_{u->v}, r_{u->v}:
+    Its thresholds and center construction are implementation choices, not a
+    proof of the author's universal formula. Physical controllers archive raw
+    observations independently of these legacy phase labels:
       - UNKNOWN : any wing role or center has zero norm (unclosed time step)
       - SPLIT   : tau_core <= 0 or tau_wing <= 0 (phase break / leaf branching)
       - EQUAL   : tau_core > 0 and tau_wing >= 0.5 and delta_res < 0.5 (stable rest)
@@ -98,7 +102,7 @@ class MirrorBalanceResult:
     """
 
     state: str                        # "UNKNOWN" | "EQUAL" | "TENSION" | "SPLIT"
-    strategy: Tuple[float, ...]       # S_t = (w1 * P1 + w2 * P2) / (w1 + w2) (non-commutative center)
+    strategy: Tuple[float, ...]       # Projection or weighted numerical construction, selected by strategy_mode.
     tau_core: float                   # min(Tie(P1, S_t), Tie(S_t, P2)) in [0, 1]
     tau_wing: float                   # Tie(S_left, S_right) in [0, 1]
     d_core: float                     # D_core = delta(P1->S_t)+delta(S_t->P2)+delta(P2->S_t)+delta(S_t->P1)
@@ -151,6 +155,7 @@ def eval_mirror_equality_step(
     outcome_next: Sequence[float],
     *,
     strategy: Optional[Sequence[float]] = None,
+    strategy_mode: str = "projection",   # "projection" (Stone Law: alpha*P1) | "weighted" (legacy)
     eps: float = 1e-12,
     equal_tol: Optional[float] = None,   # deprecated compatibility arg (canonical threshold is always 0.5)
     split_tol: Optional[float] = None,   # deprecated compatibility arg (canonical SPLIT is tau <= 0.0)
@@ -222,15 +227,24 @@ def eval_mirror_equality_step(
     w3 = 1.0 + abs(m[2][3]) + max(0.0, m[0][3]) + max(0.0, m[1][3])
     s_right = tuple((w2 * a + w3 * b) / (w2 + w3) for a, b in zip(p2, p3))
 
-    # Born center object S_t (non-commutative equilibrium weighted by FuturePressure vs past support)
-    if strategy is not None:
-        s_center = tuple(float(x) for x in strategy)
-    else:
-        s_center = tuple((w1 * a + w2 * b) / (w1 + w2) for a, b in zip(p1, p2))
-
     # Exact reversible scar Gamma_scar for P1 -> P2: alpha * P1 + r == P2 identically
     scar_alpha = m[1][2]
     scar_res = r_vecs[1][2] if r_vecs[1][2] is not None else zero_vec
+
+    # Born center object Strategy_t:
+    #   - "projection" (canonical Stone Law, matching Kernel #6 x_t = alpha * x_last + r):
+    #     Strategy_t = alpha * ObservedBehavior_(t-1) — what survived from the past into the future,
+    #     while everything new lives in the reversible scar r = P2 - Strategy_t.
+    #     When past & future are strictly orthogonal (|alpha| <= eps), use tiny signed past carrier so
+    #     norm(Strategy_t) > eps while Tie(P1, P2) == 0 enforces canonical SPLIT without false UNKNOWN.
+    #   - "weighted": legacy FuturePressure weighted mean (w1*P1 + w2*P2)/(w1+w2).
+    if strategy is not None:
+        s_center = tuple(float(x) for x in strategy)
+    elif strategy_mode == "weighted":
+        s_center = tuple((w1 * a + w2 * b) / (w1 + w2) for a, b in zip(p1, p2))
+    else:
+        alpha_eff = scar_alpha if abs(scar_alpha) > 1e-6 else (1e-6 if scar_alpha >= 0.0 else -1e-6)
+        s_center = tuple(alpha_eff * a for a in p1)
 
     # Contour A: inner bracketless central stem (P1 ≍ S_t ≍ P2)
     if _vec_norm(s_center) <= eps:
@@ -371,6 +385,10 @@ class MirrorLoadDispatcher:
             else max(1, self.safety_reserve_bytes // 4)
         )
 
+        self._observations = ObservationField()
+        self._timing_observations = ObservationField()
+        self.last_safety_action = 'hold'
+
         # Own physical history (Mechanism M1 ONLY)
         self._prev_free_bytes: Optional[int] = None
         self._prev_used_frac: Optional[float] = None
@@ -402,6 +420,7 @@ class MirrorLoadDispatcher:
         self.oom_recoveries: int = 0
         self.admissions_allowed: int = 0
         self.admissions_denied: int = 0
+        self.allocator_reclaims: int = 0
         self.total_gpu_ms: float = 0.0
         self.total_io_ms: float = 0.0
         self.total_wait_ms: float = 0.0
@@ -430,7 +449,8 @@ class MirrorLoadDispatcher:
                 return self._hw_cache
         if self._monitor is not None:
             free_b, total_b, src = self._monitor.query()
-            if force or (now - self._util_cache_ts) >= self._util_poll_interval_s:
+            # Admission needs fresh free bytes, not another utilization query.
+            if (now - self._util_cache_ts) >= self._util_poll_interval_s:
                 gpu_u, mem_u, _usrc = self._monitor.query_utilization()
                 self._util_cache = (gpu_u, mem_u)
                 self._util_cache_ts = now
@@ -467,259 +487,106 @@ class MirrorLoadDispatcher:
         return max(0.0, min(1.0, fallback_used))
 
     def evaluate_load(self, *, cached_bytes: int, current_budget_bytes: int) -> LoadDispatchDecision:
-        """Evaluate physical GPU load & VRAM mirror balance -> emit load & dispatch regime."""
-        cached_b = max(0, int(cached_bytes))
-        cur_budget = max(0, int(current_budget_bytes))
+        """Admit work within a physical envelope; archive facts independently of policy."""
+        cached_b, cur_budget = max(0, int(cached_bytes)), max(0, int(current_budget_bytes))
         if not self.enabled:
-            return LoadDispatchDecision(
-                self.dispatch_mode, "hold", cur_budget, 0, False,
-                self.batch_span, self.in_flight_cap, "EQUAL", 0, 0, None, None,
-            )
-
+            return LoadDispatchDecision(self.dispatch_mode, "hold", cur_budget, 0, False,
+                                        self.batch_span, self.in_flight_cap, "UNKNOWN", 0, 0, None, None)
         self.evaluations += 1
         free_b, total_b, gpu_u, mem_u, pool_free, src = self._read_hardware()
         self._last_source = src
         if total_b <= 0:
-            return LoadDispatchDecision(
-                self.dispatch_mode, "hold", cur_budget, 0, False,
-                self.batch_span, self.in_flight_cap, "EQUAL", free_b, total_b, gpu_u, mem_u,
-            )
-
-        if self.min_observed_free_bytes is None or free_b < self.min_observed_free_bytes:
-            self.min_observed_free_bytes = free_b
-        if gpu_u is not None and (self.max_observed_gpu_util is None or gpu_u > self.max_observed_gpu_util):
-            self.max_observed_gpu_util = gpu_u
-        if mem_u is not None and (self.max_observed_mem_util is None or mem_u > self.max_observed_mem_util):
-            self.max_observed_mem_util = mem_u
-
+            return LoadDispatchDecision(self.dispatch_mode, "hold", cur_budget, 0, False,
+                                        self.batch_span, self.in_flight_cap, "UNKNOWN", free_b, total_b, gpu_u, mem_u)
+        self.min_observed_free_bytes = free_b if self.min_observed_free_bytes is None else min(free_b, self.min_observed_free_bytes)
+        if gpu_u is not None:
+            self.max_observed_gpu_util = gpu_u if self.max_observed_gpu_util is None else max(gpu_u, self.max_observed_gpu_util)
+        if mem_u is not None:
+            self.max_observed_mem_util = mem_u if self.max_observed_mem_util is None else max(mem_u, self.max_observed_mem_util)
         reserve = self.safety_reserve_bytes
-        rssf_on = is_rssf_balance_enabled()
-        ec_diag = None
-        collapse = None
-        if rssf_on:
-            ec_diag = self._ec_fds.update(free_bytes=free_b, total_bytes=total_b, reserve_bytes=reserve)
-            collapse = self._collapse_det.evaluate(free_bytes=free_b, total_bytes=total_b, ec_fds=ec_diag)
-            self.last_fds_t_end_steps = (
-                ec_diag.fds_t_end_steps if math.isfinite(ec_diag.fds_t_end_steps) else None
-            )
-            self.last_volterra_archive = ec_diag.volterra_archive
-            self.last_collapse = collapse
-            if collapse.any_collapse:
-                self.collapse_events += 1
-
-        # 1. Hard physical wall contact -> SHED_PROTECT (0 OOM, 0 WDDM spill)
+        if free_b < reserve and pool_free > 0 and self._sensor_fn is None and self.device.type == "cuda":
+            torch.cuda.empty_cache()
+            free_b, total_b, gpu_u, mem_u, pool_free, src = self._read_hardware(force=True)
+        # A forecast is explicit and can later be wrong. It never rewrites a sensor.
+        drop = max(0, self._prev_free_bytes - free_b) if self._prev_free_bytes is not None else 0
+        projected_free = free_b - drop * max(1, self.in_flight_cap)
+        facts = {"free_fraction": free_b / total_b}
+        if gpu_u is not None:
+            facts["gpu_util_fraction"] = gpu_u / 100.0
+        if mem_u is not None:
+            facts["memory_util_fraction"] = mem_u / 100.0
+        outcome = {"cached_bytes": cached_b, "allocator_reusable_bytes": pool_free, "budget_bytes": cur_budget}
+        action, deficit, emergency = "hold", 0, False
+        physical_ceiling = cached_b + max(0, free_b - reserve)
+        target = min(cur_budget, physical_ceiling)
         if free_b < reserve:
-            if pool_free > 0 and self._sensor_fn is None and self.device.type == "cuda":
-                torch.cuda.empty_cache()
-                free_b, total_b, gpu_u, mem_u, pool_free, src = self._read_hardware(force=True)
-                if self.min_observed_free_bytes is None or free_b < self.min_observed_free_bytes:
-                    self.min_observed_free_bytes = free_b
-            if free_b < reserve:
-                deficit = reserve - free_b
-                emergency = free_b < (reserve // 2)
-                target = max(0, cached_b - deficit)
-                self.dispatch_mode = "SHED_PROTECT"
-                self.in_flight_cap = 1
-                self.batch_span = max(self.min_batch_span, self.batch_span // 2)
-                self.shed_protect_steps += 1
-                self.last_mirror_state = "PROTECT"
-                self._prev_free_bytes = free_b
-                self._prev_used_frac = max(0.0, min(1.0, 1.0 - free_b / max(1, total_b)))
-                self._prev_load_frac = self._combine_load_frac(gpu_u, mem_u, self._prev_used_frac)
-                self._prev_headroom_frac = 1e-4
-                self._prev_calm_frac = max(1e-4, 1.0 - self._prev_load_frac)
-                return LoadDispatchDecision(
-                    "SHED_PROTECT", "protect", target, deficit, emergency,
-                    self.batch_span, self.in_flight_cap, "PROTECT", free_b, total_b, gpu_u, mem_u,
-                )
-
-        # 2. Restored non-degenerate 2D canonical L4 contour `(headroom_frac, calm_frac)` with
-        #    Enhanced Calculus Volterra projection + FDS T_end horizon + solver-free 8-force balance.
-        used_frac = max(0.0, min(1.0, 1.0 - free_b / max(1, total_b)))
-        load_frac = self._combine_load_frac(gpu_u, mem_u, used_frac)
-        usable_span = max(1, total_b - reserve)
-        headroom = free_b - reserve
-        headroom_frac = max(1e-4, headroom / usable_span)
-        calm_frac = max(1e-4, 1.0 - load_frac)
-
-        is_first_step = self._prev_free_bytes is None
-        prev_free = free_b if is_first_step else self._prev_free_bytes
-        prev_load = load_frac if self._prev_load_frac is None else self._prev_load_frac
-        prev_headroom_frac = headroom_frac if self._prev_headroom_frac is None else self._prev_headroom_frac
-        prev_calm_frac = calm_frac if self._prev_calm_frac is None else self._prev_calm_frac
-
-        delta_free_drop = max(0, prev_free - free_b)
-        projected_free_next = free_b - delta_free_drop
-        load_rise = max(0.0, load_frac - prev_load)
-        proj_calm = calm_frac - load_rise
-
-        if rssf_on and ec_diag is not None and collapse is not None:
-            proj_headroom = ec_diag.projected_headroom_ec
-            bal8 = observe_hardware_load_balance(
-                used_frac=used_frac,
-                headroom_frac=headroom_frac,
-                load_frac=load_frac,
-                calm_frac=calm_frac,
-                drop_frac=delta_free_drop / float(usable_span),
-                load_rise=load_rise,
-                sustained_drain=ec_diag.sustained_drain_rate,
-            )
-            self.last_balance = bal8
-            ec_fds_drift_breach = (self.evaluations >= 3) and collapse.unbounded_result_drift
-            scale_break = bal8.regime == "SCALE_BREAK"
-            sustained_drain_cur = ec_diag.sustained_drain_rate
-        else:
-            proj_headroom = (projected_free_next - reserve) / usable_span
-            bal8 = None
-            self.last_balance = None
-            ec_fds_drift_breach = False
-            scale_break = False
-            sustained_drain_cur = 0.0
-
-        # Feed EC/FDS horizon, 8-force scale break, and physical wall projection INTO the future wing P2
-        # so canonical 2D L4 itself evaluates the true coupled trajectory (an idle bus cannot stay "calm"
-        # when VRAM is projected to breach reserve or enter sustained FDS/Term-3 scale break).
-        physical_pred_breach = (not is_first_step) and (projected_free_next <= reserve)
-
-        p2_h = proj_headroom
-        p2_c = proj_calm
-        if physical_pred_breach:
-            p2_h = min(p2_h, (projected_free_next - reserve) / usable_span, -1e-3)
-            p2_c = min(p2_c, p2_h)
-        if ec_fds_drift_breach and ec_diag is not None:
-            fds_pull = -max(1e-3, headroom_frac * (4.0 / max(0.1, ec_diag.fds_t_end_steps) - 1.0) + 1e-3)
-            p2_h = min(p2_h, fds_pull)
-            p2_c = min(p2_c, p2_h)
-            self.ec_fds_damp_steps += 1
-        if scale_break and bal8 is not None:
-            p2_h = min(p2_h, bal8.d3_margin - 1e-3)
-            p2_c = min(p2_c, p2_h)
-            self.balance_scale_break_steps += 1
-
-        # Non-degenerate 2D L4 Mirror Equality (genuine non-zero reversible scar r_{P1->P2}!)
-        p0 = (0.0, 0.0) if is_first_step else (prev_headroom_frac, prev_calm_frac)
-        bal_2d = eval_mirror_equality_step(p0, (headroom_frac, calm_frac), (p2_h, p2_c), (1.0, 1.0))
-        self.last_scar_norm = _vec_norm(bal_2d.scar_residual)
-        # Strict 2-contour rest requires BOTH inner stem (tau_core >= 0.5) AND outer wings (tau_wing >= 0.5)
-        bal_2d_state = "TENSION" if (bal_2d.state == "EQUAL" and bal_2d.tau_core < 0.5) else bal_2d.state
-
-        if bal_2d_state == "SPLIT":
-            # Ample VRAM headroom + no memory breach/drift: pure GPU/bus burst is OVERLAP_ASYNC
-            if (
-                not physical_pred_breach
-                and not ec_fds_drift_breach
-                and not scale_break
-                and headroom_frac >= 0.45
-                and sustained_drain_cur < 0.005
-            ):
-                joint_state = "TENSION"
-            else:
-                joint_state = "SPLIT"
-        else:
-            joint_state = bal_2d_state
-        joint_tau_wing = bal_2d.tau_wing
-
-        self.last_mirror_state = joint_state
-        self._prev_free_bytes = free_b
-        self._prev_used_frac = used_frac
-        self._prev_load_frac = load_frac
-        self._prev_headroom_frac = headroom_frac
-        self._prev_calm_frac = calm_frac
-
-        physical_ceiling = cached_b + headroom
-
-        # 3. Canonical L4 SPLIT on either physical contour -> preventive Mirror Damping BEFORE floor impact
-        if joint_state == "SPLIT":
-            damp_target = max(cached_b, cached_b + (headroom // 2))
-            target = damp_target if cur_budget > damp_target else cur_budget
-            self.dispatch_mode = "THROTTLE_DAMP"
-            self.in_flight_cap = 1
+            deficit, emergency = reserve-free_b, free_b < reserve//2
+            target = max(0, cached_b-deficit)
+            self.dispatch_mode, self.in_flight_cap = "SHED_PROTECT", 1
+            self.batch_span = max(self.min_batch_span, self.batch_span//2)
+            self.shed_protect_steps += 1
+            action = "protect"
+        elif projected_free < reserve:
+            # Engineering safety guard for already observed drain over the live window.
+            target = min(cur_budget, cached_b + max(0, projected_free-reserve))
+            self.dispatch_mode, self.in_flight_cap = "THROTTLE_DAMP", 1
             self.throttle_damp_steps += 1
-            return LoadDispatchDecision(
-                "THROTTLE_DAMP", "damp", target, 0, False,
-                self.batch_span, self.in_flight_cap, joint_state, free_b, total_b, gpu_u, mem_u,
-            )
-
-        # 4. Canonical L4 TENSION -> OVERLAP_ASYNC; EQUAL / UNKNOWN -> DIRECT_BURST
-        self.in_flight_cap = self.max_in_flight
-        if joint_state == "TENSION":
-            self.dispatch_mode = "OVERLAP_ASYNC"
-            self.overlap_async_steps += 1
+            action = "damp"
+        elif cur_budget > physical_ceiling:
+            # An unused cache allowance is not live allocation. Fit that allowance
+            # to free memory without throttling healthy work or declaring a leak.
+            self.dispatch_mode = "OVERLAP_ASYNC" if self.total_io_ms > 0.0 else "DIRECT_BURST"
+            self.in_flight_cap = self.max_in_flight
+            action = "fit"
         else:
-            self.dispatch_mode = "DIRECT_BURST"
-            self.direct_burst_steps += 1
-
-        if physical_ceiling > cur_budget + self.deadband_bytes:
-            if joint_state == "TENSION":
-                step_scale = max(0.25, min(1.0, joint_tau_wing))
-                target = cur_budget + max(self.deadband_bytes, int((physical_ceiling - cur_budget) * step_scale))
+            self.in_flight_cap = self.max_in_flight
+            self.dispatch_mode = "OVERLAP_ASYNC" if self.total_io_ms > 0.0 else "DIRECT_BURST"
+            if self.dispatch_mode == "OVERLAP_ASYNC":
+                self.overlap_async_steps += 1
             else:
-                target = physical_ceiling
-            self.expansions += 1
-            if target > self.max_observed_budget_bytes:
-                self.max_observed_budget_bytes = target
-            return LoadDispatchDecision(
-                self.dispatch_mode, "expand", target, 0, False,
-                self.batch_span, self.in_flight_cap, joint_state, free_b, total_b, gpu_u, mem_u,
-            )
+                self.direct_burst_steps += 1
+            if physical_ceiling > cur_budget + self.deadband_bytes:
+                target, action = physical_ceiling, "expand"
+                self.expansions += 1
+            else:
+                target = cur_budget
+                self.equal_holds += 1
+        step = self._observations.observe(facts, outcome,
+            Prediction={"free_fraction": projected_free/total_b}, action=action)
+        self.last_mirror_state = step.relation_state
+        self.last_scar_norm = math.sqrt(math.fsum(v*v for _, v in step.fresh_difference))
+        self.last_safety_action = action
+        self._prev_free_bytes = free_b
+        self._prev_used_frac = 1.0-free_b/total_b
+        self._prev_load_frac = self._combine_load_frac(gpu_u, mem_u, self._prev_used_frac)
+        self._prev_headroom_frac = (free_b-reserve)/max(1,total_b-reserve)
+        self._prev_calm_frac = 1.0-self._prev_load_frac
+        self.max_observed_budget_bytes = max(self.max_observed_budget_bytes,target)
+        return LoadDispatchDecision(self.dispatch_mode, action, target, deficit, emergency,
+                                    self.batch_span, self.in_flight_cap, step.relation_state,
+                                    free_b,total_b,gpu_u,mem_u)
 
-        self.equal_holds += 1
-        return LoadDispatchDecision(
-            self.dispatch_mode, "hold", cur_budget, 0, False,
-            self.batch_span, self.in_flight_cap, joint_state, free_b, total_b, gpu_u, mem_u,
-        )
-
-    def observe_dispatch_timing(
-        self,
-        *,
-        t_gpu_ms: float,
-        t_io_ms: float,
-        t_wait_ms: float,
-        items_dispatched: int,
-    ) -> Tuple[int, int, str]:
-        """Update `(batch_span, in_flight_cap, mirror_state)` purely from physical GPU-vs-IO timings via canonical L4."""
-        tg = max(0.0, float(t_gpu_ms))
-        ti = max(0.0, float(t_io_ms))
-        tw = max(0.0, float(t_wait_ms))
+    def observe_dispatch_timing(self, *, t_gpu_ms: float, t_io_ms: float, t_wait_ms: float,
+                                items_dispatched: int) -> Tuple[int,int,str]:
+        """Follow measured producer/consumer pace, within the physical work-window bounds."""
+        tg, ti, tw = max(0.0,float(t_gpu_ms)), max(0.0,float(t_io_ms)), max(0.0,float(t_wait_ms))
         self.timing_updates += 1
         self.total_gpu_ms += tg
         self.total_io_ms += ti
         self.total_wait_ms += tw
-
-        denom = tg + ti + 1e-6
-        cur_g = tg / denom
-        cur_i = ti / denom
-        cur_w = min(1.0, tw / max(tg + tw, ti, 1e-6))
-
-        bal = eval_mirror_equality_step(
-            (self._prev_gpu_share - self._prev_io_share, 0.5 - self._prev_wait_share),
-            (cur_g - cur_i, 0.5 - cur_w),
-            (0.0, 0.5),
-            (0.0, 0.5),
-        )
-        self._prev_gpu_share = cur_g
-        self._prev_io_share = cur_i
-        self._prev_wait_share = cur_w
-
-        # Adapt burst span strictly when canonical L4 reports non-rest (TENSION / SPLIT)
-        if items_dispatched >= self.min_batch_span and bal.state in ("TENSION", "SPLIT"):
-            old_span = self.batch_span
-            if cur_i > cur_g and cur_w > 0.0:
-                ratio = max(0.5, min(0.875, tg / max(ti, 1e-6)))
-                new_span = max(self.min_batch_span, min(old_span - 1, int(round(old_span * ratio))))
-                if new_span < old_span:
-                    self.batch_span = new_span
-                    self.span_shrinks += 1
-                if self.dispatch_mode != "THROTTLE_DAMP" and self.dispatch_mode != "SHED_PROTECT":
-                    self.in_flight_cap = self.max_in_flight
-            elif cur_g > cur_i and cur_w <= 0.1 and items_dispatched >= old_span:
-                ratio = min(1.5, 0.5 * (1.0 + tg / max(ti, 1e-6)))
-                new_span = min(self.max_batch_span, max(old_span + 1, int(round(old_span * ratio))))
-                if new_span > old_span:
-                    self.batch_span = new_span
-                    self.span_expands += 1
-
-        return self.batch_span, self.in_flight_cap, bal.state
+        # No desired (0,.5) wing and no state-dependent clipping of measured values.
+        if items_dispatched > 0 and tg > 0.0 and ti > 0.0:
+            candidate = round(self.batch_span * tg/ti)
+            old = self.batch_span
+            self.batch_span = max(self.min_batch_span,min(self.max_batch_span,candidate))
+            self.span_shrinks += int(self.batch_span < old)
+            self.span_expands += int(self.batch_span > old)
+        if self.last_safety_action not in ("protect","damp"):
+            self.in_flight_cap = self.max_in_flight if ti > 0.0 else 1
+        step = self._timing_observations.observe(
+            {"gpu_ms":tg,"io_ms":ti,"wait_ms":tw},
+            {"items_dispatched":max(0,int(items_dispatched))}, action="follow_measured_pace")
+        return self.batch_span,self.in_flight_cap,step.relation_state
 
     def can_admit_bytes(self, needed_bytes: int, *, margin_bytes: int = 0) -> bool:
         """Pure physical admission check on GPU free memory (Mechanism M1 ONLY)."""
@@ -727,11 +594,22 @@ class MirrorLoadDispatcher:
         if needed == 0 or not self.enabled:
             self.admissions_allowed += 1
             return True
-        free_b, total_b, _gu, _mu, _pf, _src = self._read_hardware()
+        free_b, total_b, _gu, _mu, pool_free, _src = self._read_hardware(force=True)
         if total_b <= 0:
-            self.admissions_allowed += 1
-            return True
+            self.admissions_denied += 1
+            return False
         floor_b = self.safety_reserve_bytes + max(0, int(margin_bytes))
+        shortfall = floor_b + needed - free_b
+        if (shortfall > 0 and pool_free >= shortfall and self._sensor_fn is None
+                and self.device.type == "cuda" and torch.cuda.is_available()):
+            # Inactive allocator bytes can be returned to the driver. They are
+            # not counted as free until a fresh hardware reading confirms it.
+            torch.cuda.empty_cache()
+            self.allocator_reclaims += 1
+            free_b, total_b, _gu, _mu, _pf, _src = self._read_hardware(force=True)
+            if total_b <= 0:
+                self.admissions_denied += 1
+                return False
         if free_b - needed >= floor_b:
             self.admissions_allowed += 1
             return True
@@ -744,6 +622,10 @@ class MirrorLoadDispatcher:
     def stats(self) -> Dict[str, Any]:
         return {
             "mechanism": "M1_mirror_load_dispatcher",
+            "observations": self._observations.stats(),
+            "dispatch_observations": self._timing_observations.stats(),
+            "safety_action": self.last_safety_action,
+            "rssf_actuates_hardware": False,
             "conveyor_removed": True,
             "enabled": self.enabled,
             "sensor": self.sensor_source,
@@ -766,6 +648,7 @@ class MirrorLoadDispatcher:
             "oom_recoveries": self.oom_recoveries,
             "admissions_allowed": self.admissions_allowed,
             "admissions_denied": self.admissions_denied,
+            "allocator_reclaims": self.allocator_reclaims,
             "total_gpu_ms": round(self.total_gpu_ms, 2),
             "total_io_ms": round(self.total_io_ms, 2),
             "total_wait_ms": round(self.total_wait_ms, 2),
@@ -846,6 +729,9 @@ class MirrorRegionBreathingPool:
         self._exhaling: List[_BreathingRegion] = []
         self._live_bytes: int = 0
         self._step_clock: int = 0
+
+        self._observations = ObservationField()
+        self.capacity_bypasses = 0
 
         # Own physical breathing history (Mechanism M2 ONLY)
         self._prev_reuse_rate: float = 0.0
@@ -937,7 +823,7 @@ class MirrorRegionBreathingPool:
 
         # Ensure breathing headroom by exhaling oldest non-ACTIVE warm regions if needed
         while self._regions and (
-            self._live_bytes + g_bytes > self.max_pool_bytes
+            self._live_bytes + sum(r.gpu_bytes for r in self._exhaling) + g_bytes > self.max_pool_bytes
             or len(self._regions) >= self.max_warm_regions + 2
         ):
             victim_key = None
@@ -950,6 +836,18 @@ class MirrorRegionBreathingPool:
             victim = self._regions.pop(victim_key)
             self._live_bytes = max(0, self._live_bytes - victim.gpu_bytes)
             self._queue_exhale(victim)
+
+        self.reap_exhaled()
+        if self._live_bytes + sum(r.gpu_bytes for r in self._exhaling) + g_bytes > self.max_pool_bytes:
+            # All remaining bytes have a live consumer or an unfinished fence.
+            # Compute may use its caller-owned payload, but the cache cannot
+            # pretend those bytes have been reclaimed or retain another copy.
+            if ready_event is not None and self.device.type == "cuda":
+                stream = torch.cuda.current_stream(self.device)
+                stream.wait_event(ready_event)
+                self._record_stream_recursive(payload, stream)
+            self.capacity_bypasses += 1
+            return payload
 
         self._step_clock += 1
         reg = _BreathingRegion(
@@ -977,78 +875,43 @@ class MirrorRegionBreathingPool:
         self._recent_outcomes.append(0)
         return payload
 
-    def finish_region(self, region_key: Tuple[Any, ...], *, keep_if_reusable: bool = False) -> str:
-        """Mirror Equality lifecycle decision after compute finishes: HOLD_WARM_REGION vs EXHALE_RECLAIM."""
+    def finish_region(self, region_key: Tuple[Any,...], *, keep_if_reusable: bool=False) -> str:
+        """Keep possible reuse paths inside the byte/event envelope; learn from actual reuse."""
         reg = self._regions.get(region_key)
         if reg is None:
             return "EXHALE_RECLAIM"
-
         if self.device.type == "cuda" and torch.cuda.is_available():
             ev = torch.cuda.Event(enable_timing=False)
             ev.record(torch.cuda.current_stream(self.device))
             reg.consumer_event = ev
-
-        occ_frac = min(1.0, self._live_bytes / max(1, self.max_pool_bytes))
-        reuse_rate = (
-            sum(self._recent_outcomes) / len(self._recent_outcomes)
-            if self._recent_outcomes
-            else 0.0
-        )
-        want_warm = bool(keep_if_reusable or reg.recurring_hint or reg.reuse_count > 0)
-
-        # Canonical L4 center-read Mirror Equality on real reuse density vs breathing headroom (natural 1/2 threshold)
-        # coupled with local EC Volterra archive + FDS horizon + 8-pair force balance (ZERO cross-scale refs!).
-        free_frac = max(0.05, 1.0 - occ_frac)
-        prev_free_frac = max(0.05, 1.0 - self._prev_occ_frac)
-        reuse_obs = max(0.05, reuse_rate if reg.reuse_count == 0 else max(0.5, reuse_rate))
-        reuse_prev = max(0.05, self._prev_reuse_rate)
-        reg_frac = reg.gpu_bytes / max(1, self.max_pool_bytes)
-        warm_count = sum(1 for r in self._regions.values() if r.state == "WARM")
-
-        proj_free = (free_frac - reg_frac) if occ_frac <= 0.5 else -2.0 * (occ_frac - 0.5)
-        if is_rssf_balance_enabled():
-            ec_m2 = self._volterra_fds.update(
-                free_bytes=max(0, self.max_pool_bytes - self._live_bytes),
-                total_bytes=self.max_pool_bytes,
-                reserve_bytes=max(1, int(self.max_pool_bytes * 0.15)),
-            )
-            rssf_m2 = observe_region_breathing_balance(
-                occ_frac=occ_frac,
-                reuse_rate=reuse_rate,
-                reg_frac=reg_frac,
-                sustained_drain=ec_m2.sustained_drain_rate,
-                warm_fill_frac=float(warm_count) / float(max(1, self.max_warm_regions)),
-            )
-            self._last_rssf_balance = rssf_m2
-            if rssf_m2.regime == "SCALE_BREAK":
-                self.rssf_scale_breaks += 1
-                proj_free = min(proj_free, -max(0.25, occ_frac))
-            elif ec_m2.sustained_drain_rate >= 0.015 and ec_m2.fds_t_end_steps <= 3.0:
-                proj_free = min(proj_free, -max(0.15, ec_m2.sustained_drain_rate * 4.0))
-        else:
-            self._last_rssf_balance = None
-
-        out_prev = (0.0, 0.0) if self._step_clock <= 1 else (reuse_prev, prev_free_frac)
-        obs_prev = (reuse_obs, free_frac)
-        obs_next = (reuse_obs if want_warm else -reuse_obs, proj_free)
-        out_next = (max(0.5, reuse_obs) if want_warm else 0.05, 1.0)
-        bal = eval_mirror_equality_step(out_prev, obs_prev, obs_next, out_next)
-
-        self.last_mirror_state = bal.state
-        self._prev_reuse_rate = reuse_obs
-        self._prev_occ_frac = occ_frac
-
-        if want_warm and bal.state != "SPLIT" and warm_count < self.max_warm_regions:
+        occ_frac = self._live_bytes/max(1,self.max_pool_bytes)
+        reuse_rate = sum(self._recent_outcomes)/len(self._recent_outcomes) if self._recent_outcomes else 0.0
+        # A hint is a hypothesis, not a fabricated future observation. Unknown regions
+        # may remain warm while there is room; real reuse/recency arbitrate a full pool.
+        candidates = [r for r in self._regions.values() if r.state == "WARM" and r is not reg] + [reg]
+        victim = None
+        if not (keep_if_reusable or reg.recurring_hint):
+            victim = reg  # No downstream reuse requested: release after its consumer fence.
+        elif isinstance(reg.payload, dict) and not reg.payload:
+            victim = reg  # All caller-owned entries have actually been consumed.
+        elif len(candidates) > self.max_warm_regions:
+            victim = min(candidates,key=lambda r:(r.reuse_count,r.last_step))
+        if victim is not None:
+            self._regions.pop(victim.region_key,None)
+            self._live_bytes = max(0,self._live_bytes-victim.gpu_bytes)
+            self._queue_exhale(victim)
+        action = "EXHALE_RECLAIM" if victim is reg else "HOLD_WARM_REGION"
+        if victim is not reg:
             reg.state = "WARM"
             self.warm_holds += 1
-            return "HOLD_WARM_REGION"
-
-        # Immediate exhale: remove from active pool and release after CUDA consumer fence
-        self._regions.pop(region_key, None)
-        self._live_bytes = max(0, self._live_bytes - reg.gpu_bytes)
-        self._queue_exhale(reg)
+        step = self._observations.observe(
+            {"occupancy_fraction":occ_frac,"observed_reuse_rate":reuse_rate},
+            {"region_bytes":reg.gpu_bytes,"reuse_count":reg.reuse_count},
+            Prediction={"reuse_hint":float(keep_if_reusable or reg.recurring_hint)},action=action)
+        self.last_mirror_state = step.relation_state
+        self._prev_reuse_rate,self._prev_occ_frac = reuse_rate,occ_frac
         self.reap_exhaled()
-        return "EXHALE_RECLAIM"
+        return action
 
     def _queue_exhale(self, reg: _BreathingRegion) -> None:
         reg.state = "EXHALING"
@@ -1073,6 +936,10 @@ class MirrorRegionBreathingPool:
         self.reap_exhaled()
         return {
             "mechanism": "M2_mirror_region_breathing_pool",
+            "observations": self._observations.stats(),
+            "capacity_bypasses": self.capacity_bypasses,
+            "committed_mib": round((self._live_bytes + sum(r.gpu_bytes for r in self._exhaling)) / 1024**2, 2),
+            "rssf_actuates_retention": False,
             "conveyor_removed": True,
             "live_regions": len(self._regions),
             "live_mib": round(self._live_bytes / 1024**2, 2),
@@ -1144,6 +1011,7 @@ class MirrorColdWarmupScale:
         self.plateau_confirm = max(1, int(plateau_confirm))
         self.max_warmup_seconds = max(0.0, float(max_warmup_seconds))
 
+        self._observations = ObservationField()
         self._prev_ms: Optional[float] = None
         self._ema_ms: Optional[float] = None
         self._volterra_latency_drift: float = 0.0
@@ -1159,82 +1027,25 @@ class MirrorColdWarmupScale:
         self.stopped_reason: str = "not_run"
         self.last_mirror_state: str = "IDLE"
 
-    def evaluate_step(
-        self,
-        step_ms: float,
-        *,
-        warmed_so_far: int,
-        total_targets: int,
-        elapsed_seconds: float,
-    ) -> ColdWarmupStepDecision:
-        dt = max(1e-4, float(step_ms))
-        self.step_timings_ms.append(round(dt, 3))
-        done_frac = min(1.0, float(warmed_so_far) / max(1, int(total_targets)))
-
-        if self._prev_ms is None:
-            self._prev_ms = dt
-            self._ema_ms = dt
-            self._volterra_latency_drift = 0.0
-            bal0 = eval_mirror_equality_step((0.0, 0.0), (1.0, max(1e-4, done_frac)), (1.0, max(1e-4, done_frac)), (1.0, 1.0))
-            self.last_mirror_state = bal0.state  # canonical UNKNOWN on unclosed first step
-            if warmed_so_far >= total_targets:
-                return ColdWarmupStepDecision(False, "EQUAL", dt, 1, "all_warm")
-            if self.max_warmup_seconds > 0.0 and elapsed_seconds >= self.max_warmup_seconds:
-                return ColdWarmupStepDecision(False, bal0.state, dt, 0, "time_budget")
-            return ColdWarmupStepDecision(True, bal0.state, dt, 0, "warming")
-
-        scale_ref = max(self._prev_ms, dt, 1e-4)
-        p_norm = self._prev_ms / scale_ref
-        c_norm = dt / scale_ref
-        ratio = dt / max(self._prev_ms, 1e-4)
-        rssf_m3 = None
-        if is_rssf_balance_enabled():
-            inst_rel = (dt - self._prev_ms) / scale_ref
-            self._ema_ms = dt if self._ema_ms is None else (0.65 * self._ema_ms + 0.35 * dt)
-            self._volterra_latency_drift = 0.75 * self._volterra_latency_drift + inst_rel
-            fds_power = abs(inst_rel) * (1.0 + 0.25 / max(0.05, done_frac))
-            rssf_m3 = observe_warmup_fds_balance(
-                step_ms=dt,
-                ema_ms=self._ema_ms,
-                prev_ms=self._prev_ms,
-                done_frac=done_frac,
-                fds_power=fds_power,
-            )
-        self._last_rssf_balance = rssf_m3
-
-        # Signed speed delta along natural 1/2 mirror scale: sharp drop (<0.5x or >1.5x) pushes into TENSION/SPLIT; plateau -> EQUAL
-        out_prev = (p_norm, 1.0)
-        obs_prev = (c_norm, ratio if abs(ratio - 1.0) < 0.5 else -(abs(ratio - 1.0)))
-        obs_next = (c_norm, 1.0)
-        out_next = (c_norm, 1.0)
-
-        bal = eval_mirror_equality_step(out_prev, obs_prev, obs_next, out_next)
+    def evaluate_step(self, step_ms: float, *, warmed_so_far: int,total_targets: int,
+                       elapsed_seconds: float) -> ColdWarmupStepDecision:
+        dt = max(0.0,float(step_ms))
+        self.step_timings_ms.append(dt)
+        # Timing equality is an observation; a 50% threshold no longer changes its sign.
+        unchanged = self._prev_ms is not None and dt == self._prev_ms
+        self._plateau_streak = self._plateau_streak+1 if unchanged else 0
+        step = self._observations.observe({"latency_ms":dt},
+                                         {"completed_targets":int(warmed_so_far)},action="warmup_probe")
         self._prev_ms = dt
-        self.last_mirror_state = bal.state
-
-        if rssf_m3 is not None and rssf_m3.regime == "SCALE_BREAK":
-            self.rssf_scale_breaks += 1
-            self._plateau_streak = 0
-        elif bal.state == "EQUAL":
-            self._plateau_streak += 1
-            if rssf_m3 is not None:
-                sustained_rel_drift = 0.25 * self._volterra_latency_drift
-                if rssf_m3.d3_margin > 0.0 and abs(sustained_rel_drift) <= 0.20:
-                    self.fds_equilibrium_confirmations += 1
-        else:
-            self._plateau_streak = 0
-
+        self._ema_ms = math.fsum(self.step_timings_ms)/len(self.step_timings_ms)
+        self.last_mirror_state = step.relation_state
         if warmed_so_far >= total_targets:
-            return ColdWarmupStepDecision(False, bal.state, dt, self._plateau_streak, "all_warm")
+            return ColdWarmupStepDecision(False,step.relation_state,dt,self._plateau_streak,"all_warm")
         if self.max_warmup_seconds > 0.0 and elapsed_seconds >= self.max_warmup_seconds:
-            return ColdWarmupStepDecision(False, bal.state, dt, self._plateau_streak, "time_budget")
-        if (
-            self.mode == "plateau"
-            and warmed_so_far >= self.min_layers_warm
-            and self._plateau_streak >= self.plateau_confirm
-        ):
-            return ColdWarmupStepDecision(False, bal.state, dt, self._plateau_streak, "mirror_plateau_equal")
-        return ColdWarmupStepDecision(True, bal.state, dt, self._plateau_streak, "warming")
+            return ColdWarmupStepDecision(False,step.relation_state,dt,self._plateau_streak,"time_budget")
+        if self.mode == "plateau" and warmed_so_far >= self.min_layers_warm and self._plateau_streak >= self.plateau_confirm:
+            return ColdWarmupStepDecision(False,step.relation_state,dt,self._plateau_streak,"observed_latency_equal")
+        return ColdWarmupStepDecision(True,step.relation_state,dt,self._plateau_streak,"warming")
 
     def run_warmup(
         self,
@@ -1283,6 +1094,7 @@ class MirrorColdWarmupScale:
     def stats(self) -> Dict[str, Any]:
         return {
             "scale": "M3_cold_warmup",
+            "observations": self._observations.stats(),
             "mode": self.mode,
             "kernels_warmed": self.kernels_warmed,
             "kernel_warmup_ms": round(self.kernel_warmup_ms, 2),
@@ -1313,6 +1125,7 @@ class PostPrefillWarmupPlan:
     mirror_state: str             # "EQUAL" | "ALIGN" | "SPLIT" | "PROTECT" | "SATURATED" | "NO_MAP"
     prefill_coverage: float
     scar_fraction: float
+    delivery_state: str = ''   # Physical work readiness, separate from the observed relation
 
 
 class MirrorPostPrefillRegionWarmupScale:
@@ -1334,6 +1147,8 @@ class MirrorPostPrefillRegionWarmupScale:
         self.max_width = max(1, int(max_width))
         init_w = max(1, min(self.max_width, int(initial_width)))
 
+        self._observations: Dict[int, ObservationField] = {}
+        self._prefill_hypotheses: Dict[int, Tuple[Tuple[Tuple[int,float],...],...]] = {}
         self._prefill_ranked: Dict[int, Tuple[Tuple[int, float, bool], ...]] = {}
         self._prefill_sets: Dict[int, frozenset[int]] = {}
         self._scar_weights: Dict[int, Dict[int, float]] = defaultdict(dict)
@@ -1352,263 +1167,143 @@ class MirrorPostPrefillRegionWarmupScale:
         self.split_scar_updates: int = 0
         self.lookahead_l2_plans: int = 0
         self.warmed_experts_submitted: int = 0
+        self.proposed_experts: int = 0
         self.warmed_experts_hit: int = 0
         self.warmed_experts_checked: int = 0
         self.last_mirror_state: str = "IDLE"
         self._last_rssf_balance: Optional[DynamicBalanceSnapshot] = None
         self.rssf_scale_breaks: int = 0
 
-    def record_prefill_layer(
-        self,
-        layer_idx: int,
-        body_weights: Dict[int, float],
-        tail_weights: Dict[int, float],
-    ) -> None:
+    def record_prefill_layer(self, layer_idx: int, body_weights: Dict[int,float],tail_weights: Dict[int,float]) -> None:
         li = int(layer_idx)
-        all_eids = set(body_weights.keys()) | set(tail_weights.keys())
-        if not all_eids:
+        def measure(values):
+            result = {int(e):float(w) for e,w in values.items()}
+            if any(e<0 or not math.isfinite(w) or w<0 for e,w in result.items()):
+                raise ValueError("Expert measures must contain finite, nonnegative router weights")
+            return tuple(sorted(result.items()))
+        body,tail = measure(body_weights),measure(tail_weights)
+        if not body and not tail:
             return
-        max_body = max(body_weights.values(), default=1.0) or 1.0
-        max_tail = max(tail_weights.values(), default=1.0) or 1.0
-
-        scored: List[Tuple[float, bool, int]] = []
-        for eid in all_eids:
-            tw = float(tail_weights.get(eid, 0.0))
-            bw = float(body_weights.get(eid, 0.0))
-            is_tail = tw > 0.0
-            prio = (2.0 * (tw / max_tail) if is_tail else 0.0) + (bw / max_body)
-            scored.append((prio, is_tail, int(eid)))
-
-        scored.sort(key=lambda item: (-item[0], item[2]))
-        top = scored[: self.max_region_experts]
         first = li not in self._prefill_ranked
-        self._prefill_ranked[li] = tuple((eid, prio, is_tail) for prio, is_tail, eid in top)
-        self._prefill_sets[li] = frozenset(eid for _p, _t, eid in top)
-        if first:
-            self.prefill_layers_mapped += 1
+        self._prefill_hypotheses[li] = (body,tail)
         self._scar_weights[li].clear()
         self._scar_hits[li].clear()
         self._recent_decode[li].clear()
+        self._observations.pop(li,None)
+        scores = self._candidate_scores(li)
+        tail_set = dict(tail)
+        self._prefill_ranked[li] = tuple((e,w,e in tail_set) for e,w in sorted(scores.items(),key=lambda x:(-x[1],x[0])))
+        self._prefill_sets[li] = frozenset(scores)
+        self.prefill_layers_mapped += int(first)
         if 0 <= li < self.num_layers:
-            self._prev_cov[li] = 1.0
-            self._prev_scar[li] = 0.0
-            self._miss_streak[li] = 0
+            self._prev_cov[li],self._prev_scar[li],self._miss_streak[li] = 1.0,0.0,0
 
-    def observe_and_plan_next(
-        self,
-        layer_idx: int,
-        actual_eids: Sequence[int],
-        actual_weights: Sequence[float],
-        is_physically_resident_fn: Callable[[int, int], bool],
-    ) -> PostPrefillWarmupPlan:
-        li = int(layer_idx)
-        prefill_set = self._prefill_sets.get(li, frozenset())
-        tot_w = sum(max(0.0, float(w)) for w in actual_weights) or 1.0
+    def _candidate_scores(self, layer_idx: int) -> Dict[int,float]:
+        """Upper envelope of separate observed hypotheses, not a fitted mixture/winner.
 
-        cov_w = 0.0
-        scar_eids: List[Tuple[int, float]] = []
-        rec_map = self._recent_decode[li]
-        for rk in list(rec_map.keys()):
-            rec_map[rk] *= 0.72
-            if rec_map[rk] < 1e-3:
-                del rec_map[rk]
-        for eid, rw in zip(actual_eids, actual_weights):
-            e_int = int(eid)
-            w_val = max(0.0, float(rw))
-            rec_map[e_int] = rec_map.get(e_int, 0.0) + w_val
-            if e_int in prefill_set:
-                cov_w += w_val
-            else:
-                scar_eids.append((e_int, w_val))
-
-        cur_cov = min(1.0, cov_w / tot_w) if prefill_set else 0.0
-        cur_scar = max(0.0, 1.0 - cur_cov)
-
-        prev_cov = self._prev_cov[li] if 0 <= li < self.num_layers else 1.0
-        prev_scar = self._prev_scar[li] if 0 <= li < self.num_layers else 0.0
-
-        bal = eval_mirror_equality_step(
-            (max(1e-4, prev_cov), max(1e-4, 1.0 - prev_scar)),
-            (max(1e-4, cur_cov), max(1e-4, 1.0 - cur_scar)),
-            (cur_cov if cur_cov >= 0.5 else -max(0.1, cur_scar), (1.0 - cur_scar) if cur_cov >= 0.5 else -max(0.1, cur_scar)),
-            (1.0, 1.0),
-        )
-        self.last_mirror_state = bal.state
-        if 0 <= li < self.num_layers:
-            self._prev_cov[li] = cur_cov
-            self._prev_scar[li] = cur_scar
-
-        rssf_m4 = None
-        if is_rssf_balance_enabled():
-            rssf_m4 = observe_post_prefill_region_balance(
-                cur_cov=cur_cov,
-                cur_scar=cur_scar,
-                hit_rate=(self._prev_hit_rate[li] if 0 <= li < self.num_layers else 0.5),
-                miss_streak=(self._miss_streak[li] if 0 <= li < self.num_layers else 0),
-                scar_ratio=float(len(self._scar_weights[li])) / float(max(1, self.max_region_experts)),
-            )
-            if rssf_m4.regime == "SCALE_BREAK":
-                self.rssf_scale_breaks += 1
-        self._last_rssf_balance = rssf_m4
-
-        if scar_eids and (
-            bal.state in ("TENSION", "SPLIT")
-            or (rssf_m4 is not None and rssf_m4.regime == "SCALE_BREAK")
-        ):
-            sc_map = self._scar_weights[li]
-            sh_map = self._scar_hits[li]
-            for k in list(sc_map.keys()):
-                sc_map[k] *= 0.5
-                if sc_map[k] < 1e-4:
-                    del sc_map[k]
-                    sh_map.pop(k, None)
-            mean_slot_w = tot_w / max(1, len(actual_weights))
-            for e_int, w_val in scar_eids:
-                if w_val >= 0.5 * mean_slot_w:
-                    sc_map[e_int] = sc_map.get(e_int, 0.0) + w_val
-                    sh_map[e_int] = sh_map.get(e_int, 0) + 1
-            self.split_scar_updates += 1
-
-        for offset in (1, 2):
-            target_l = li + offset
-            if target_l >= self.num_layers:
-                break
-            if self._miss_streak[target_l] >= 3 and bal.state == "EQUAL":
-                continue
-            ranked_prefill = self._prefill_ranked.get(target_l)
-            sc_target = self._scar_weights.get(target_l)
-            sh_target = self._scar_hits.get(target_l)
-            if not ranked_prefill and not sc_target:
-                continue
-
-            ordered_cands: List[int] = []
-            seen: set[int] = set()
-            if sc_target:
-                for e_int, _sw in sorted(
-                    sc_target.items(),
-                    key=lambda kv: (-sh_target.get(kv[0], 0), -kv[1], kv[0]),
-                )[:4]:
-                    if e_int not in seen:
-                        ordered_cands.append(e_int)
-                        seen.add(e_int)
-            if ranked_prefill:
-                for e_int, _prio, _is_tail in ranked_prefill:
-                    if e_int not in seen:
-                        ordered_cands.append(e_int)
-                        seen.add(e_int)
-
-            cold_cands = [e for e in ordered_cands if not is_physically_resident_fn(target_l, e)]
-            if cold_cands:
-                w_cap = self._width[target_l] if 0 <= target_l < self.num_layers else 1
-                if rssf_m4 is not None and rssf_m4.regime == "SCALE_BREAK":
-                    w_cap = 1
-                chosen = tuple(cold_cands[:w_cap])
-                self.plans_emitted += 1
-                self.warmed_experts_submitted += len(chosen)
-                if offset == 2:
-                    self.lookahead_l2_plans += 1
-                return PostPrefillWarmupPlan(
-                    target_layer=target_l,
-                    eids_to_warm=chosen,
-                    mirror_state=bal.state,
-                    prefill_coverage=round(cur_cov, 4),
-                    scar_fraction=round(cur_scar, 4),
-                )
-
-        self.plans_saturated += 1
-        return PostPrefillWarmupPlan(
-            target_layer=min(self.num_layers - 1, li + 1),
-            eids_to_warm=(),
-            mirror_state="SATURATED" if self._prefill_ranked else "NO_MAP",
-            prefill_coverage=round(cur_cov, 4),
-            scar_fraction=round(cur_scar, 4),
-        )
-
-    def plan_wide_layer_candidates(
-        self,
-        target_layer: int,
-        is_physically_resident_fn: Callable[[int, int], bool],
-        *,
-        width: int = 8,
-    ) -> List[int]:
-        """Select a wide cold corridor for Linear CPU->GPU Raw Byte Injection on `target_layer`.
-
-        Priority: live recent decode trajectory -> SPLIT scars -> immutable prefill map.
-        CPU never computes or dequantizes these experts; it only streams raw bytes ahead of GPU.
+        The max is a queue priority, not a claimed probability distribution. Full
+        prefill measures remain intact; actual router demand always overrides it.
         """
+        li = int(layer_idx)
+        sources = list(self._prefill_hypotheses.get(li,()))
+        sources.extend((tuple(self._recent_decode.get(li,{}).items()),tuple(self._scar_weights.get(li,{}).items())))
+        scores: Dict[int,float] = {}
+        for source in sources:
+            mass = math.fsum(w for _,w in source)
+            if mass <= 0.0:
+                continue
+            for e,w in source:
+                if w>0.0:
+                    scores[e] = max(scores.get(e,0.0),w/mass)
+        return scores
+
+    def observe_and_plan_next(self,layer_idx: int,actual_eids: Sequence[int],actual_weights: Sequence[float],
+                              is_physically_resident_fn: Callable[[int,int],bool]) -> PostPrefillWarmupPlan:
+        li = int(layer_idx)
+        if not 0 <= li < self.num_layers or len(actual_eids) != len(actual_weights):
+            raise ValueError("Layer and actual expert measures must match the physical model")
+        actual: Dict[int,float] = {}
+        for e,w in zip(actual_eids,actual_weights):
+            e,w = int(e),float(w)
+            if e<0 or not math.isfinite(w) or w<0.0:
+                raise ValueError("Actual router weights must be finite and nonnegative")
+            actual[e] = actual.get(e,0.0)+w
+        mass = math.fsum(actual.values())
+        normalized = {e:w/mass for e,w in actual.items()} if mass else actual.copy()
+        prefill_set = self._prefill_sets.get(li,frozenset())
+        coverage = math.fsum(w for e,w in normalized.items() if e in prefill_set)
+        ready = math.fsum(w for e,w in normalized.items() if is_physically_resident_fn(li,e))
+        forecast = self._candidate_scores(li)
+        field = self._observations.setdefault(li,ObservationField())
+        step = field.observe({f"expert.{e}":w for e,w in normalized.items()},
+                             {"prefill_coverage":coverage,"ready_weight":ready},
+                             Prediction={f"expert.{e}":w for e,w in forecast.items()},sparse=True,action="observe_router")
+        self.last_mirror_state = step.relation_state
+        self._recent_decode[li] = normalized.copy()
+        # Every new observed path survives, regardless of a phase label or weight cutoff.
+        novel = [(e,w) for e,w in normalized.items() if e not in prefill_set and w>0.0]
+        for e,w in novel:
+            self._scar_weights[li][e] = self._scar_weights[li].get(e,0.0)+w
+            self._scar_hits[li][e] = self._scar_hits[li].get(e,0)+1
+        self.split_scar_updates += int(bool(novel))
+        self._prev_cov[li],self._prev_scar[li] = coverage,1.0-coverage
+        for offset in (1,2):
+            target = li+offset
+            if target >= self.num_layers:
+                break
+            scores = self._candidate_scores(target)
+            ordered = sorted(scores,key=lambda e:(-scores[e],e))
+            cold = [e for e in ordered if not is_physically_resident_fn(target,e)]
+            if cold:
+                chosen = tuple(cold[:self._width[target]])
+                self.plans_emitted += 1
+                self.proposed_experts += len(chosen)
+                self.lookahead_l2_plans += int(offset==2)
+                return PostPrefillWarmupPlan(target,chosen,step.relation_state,round(coverage,4),round(1.0-coverage,4),"READY")
+        self.plans_saturated += 1
+        return PostPrefillWarmupPlan(min(self.num_layers-1,li+1),(),step.relation_state,round(coverage,4),round(1.0-coverage,4),
+                                    "SATURATED" if self._prefill_ranked else "NO_MAP")
+
+    def plan_wide_layer_candidates(self,target_layer: int,is_physically_resident_fn: Callable[[int,int],bool],*,width: int=8) -> List[int]:
         tl = int(target_layer)
-        if tl < 0 or tl >= self.num_layers:
+        if not 0 <= tl < self.num_layers:
             return []
-        out: List[int] = []
-        seen: set[int] = set()
-        lim = max(1, int(width))
+        scores = self._candidate_scores(tl)
+        return [e for e in sorted(scores,key=lambda e:(-scores[e],e)) if not is_physically_resident_fn(tl,e)][:max(1,int(width))]
 
-        def _try_add(eid: int) -> bool:
-            if eid in seen or is_physically_resident_fn(tl, eid):
-                return False
-            seen.add(eid)
-            out.append(eid)
-            return len(out) >= lim
+    def record_submission(self, eids: Sequence[int]) -> None:
+        """Count issued physical work, independently of candidate proposals."""
+        self.warmed_experts_submitted += len(set(map(int, eids)))
 
-        rec = self._recent_decode.get(tl)
-        if rec:
-            for e_int, _w in sorted(rec.items(), key=lambda kv: (-kv[1], kv[0])):
-                if _try_add(int(e_int)):
-                    return out
-
-        sc_t = self._scar_weights.get(tl)
-        sh_t = self._scar_hits.get(tl)
-        if sc_t:
-            for e_int, _w in sorted(sc_t.items(), key=lambda kv: (-sh_t.get(kv[0], 0), -kv[1], kv[0])):
-                if _try_add(int(e_int)):
-                    return out
-
-        ranked = self._prefill_ranked.get(tl)
-        if ranked:
-            for e_int, _prio, _is_tail in ranked:
-                if _try_add(int(e_int)):
-                    return out
-
-        return out
-
-    def record_warmup_outcome(self, layer_idx: int, warmed_eids: Sequence[int], actual_eids: Sequence[int]) -> None:
+    def record_warmup_outcome(self,layer_idx: int,warmed_eids: Sequence[int],actual_eids: Sequence[int]) -> None:
         if not warmed_eids:
             return
         li = int(layer_idx)
-        actual_set = set(int(e) for e in actual_eids)
-        hits = sum(1 for e in warmed_eids if int(e) in actual_set)
+        if not 0 <= li < self.num_layers:
+            return
+        actual = set(map(int,actual_eids))
+        hits = len(set(map(int,warmed_eids)) & actual)
         self.warmed_experts_checked += len(warmed_eids)
         self.warmed_experts_hit += hits
-
-        if not (0 <= li < self.num_layers):
-            return
-        hit_rate = hits / max(1, len(warmed_eids))
-        prev_hr = self._prev_hit_rate[li]
-        bal = eval_mirror_equality_step(
-            (max(1e-4, prev_hr), max(1e-4, 0.5 + 0.5 * prev_hr)),
-            (max(1e-4, hit_rate), max(1e-4, 0.5 + 0.5 * hit_rate)),
-            (hit_rate if hit_rate >= 0.5 else -max(0.1, 1.0 - hit_rate), 1.0 if hit_rate >= 0.5 else -max(0.1, 1.0 - hit_rate)),
-            (1.0, 1.0),
-        )
-        self._prev_hit_rate[li] = hit_rate
-        if bal.state == "EQUAL":
-            self._miss_streak[li] = 0
-            self._width[li] = min(self.max_width, self._width[li] + (1 if hit_rate >= 0.99 else 0))
-        elif bal.state == "SPLIT":
-            self._miss_streak[li] += 1
-            self._width[li] = max(1, self._width[li] - 1)
-        else:
-            self._miss_streak[li] = 0
+        self._prev_hit_rate[li] = hits/len(warmed_eids)
+        self._miss_streak[li] = self._miss_streak[li]+1 if hits==0 else 0
+        # Retain successful possibilities and allow one unresolved work item to be tried.
+        unresolved = bool(actual-set(map(int,warmed_eids)))
+        self._width[li] = min(self.max_width,max(1,hits+int(unresolved)))
 
     def stats(self) -> Dict[str, Any]:
         return {
             "scale": "M4_post_prefill_region_warmup",
+            "observations": {li: field.stats() for li,field in self._observations.items()},
+            "hypotheses_preserved": True,
+            "rssf_actuates_forecasts": False,
             "prefill_layers_mapped": self.prefill_layers_mapped,
             "plans_emitted": self.plans_emitted,
             "plans_saturated": self.plans_saturated,
             "lookahead_l2_plans": self.lookahead_l2_plans,
             "split_scar_updates": self.split_scar_updates,
             "warmed_experts_submitted": self.warmed_experts_submitted,
+            "proposed_experts": self.proposed_experts,
             "warmed_experts_checked": self.warmed_experts_checked,
             "warmed_experts_hit": self.warmed_experts_hit,
             "hit_rate_pct": round(
@@ -1693,17 +1388,14 @@ def mirror_cube_depth_math(p_body: float, p_tail: float, min_k: int, max_k: int)
 
 
 class MirrorAcceleratorRouter:
-    """Self-organizing physical accelerator router driven purely by canonical L4 Mirror Equality.
+    """Measure valid alternatives on this machine; retain the evidence for their placement.
 
-    ZERO hardcoded hardware thresholds (e.g., no fixed `T >= 384`): for each physical regime
-    bucket (such as `seq_len.bit_length()`), measures real local latency & finite stability of
-    candidate accelerators (e.g., native NVRTC vs Linux Triton FLA) and lets `eval_canonical_l4_mirror`
-    (natural threshold 1/2, reversible failure scars) place the right accelerator automatically
-    for THIS exact GPU / driver / input geometry.
+    A latency comparison is engineering evidence, not a pre-encoded mathematical verdict.
     """
 
     def __init__(self, name: str = "accelerator_router") -> None:
         self.name = str(name)
+        self._observations: Dict[Any, ObservationField] = {}
         # bucket -> chosen backend name ("primary" | "candidate")
         self._route: Dict[Any, str] = {}
         # bucket -> telemetry record (ms_primary, ms_candidate, state, tie, delta, winner)
@@ -1721,6 +1413,7 @@ class MirrorAcceleratorRouter:
         *,
         is_cuda: bool = False,
         validate_fn: Optional[Callable[[Any], bool]] = None,
+        equivalence_fn: Optional[Callable[[Any, Any], bool]] = None,
     ) -> Tuple[Any, str]:
         # Fast steady-state path: 0 overhead once mirror equality has placed this bucket
         chosen = self._route.get(bucket)
@@ -1739,6 +1432,7 @@ class MirrorAcceleratorRouter:
 
         # First contact for this physical bucket: measure real latency & stability of both sides
         from src.general_speculation import eval_canonical_l4_mirror
+        failures = {}
 
         def _timed_run(fn: Callable[[], Any]) -> Tuple[Any, float, float, Optional[str]]:
             try:
@@ -1759,6 +1453,7 @@ class MirrorAcceleratorRouter:
                 ok = True if validate_fn is None else bool(validate_fn(res))
                 return res, ms, (1.0 if ok else 0.0), (None if ok else "nonfinite")
             except Exception as exc:
+                failures[id(fn)] = exc
                 return None, 1e9, 0.0, type(exc).__name__
 
         # Probe primary (baseline)
@@ -1773,6 +1468,22 @@ class MirrorAcceleratorRouter:
             if rel_p2 > 0.0:
                 out_p, ms_p, rel_p, err_p = out_p2, ms_p2, rel_p2, err_p2
 
+        if rel_p > 0.0 and rel_c > 0.0 and equivalence_fn is not None:
+            try:
+                equivalent = bool(equivalence_fn(out_p, out_c))
+            except Exception:
+                equivalent = False
+            if not equivalent:
+                rel_c, err_c = 0.0, 'numerical_mismatch'
+        if rel_p <= 0.0 and rel_c <= 0.0:
+            # A failed baseline is not a fallback. Returning its None result
+            # hides the actual CUDA/OOM error behind an unpacking exception.
+            # Leave the bucket unplaced so a later call may retry after relief.
+            raise RuntimeError(
+                f'No valid accelerator result: {primary_name}: '
+                f'{failures.get(id(primary_fn), err_p or "invalid result")}; '
+                f'{candidate_name}: {failures.get(id(candidate_fn), err_c or "invalid result")}') \
+                from failures.get(id(primary_fn), failures.get(id(candidate_fn)))
         if rel_c <= 0.0:
             self._scars[bucket] = f"{candidate_name}:{err_c or 'failed'}"
             self._route[bucket] = primary_name
@@ -1796,28 +1507,21 @@ class MirrorAcceleratorRouter:
             }
             return out_c, candidate_name
 
-        # Canonical L4 Mirror Equality on physical throughput (1/ms) and stability (rel)
-        sp_p = 1.0 / ms_p
-        sp_c = 1.0 / ms_c
-        s_ref = max(sp_p, sp_c, 1e-12)
-        v_p = (sp_p / s_ref, rel_p)
-        v_c = (sp_c / s_ref, rel_c)
-        strat = (0.5 * (v_p[0] + v_c[0]), 0.5 * (v_p[1] + v_c[1]))
-        state, tau_core, tau_wing, delta_res = eval_canonical_l4_mirror(v_p, v_p, strat, v_c, v_c)
-
-        # Pure canonical L4 decision (ONLY natural threshold 1/2, zero magic constants):
-        # Under EQUAL, keep zero-churn primary; under TENSION/SPLIT, place the faster hardware path.
-        winner = primary_name if state == "EQUAL" else (candidate_name if sp_c > sp_p else primary_name)
+        # Both alternatives were actually measured and validated. Choose the
+        # observed faster implementation, not a phase pre-encoded in signs.
+        winner = candidate_name if ms_c < ms_p else primary_name
+        field = self._observations.setdefault(bucket, ObservationField())
+        field.observe({"latency_ms": ms_p}, {"valid": rel_p}, action=primary_name)
+        step = field.observe({"latency_ms": ms_c}, {"valid": rel_c}, action=candidate_name)
 
         self._route[bucket] = winner
         self._records[bucket] = {
             "winner": winner,
             "ms_primary": round(ms_p, 4),
             "ms_candidate": round(ms_c, 4),
-            "mirror_state": state,
-            "tau_core": round(tau_core, 4),
-            "tau_wing": round(tau_wing, 4),
-            "delta_res": round(delta_res, 4),
+            "mirror_state": step.relation_state,
+            "selection_basis": "measured_valid_latency",
+            "observations": field.stats(),
         }
         return (out_c, candidate_name) if winner == candidate_name else (out_p, primary_name)
 
@@ -1954,6 +1658,16 @@ class Q1DiskL3Cache:
         tmp_path = self.session_dir / f"L{int(key[0]):04d}_E{int(key[1]):05d}.{uuid.uuid4().hex[:6]}.tmp"
         try:
             save_file(flat, str(tmp_path))
+            # Complete this owned cache write and release its kernel page
+            # cache in the IO worker. Dirty L3 pages otherwise grow WSL's
+            # working set outside the fixed arena across repeated prompts.
+            if hasattr(os, 'fdatasync') and hasattr(os, 'posix_fadvise'):
+                fd = os.open(tmp_path, os.O_RDONLY)
+                try:
+                    os.fdatasync(fd)
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
             os.replace(str(tmp_path), str(dst_path))
             disk_b = int(dst_path.stat().st_size)
         except Exception:
@@ -2017,7 +1731,7 @@ class Q1DiskL3Cache:
     def load(
         self, key: Tuple[int, int]
     ) -> Optional[Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], int]]:
-        from safetensors.torch import load_file
+        from quintessentia_cli.model_source import PreadSafetensorsReader, read_safetensors_header
 
         with self._lock:
             if self._closed:
@@ -2034,7 +1748,15 @@ class Q1DiskL3Cache:
             path, _disk_b, entry_bytes, _sig = disk_ent
 
         try:
-            flat = load_file(str(path), device="cpu")
+            # Use the same positioned/pool-backed reader as model weights.
+            # safetensors.load_file would mmap a second host cache outside
+            # the fixed arena, retaining page-cache pressure under WSL.
+            reader = PreadSafetensorsReader(max_handles=1)
+            try:
+                header, _ = read_safetensors_header(str(path))
+                flat = reader.read_entries({name: (str(path), name) for name in header if name != '__metadata__'})
+            finally:
+                reader.close()
         except Exception:
             with self._lock:
                 stale = self._disk_lru.pop(key, None)
@@ -2093,13 +1815,15 @@ class Q1DiskL3Cache:
 
 
 class MirrorIsolatedMoEOverlayV4:
-    """Version 4 (Final — Conveyor-Free) MoE Overlay running strictly isolated mirror mechanisms:
+    """V4 MoE execution with independent observations and optional physical relay:
       - M1 `MirrorLoadDispatcher`      (GPU load, VRAM budget, dispatch regime, burst span, async cap)
       - M2 `MirrorRegionBreathingPool` (live GPU region reuse & event-fenced exhale, NO A/B/C ring!)
       - M4 `MirrorPostPrefillRegionWarmupScale` (post-prefill known region warmup, NO Graphify!)
       - M5 Layer-local BF16 prefill + activation-verified Q1 + Kernel #6 anchored decode + line_spine
 
-    ZERO Conveyor (`self.relay = None`), ZERO Graphify (`self.graph = None`), ZERO Bus (`self.probability_bus = None`).
+    The optional relay owns the existing raw-byte forecast payloads. It does
+    not replace M2's execution workspace or create another expert cache.
+    Graphify and cross-scale formula actuation remain disabled.
     """
 
     def __init__(
@@ -2119,6 +1843,7 @@ class MirrorIsolatedMoEOverlayV4:
         l3_cache_dir: Optional[str | Path] = None,
         l3_cache_max_bytes: int = 2 * 1024**3,
         enable_l3_cache: Optional[bool] = None,
+        enable_relay: bool = False,
     ) -> None:
         self.cache = cache
         self.device = cache.device
@@ -2136,14 +1861,19 @@ class MirrorIsolatedMoEOverlayV4:
         self.min_shed_k = max(1, min(int(min_shed_k), self.shell_k))
         self.rest_tol = float(rest_tol)
         self.rest_min = max(1, int(rest_min))
+        self._cache_lock = threading.RLock()
+        self._closed: bool = False
 
         # M1: Isolated GPU Load & Dispatch Dispatcher (Conveyor Replacement #1)
+        # Compact high-expert MoE (e.g. Huihui-80B 512e, Qwen3.6-35B 256e) needs >=16-expert bursts
+        # so sequential O_DIRECT sweeps stay large (~15-20 MiB/proj) and never collapse to 4-expert bursts.
+        _many_experts = int(getattr(cache, "num_experts", 0) or 0) >= 128
         self.load_dispatcher = MirrorLoadDispatcher(
             device=self.device,
             enabled=bool(auto_vram_adapt or sensor_fn is not None),
             safety_reserve_bytes=vram_safety_reserve_bytes,
-            initial_batch_span=16,
-            min_batch_span=4,
+            initial_batch_span=(24 if _many_experts else 16),
+            min_batch_span=(16 if _many_experts else 4),
             max_batch_span=32,
             max_in_flight=2,
             sensor_fn=sensor_fn,
@@ -2211,6 +1941,18 @@ class MirrorIsolatedMoEOverlayV4:
         self._raw_width: int = 2
         self._raw_window: Dict[int, Tuple[Dict[int, Tuple[Any, Any, Any]], Any, int]] = {}
         self._raw_inflight: Dict[int, Tuple[Any, Tuple[int, ...]]] = {}
+        # One physical owner for the existing raw-byte warmup, not a second
+        # expert cache. Independent disk queuing remains in the source loader.
+        self._relay_lock = threading.RLock()
+        if enable_relay:
+            from src.q1_cube_engine import Q1RoleCycleArena
+            self.relay = Q1RoleCycleArena(1, self.device)
+        self.relay_preparation_failures = 0
+        self.relay_wait_seconds = 0.0
+        self.relay_last_error = ""
+        self.commit_cache_trims = 0
+        self.commit_host_admissions_declined = 0
+        self.last_host_commit_bytes = None
         self.raw_injector_layers_pushed: int = 0
         self.raw_injector_experts_pushed: int = 0
         self.raw_injector_hits: int = 0
@@ -2299,6 +2041,17 @@ class MirrorIsolatedMoEOverlayV4:
             current_budget_bytes=c.max_cache_bytes,
         )
         c.max_cache_bytes = dec.target_budget_bytes
+        from quintessentia_cli.commit_monitor import optional_gpu_cache_budget
+        commit_limit, self.last_host_commit_bytes = optional_gpu_cache_budget(
+            c._cached_bytes, dec.target_budget_bytes, owner=c,
+            reserve_bytes=max(self.load_dispatcher.safety_reserve_bytes,
+                              self.region_pool.max_pool_bytes * self.load_dispatcher.max_in_flight))
+        c.max_cache_bytes = min(c.max_cache_bytes, commit_limit)
+        if c._cached_bytes > c.max_cache_bytes:
+            self.commit_cache_trims += int(self.last_host_commit_bytes is not None)
+            self._make_room_physical(0, protected_layer, protected_eids)
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
         if dec.budget_action == "protect" and dec.shed_bytes_needed > 0:
             self._make_room_physical(
                 needed_bytes=0,
@@ -2319,76 +2072,45 @@ class MirrorIsolatedMoEOverlayV4:
         emergency: bool = False,
     ) -> None:
         c = self.cache
-        budget = c.max_cache_bytes
-        if c._cached_bytes + needed_bytes <= budget:
-            return
+        with self._cache_lock:
+            budget = c.max_cache_bytes
+            if c._cached_bytes + needed_bytes <= budget:
+                return
 
-        cands = [
-            (self._expert_last_tick.get(k, 0), self._expert_hits.get(k, 0), k)
-            for k in c._lru.keys()
-            if not (k[0] == protected_layer and k[1] in protected_eids)
-        ]
-        cands.sort(key=lambda item: (item[0], item[1]))
-        if not cands:
-            return
+            cands = [
+                (self._expert_last_tick.get(k, 0), self._expert_hits.get(k, 0), k)
+                for k in list(c._lru.keys())
+                if not (k[0] == protected_layer and k[1] in protected_eids)
+            ]
+            cands.sort(key=lambda item: (item[0], item[1]))
+            if not cands:
+                return
 
-        def _trim_pass(floor_k: int) -> None:
+
+
             for _tk, _ht, key in cands:
                 if c._cached_bytes + needed_bytes <= budget:
                     return
-                ent = c._lru.get(key)
+                ent = c._lru.pop(key, None)
                 if ent is None:
                     continue
                 gu_t, dn_t, old_b = ent
-                cg = int(gu_t["packed_lo"].shape[0])
-                cd = int(dn_t["packed_lo"].shape[0])
-                if cg <= floor_k and cd <= floor_k:
-                    continue
-                ng = max(floor_k, cg - 1) if cg > floor_k else cg
-                nd = max(floor_k, cd - 1) if cd > floor_k else cd
-                new_gu, scar_gu = _trim_q1_planes_with_scar(gu_t, ng)
-                new_dn, scar_dn = _trim_q1_planes_with_scar(dn_t, nd)
-                new_b = _tensor_dict_bytes(new_gu) + _tensor_dict_bytes(new_dn)
-                freed = max(0, old_b - new_b)
-                c._lru[key] = (new_gu, new_dn, new_b)
-                c._cached_bytes -= freed
-                self.depth_sheds += 1
-                self.bytes_freed_by_shedding += freed
-                # Save reversible shed scar in host RAM (bounded) for instant zero-disk restore
-                if (scar_gu is not None or scar_dn is not None) and self._max_shed_scar_bytes > 0:
-                    sb = (_tensor_dict_bytes(scar_gu) if scar_gu else 0) + (_tensor_dict_bytes(scar_dn) if scar_dn else 0)
-                    if sb <= self._max_shed_scar_bytes:
-                        if key in self._shed_scars:
-                            _, _, old_sb = self._shed_scars.pop(key)
-                            self._shed_scar_bytes -= old_sb
-                        while self._shed_scars and (self._shed_scar_bytes + sb > self._max_shed_scar_bytes):
-                            _, (_, _, ev_sb) = self._shed_scars.popitem(last=False)
-                            self._shed_scar_bytes -= ev_sb
-                        self._shed_scars[key] = (scar_gu, scar_dn, sb)
-                        self._shed_scar_bytes += sb
-                        self.shed_scars_saved += 1
-
-        if self.rim_k > self.min_shed_k:
-            _trim_pass(self.rim_k)
-        if c._cached_bytes + needed_bytes > budget:
-            _trim_pass(self.min_shed_k)
-
-        for _tk, _ht, key in cands:
-            if c._cached_bytes + needed_bytes <= budget:
-                return
-            ent = c._lru.pop(key, None)
-            if ent is None:
-                continue
-            gu_t, dn_t, old_b = ent
-            c._cached_bytes -= old_b
-            c._mirror_anchors.pop(key, None)
-            self.evictions += 1
-            c.evictions += 1
-            if c.host_cache_bytes > 0:
-                c._put_host(key, gu_t, dn_t, old_b)
-
-        if emergency and c._cached_bytes + needed_bytes > budget:
-            _trim_pass(1)
+                c._cached_bytes -= old_b
+                c._mirror_anchors.pop(key, None)
+                self.evictions += 1
+                c.evictions += 1
+                if c.host_cache_bytes > 0:
+                    from quintessentia_cli.host_memory_pool import active_pool
+                    reserve = max(self.load_dispatcher.safety_reserve_bytes,
+                                  self.region_pool.max_pool_bytes * self.load_dispatcher.max_in_flight)
+                    if (active_pool() is None and self.last_host_commit_bytes is not None
+                            and self.last_host_commit_bytes < reserve):
+                        # An unpooled D2H copy consumes new Windows commit and
+                        # can cancel the very relief this eviction must provide.
+                        # Original weights remain on disk; only retention is declined.
+                        self.commit_host_admissions_declined += 1
+                    else:
+                        c._put_host(key, gu_t, dn_t, old_b)
 
     def _store_crystal(
         self,
@@ -2400,25 +2122,26 @@ class MirrorIsolatedMoEOverlayV4:
         protected_eids: set[int],
     ) -> bool:
         c = self.cache
-        if key in c._lru:
-            _, _, old_b = c._lru.pop(key)
-            c._cached_bytes -= old_b
-        if c.max_cache_bytes > 0 and entry_b <= c.max_cache_bytes:
-            self._make_room_physical(entry_b, protected_layer, protected_eids)
-            if c._cached_bytes + entry_b <= c.max_cache_bytes:
-                if c.cache_on_gpu:
-                    s_gu, s_dn = gu_t, dn_t
-                else:
-                    s_gu = {k: v.detach().cpu() for k, v in gu_t.items()}
-                    s_dn = {k: v.detach().cpu() for k, v in dn_t.items()}
-                c._lru[key] = (s_gu, s_dn, entry_b)
-                c._cached_bytes += entry_b
-                self._access_tick += 1
-                self._expert_last_tick[key] = self._access_tick
-                return True
-        if c.host_cache_bytes > 0:
-            c._put_host(key, gu_t, dn_t, entry_b)
-        return False
+        with self._cache_lock:
+            if key in c._lru:
+                _, _, old_b = c._lru.pop(key)
+                c._cached_bytes -= old_b
+            if c.max_cache_bytes > 0 and entry_b <= c.max_cache_bytes:
+                self._make_room_physical(entry_b, protected_layer, protected_eids)
+                if c._cached_bytes + entry_b <= c.max_cache_bytes:
+                    if c.cache_on_gpu:
+                        s_gu, s_dn = gu_t, dn_t
+                    else:
+                        s_gu = {k: v.detach().cpu() for k, v in gu_t.items()}
+                        s_dn = {k: v.detach().cpu() for k, v in dn_t.items()}
+                    c._lru[key] = (s_gu, s_dn, entry_b)
+                    c._cached_bytes += entry_b
+                    self._access_tick += 1
+                    self._expert_last_tick[key] = self._access_tick
+                    return True
+            if c.host_cache_bytes > 0:
+                c._put_host(key, gu_t, dn_t, entry_b)
+            return False
 
     def _get_hot_or_host(
         self,
@@ -2428,42 +2151,44 @@ class MirrorIsolatedMoEOverlayV4:
     ) -> Optional[Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]]:
         c = self.cache
         key = (int(layer_idx), int(eid))
-        hit = c._lru.get(key)
-        if hit is not None:
-            c.hits += 1
-            self._access_tick += 1
-            self._expert_last_tick[key] = self._access_tick
-            self._expert_hits[key] += 1
-            gu_t, dn_t, _ = hit
-            if c.cache_on_gpu or self.device.type != "cuda":
-                return gu_t, dn_t
-            return (
-                {k: v.to(self.device, non_blocking=True) for k, v in gu_t.items()},
-                {k: v.to(self.device, non_blocking=True) for k, v in dn_t.items()},
-            )
+        with self._cache_lock:
+            hit = c._lru.get(key)
+            if hit is not None:
+                c.hits += 1
+                self._access_tick += 1
+                self._expert_last_tick[key] = self._access_tick
+                self._expert_hits[key] += 1
+                gu_t, dn_t, _ = hit
+                if c.cache_on_gpu or self.device.type != "cuda":
+                    return gu_t, dn_t
+                return (
+                    {k: v.to(self.device, non_blocking=True) for k, v in gu_t.items()},
+                    {k: v.to(self.device, non_blocking=True) for k, v in dn_t.items()},
+                )
 
-        host_hit = c._host_lru.pop(key, None)
-        if host_hit is not None:
-            c.host_hits += 1
-            h_gu, h_dn, eb = host_hit
-            c._host_cached_bytes -= eb
-            gu_t = {k: v.to(self.device, non_blocking=True) for k, v in h_gu.items()}
-            dn_t = {k: v.to(self.device, non_blocking=True) for k, v in h_dn.items()}
-            self._store_crystal(key, gu_t, dn_t, eb, int(layer_idx), protected_eids)
-            return gu_t, dn_t
+            host_hit = c._host_lru.pop(key, None)
+            if host_hit is not None:
+                c.host_hits += 1
+                h_gu, h_dn, eb = host_hit
+                c._host_cached_bytes -= eb
+                gu_t = {k: v.to(self.device, non_blocking=True) for k, v in h_gu.items()}
+                dn_t = {k: v.to(self.device, non_blocking=True) for k, v in h_dn.items()}
+                self._store_crystal(key, gu_t, dn_t, eb, int(layer_idx), protected_eids)
+                return gu_t, dn_t
 
         if self.l3_cache is not None:
             l3_hit = self.l3_cache.load(key)
             if l3_hit is not None:
-                c.host_hits += 1
-                l3_gu, l3_dn, eb = l3_hit
-                gu_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_gu.items()}
-                dn_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_dn.items()}
-                self._store_crystal(key, gu_t, dn_t, eb, int(layer_idx), protected_eids)
-                self._access_tick += 1
-                self._expert_last_tick[key] = self._access_tick
-                self._expert_hits[key] += 1
-                return gu_t, dn_t
+                with self._cache_lock:
+                    c.host_hits += 1
+                    l3_gu, l3_dn, eb = l3_hit
+                    gu_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_gu.items()}
+                    dn_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_dn.items()}
+                    self._store_crystal(key, gu_t, dn_t, eb, int(layer_idx), protected_eids)
+                    self._access_tick += 1
+                    self._expert_last_tick[key] = self._access_tick
+                    self._expert_hits[key] += 1
+                    return gu_t, dn_t
 
         return None
 
@@ -2472,6 +2197,36 @@ class MirrorIsolatedMoEOverlayV4:
         st = self._io_streams[self._stream_cursor % len(self._io_streams)]
         self._stream_cursor += 1
         return st
+
+    def _submit_io(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Submit IO task to `_io_pool` if live, else run synchronously (guards shutdown/None pool races)."""
+        pool = self._io_pool
+        if pool is not None:
+            try:
+                return pool.submit(fn, *args)
+            except RuntimeError:
+                pass
+
+        class _SyncFuture:
+            __slots__ = ("_val", "_exc")
+
+            def __init__(self, f: Callable[..., Any], a: Tuple[Any, ...]) -> None:
+                self._val = None
+                self._exc = None
+                try:
+                    self._val = f(*a)
+                except BaseException as exc:
+                    self._exc = exc
+
+            def done(self) -> bool:
+                return True
+
+            def result(self) -> Any:
+                if self._exc is not None:
+                    raise self._exc
+                return self._val
+
+        return _SyncFuture(fn, args)
 
     def _fetch_raw_region_async(
         self,
@@ -2604,20 +2359,21 @@ class MirrorIsolatedMoEOverlayV4:
                 recurring_hint=False,
             )
             c = self.cache
-            for eid, (gu_t, dn_t, eb) in admitted.items():
-                key = (int(t_li), int(eid))
-                if key in c._lru:
-                    continue
-                if (
-                    c._cached_bytes + eb <= c.max_cache_bytes
-                    and self.load_dispatcher.can_admit_bytes(eb, margin_bytes=256 * 1024**2)
-                ):
-                    c.unique_experts_carved.add(key)
-                    c.total_cubes_carved += 2 * int(depth)
-                    self._store_crystal(key, gu_t, dn_t, eb, int(current_layer), protected_eids)
-                    self.post_prefill_bg_adoptions += 1
-                elif c.host_cache_bytes > 0:
-                    c._put_host(key, gu_t, dn_t, eb)
+            with self._cache_lock:
+                for eid, (gu_t, dn_t, eb) in admitted.items():
+                    key = (int(t_li), int(eid))
+                    if key in c._lru:
+                        continue
+                    if (
+                        c._cached_bytes + eb <= c.max_cache_bytes
+                        and self.load_dispatcher.can_admit_bytes(eb, margin_bytes=256 * 1024**2)
+                    ):
+                        c.unique_experts_carved.add(key)
+                        c.total_cubes_carved += 2 * int(depth)
+                        self._store_crystal(key, gu_t, dn_t, eb, int(current_layer), protected_eids)
+                        self.post_prefill_bg_adoptions += 1
+                    elif c.host_cache_bytes > 0:
+                        c._put_host(key, gu_t, dn_t, eb)
             self.region_pool.finish_region(reg_key, keep_if_reusable=False)
         finally:
             self._warm_future = None
@@ -2660,25 +2416,16 @@ class MirrorIsolatedMoEOverlayV4:
             )
             entry_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
         except torch.cuda.OutOfMemoryError:
+            # The exact raw expert has already produced its output. Caching is
+            # optional; defer it instead of silently recarving at one bit.
+            gu_t = dn_t = gu_scar = dn_scar = None
             self.load_dispatcher.record_oom_recovery()
-            c.max_cache_bytes = max(0, c._cached_bytes // 2)
-            self._make_room_physical(0, -1, set(), emergency=True)
+            self.crystal_caching_deferred = getattr(self,"crystal_caching_deferred",0)+1
+            c.max_cache_bytes = max(0,c._cached_bytes//2)
+            self._make_room_physical(0,-1,set(),emergency=True)
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            safe_k = max(1, min(self.min_shed_k, max_k))
-            gu_t, _, gu_scar = carve_q1_mirror_crystal(
-                gu_raw, x_probe, gu_exact, safe_k,
-                min_cubes=1, mirror_tol=self.mirror_carve_tol,
-                root_bits=c.root_bits, group_size=c.group_size,
-                use_fwht=c.use_fwht, sinkhorn_iters=c.sinkhorn_iters,
-            )
-            dn_t, _, dn_scar = carve_q1_mirror_crystal(
-                dn_raw, act_probe, dn_exact, safe_k,
-                min_cubes=1, mirror_tol=self.mirror_carve_tol,
-                root_bits=c.root_bits, group_size=c.group_size,
-                use_fwht=c.use_fwht, sinkhorn_iters=c.sinkhorn_iters,
-            )
-            entry_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
+            return
 
         kg = int(gu_scar["k_opt"])
         kd = int(dn_scar["k_opt"])
@@ -2692,14 +2439,15 @@ class MirrorIsolatedMoEOverlayV4:
         c.unique_experts_carved.add(key)
         c.total_cubes_carved += kg + kd
         self._crystal_scars[key] = {"k_opt": max(kg, kd), "gu_scar": gu_scar, "dn_scar": dn_scar}
-        stored = self._store_crystal(key, gu_t, dn_t, entry_b, int(layer_idx), protected_eids)
-        if stored and key in c._lru:
-            c._mirror_anchors[key] = (
-                x_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                gu_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                act_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                dn_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-            )
+        with self._cache_lock:
+            stored = self._store_crystal(key, gu_t, dn_t, entry_b, int(layer_idx), protected_eids)
+            if stored and key in c._lru:
+                c._mirror_anchors[key] = (
+                    x_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
+                    gu_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
+                    act_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
+                    dn_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
+                )
 
     def _bg_crystal_worker(
         self,
@@ -2776,24 +2524,25 @@ class MirrorIsolatedMoEOverlayV4:
         if ready_ev is not None and self.device.type == "cuda":
             torch.cuda.current_stream(self.device).wait_event(ready_ev)
         c = self.cache
-        if key in c._lru:
-            return
-        kg = int(gu_scar["k_opt"])
-        kd = int(dn_scar["k_opt"])
-        max_k = int(gu_scar.get("max_k", max(kg, kd)))
-        self.crystal_k_opt_sum += kg + kd
-        self.total_crystallized += 1
-        self._bg_crystals_completed += 1
-        if kg < max_k:
-            self.crystal_early_stops += 1
-        if kd < max_k:
-            self.crystal_early_stops += 1
-        c.unique_experts_carved.add(key)
-        c.total_cubes_carved += kg + kd
-        self._crystal_scars[key] = {"k_opt": max(kg, kd), "gu_scar": gu_scar, "dn_scar": dn_scar}
-        stored = self._store_crystal(key, gu_t, dn_t, entry_b, int(protected_layer), protected_eids)
-        if stored and key in c._lru:
-            c._mirror_anchors[key] = anc
+        with self._cache_lock:
+            if key in c._lru:
+                return
+            kg = int(gu_scar["k_opt"])
+            kd = int(dn_scar["k_opt"])
+            max_k = int(gu_scar.get("max_k", max(kg, kd)))
+            self.crystal_k_opt_sum += kg + kd
+            self.total_crystallized += 1
+            self._bg_crystals_completed += 1
+            if kg < max_k:
+                self.crystal_early_stops += 1
+            if kd < max_k:
+                self.crystal_early_stops += 1
+            c.unique_experts_carved.add(key)
+            c.total_cubes_carved += kg + kd
+            self._crystal_scars[key] = {"k_opt": max(kg, kd), "gu_scar": gu_scar, "dn_scar": dn_scar}
+            stored = self._store_crystal(key, gu_t, dn_t, entry_b, int(protected_layer), protected_eids)
+            if stored and key in c._lru:
+                c._mirror_anchors[key] = anc
 
     def _submit_bg_crystal(
         self,
@@ -2819,6 +2568,11 @@ class MirrorIsolatedMoEOverlayV4:
             return False
         start_ev = torch.cuda.Event(enable_timing=False)
         start_ev.record(torch.cuda.current_stream(self.device))
+        # Detach from any batched burst storage so background carve never pins a full multi-expert slab
+        if gu_raw._base is not None:
+            gu_raw = gu_raw.detach().clone()
+        if dn_raw._base is not None:
+            dn_raw = dn_raw.detach().clone()
         # Mark raw tensors as consumed on _crystal_stream so caching allocator keeps them intact until carve ends
         gu_raw.record_stream(self._crystal_stream)
         dn_raw.record_stream(self._crystal_stream)
@@ -2857,6 +2611,10 @@ class MirrorIsolatedMoEOverlayV4:
             raw_map, tot_b = fetcher(int(layer_idx), list(eids))
             ev = torch.cuda.Event(enable_timing=False)
             ev.record(st)
+        if self.relay is not None:
+            with self._relay_lock:
+                self.relay.slot_budget_bytes = max(1, int(tot_b))
+                self.relay.publish_prepared(raw_map, gpu_bytes=int(tot_b), ready_event=ev)
         return raw_map, ev, int(tot_b)
 
     def _harvest_raw_inflight(self, *, wait_layer: Optional[int] = None) -> None:
@@ -2868,8 +2626,27 @@ class MirrorIsolatedMoEOverlayV4:
                     raw_map, ev, tot_b = fut.result()
                     if raw_map:
                         self._raw_window[tl] = (raw_map, ev, tot_b)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.relay_preparation_failures += 1
+                    self.relay_last_error = f"{type(exc).__name__}: {str(exc)[:240]}"
+
+    def _begin_relay_layer(self, layer_idx: int) -> None:
+        """Adopt B's prepared payload into old C/new A at a layer boundary.
+
+        Actual routing still determines what is dequantized and executed.
+        Waiting is confined to the forecast for this layer; errors leave the
+        ordinary demand-loading path available.
+        """
+        if self.relay is None or not self._has_raw_injector():
+            return
+        start = time.perf_counter()
+        self._harvest_raw_inflight(wait_layer=int(layer_idx))
+        self.relay_wait_seconds += time.perf_counter() - start
+        with self._relay_lock:
+            self.relay.release_active_A()
+            self.relay.rotate()
+            # Establish the consumer-stream dependency before B is reused.
+            self.relay.active_payload()
 
     def _pump_raw_injector(
         self,
@@ -2902,7 +2679,10 @@ class MirrorIsolatedMoEOverlayV4:
                 return
 
         for off in range(1, self._raw_lookahead + 1):
-            if len(self._raw_window) + len(self._raw_inflight) >= self._raw_lookahead:
+            # Current-layer bytes belong to A after the baton handoff. They
+            # must not prevent B preparing the next layer concurrently.
+            pending_layers = set(self._raw_window) | set(self._raw_inflight)
+            if len(pending_layers - {int(current_layer)}) >= self._raw_lookahead:
                 break
             tl = (int(current_layer) + off) % num_l
             if tl in self._raw_window or tl in self._raw_inflight:
@@ -2916,8 +2696,22 @@ class MirrorIsolatedMoEOverlayV4:
                 continue
             fut = self._raw_injector_pool.submit(self._fetch_raw_u8_async, tl, wide_eids)
             self._raw_inflight[tl] = (fut, tuple(wide_eids))
+            self.post_prefill_warmup_scale.record_submission(wide_eids)
             self.raw_injector_layers_pushed += 1
             self.raw_injector_experts_pushed += len(wide_eids)
+
+    def _queue_prefill_regions(self, current_layer: int) -> None:
+        queue = getattr(self.cache, 'raw_region_prefetcher', None)
+        if queue is None or self._closed:
+            return
+        def resident(layer, expert):
+            return (layer, expert) in self.cache._lru or (layer, expert) in self.cache._host_lru or self._in_l3(layer, expert)
+        n = int(self.cache.num_layers)
+        regions = {}
+        for offset in range(1, min(3, n) + 1):
+            layer = (int(current_layer) + offset) % n
+            regions[layer] = self.post_prefill_warmup_scale.plan_wide_layer_candidates(layer, resident, width=self._raw_width)
+        queue(regions, current_layer=int(current_layer))
 
     def _consume_raw_window_for_layer(
         self,
@@ -2934,6 +2728,7 @@ class MirrorIsolatedMoEOverlayV4:
             self.raw_injector_misses += len(want_eids)
             return {}
         raw_map, ready_ev, tot_b = win
+        self.post_prefill_warmup_scale.record_warmup_outcome(li, tuple(raw_map), want_eids)
         self.raw_injector_bytes_pushed += int(tot_b)
         hits = [int(e) for e in want_eids if int(e) in raw_map]
         misses = len(want_eids) - len(hits)
@@ -2963,6 +2758,11 @@ class MirrorIsolatedMoEOverlayV4:
             except Exception:
                 pass
         self._raw_window.clear()
+        if self.relay is not None:
+            with self._relay_lock:
+                self.relay.release_active_A()
+                self.relay.buffers[self.relay.warm_area] = None
+                self.relay.area_used_bytes[self.relay.warm_area] = 0
 
     @torch.no_grad()
     def _run_proj_diff_anchored(
@@ -3013,6 +2813,16 @@ class MirrorIsolatedMoEOverlayV4:
         if m_tok == 0:
             return torch.zeros_like(hidden_states)
 
+        if m_tok == 1:
+            self._queue_prefill_regions(li)
+        if m_tok == 1 and self.relay is not None:
+            self._begin_relay_layer(li)
+            # Start next-layer B before executing this layer's experts. The
+            # immutable prefill hypotheses already exist; no router oracle is
+            # needed to issue preparation, only to decide actual execution.
+            self._pump_raw_injector(li, lambda l, e:
+                (l, e) in self.cache._lru or (l, e) in self.cache._host_lru or self._in_l3(l, e))
+
         # Coalesce top_k_index + top_k_weights into a SINGLE D2H transfer per layer (halves router syncs)
         if top_k_index.device.type == "cuda" and top_k_weights.device == top_k_index.device:
             k_width = int(top_k_index.shape[-1])
@@ -3062,6 +2872,8 @@ class MirrorIsolatedMoEOverlayV4:
         all_eids_in_layer: set[int],
     ) -> torch.Tensor:
         """Conveyor-Free Prefill: M1 LoadDispatcher (async window 1..2) + M2 RegionBreathingPool + M4 map."""
+        if self._closed:
+            raise RuntimeError("MirrorIsolatedMoEOverlayV4 is closed")
         c = self.cache
         m_tok, h_dim = int(hidden_states.shape[0]), int(hidden_states.shape[1])
         dev = hidden_states.device
@@ -3089,13 +2901,34 @@ class MirrorIsolatedMoEOverlayV4:
             return torch.zeros_like(hidden_states)
 
         sorted_eids = sorted(by_exp)
+        with self._cache_lock:
+            lru_keys = set(c._lru.keys())
+            host_keys = set(c._host_lru.keys())
+        layer_l1_count = sum(1 for k in lru_keys if k[0] == li)
+
         hot_eids: List[int] = []
         cold_eids: List[int] = []
         for eid in sorted_eids:
-            if ((li, eid) in c._lru) or ((li, eid) in c._host_lru) or self._in_l3(li, eid):
+            if ((li, eid) in lru_keys) or ((li, eid) in host_keys) or self._in_l3(li, eid):
                 hot_eids.append(eid)
             else:
                 cold_eids.append(eid)
+
+        # Single flat H2D upload of all (tok_idx, k_pos) pairs for the entire layer
+        # (replaces up to 512x2 = 1,024 pageable cudaMemcpy sync stalls per layer with 2 ops!).
+        flat_tok: List[int] = []
+        flat_kpos: List[int] = []
+        exp_spans: Dict[int, Tuple[int, int]] = {}
+        for eid in sorted_eids:
+            toks_e, kpos_e, _ = by_exp[eid]
+            s_idx = len(flat_tok)
+            flat_tok.extend(toks_e)
+            flat_kpos.extend(kpos_e)
+            exp_spans[eid] = (s_idx, len(flat_tok))
+        all_tok_t = torch.tensor(flat_tok, dtype=torch.long, device=dev)
+        all_kpos_t = torch.tensor(flat_kpos, dtype=torch.long, device=dev)
+        all_tok_line_t = all_tok_t.to(dtype=torch.int32).contiguous() if dev.type == "cuda" else all_tok_t
+        all_w_f32 = top_k_weights[all_tok_t, all_kpos_t].to(dtype=torch.float32).contiguous()
 
         # Capture pure layer-local Left (body) x Right (tail) weights for M4 & local crystallization
         tail_n = max(1, min(4, (m_tok + 3) // 4))
@@ -3129,7 +2962,20 @@ class MirrorIsolatedMoEOverlayV4:
                     scored_cryst.append((prio, eid))
             if scored_cryst:
                 scored_cryst.sort(key=lambda kv: -kv[0])
-                max_layer_cryst = max(16, min(48, len(scored_cryst)))
+                if int(c.num_experts) >= 128:
+                    # Massive-expert MoE (e.g. Huihui-80B 512e, Qwen3.6-35B 256e): cap per-layer prefill
+                    # carving to sustainable L1 share (8/layer on chunk 1; <=2 fresh tail-core on chunks 2+)
+                    # so prefill stays NVMe-bound instead of stalling 50s+ on 2,000+ redundant carves!
+                    target_per_layer = 8
+                    if layer_l1_count < target_per_layer:
+                        max_layer_cryst = min(target_per_layer - layer_l1_count, len(scored_cryst))
+                    else:
+                        scored_cryst = [kv for kv in scored_cryst if kv[1] in tail_core_eids]
+                        max_layer_cryst = min(2, len(scored_cryst))
+                elif int(c.num_layers) >= 24:
+                    max_layer_cryst = min(16, len(scored_cryst))
+                else:
+                    max_layer_cryst = max(16, min(48, len(scored_cryst)))
                 crystallize_set = {eid for _, eid in scored_cryst[:max_layer_cryst]}
 
         max_body = max(body_weights.values(), default=1.0) or 1.0
@@ -3140,10 +2986,9 @@ class MirrorIsolatedMoEOverlayV4:
             if bp is not None:
                 cold_depths[eid] = max(self.rim_k, min(c.root_bits, max(int(bp[0]), int(bp[1]))))
             else:
-                # Pure-math M5b depth from body vs tail probability density (ZERO 0.5/0.25 step-if thresholds!)
-                p_b = body_weights.get(eid, 0.0) / max_body
-                p_t = tail_weights.get(eid, 0.0) / max_tail
-                cold_depths[eid] = mirror_cube_depth_math(p_b, p_t, self.rim_k, self.core_k)
+                # Supply the configured precision ceiling to the actual x/y probe.
+                # Router importance is not evidence that fewer bits are accurate.
+                cold_depths[eid] = min(c.root_bits, self.core_k)
 
         line_spine = torch.zeros((m_tok, h_dim), dtype=torch.float32, device=dev)
 
@@ -3159,7 +3004,7 @@ class MirrorIsolatedMoEOverlayV4:
         next_b_idx = 0
         while next_b_idx < len(cold_bursts) and len(pending) < in_flight_cap:
             b_eids = cold_bursts[next_b_idx]
-            fut = self._io_pool.submit(self._fetch_raw_region_async, li, b_eids, self._next_io_stream())
+            fut = self._submit_io(self._fetch_raw_region_async, li, b_eids, self._next_io_stream())
             pending.append((b_eids, fut))
             next_b_idx += 1
 
@@ -3168,19 +3013,27 @@ class MirrorIsolatedMoEOverlayV4:
         for eid in hot_eids:
             pair = self._get_hot_or_host(li, eid, all_eids_in_layer)
             if pair is None:
+                # L3/LRU membership is a snapshot, not an execution decision.
+                # Earlier promotions can evict a later classified-hot entry.
+                # Requeue that exact expert through the normal raw path.
+                cold_bursts.append([eid])
                 continue
             gu_t, dn_t = pair
-            toks, kpos, rws = by_exp[eid]
-            tok_t = torch.tensor(toks, dtype=torch.long, device=dev)
-            kpos_t = torch.tensor(kpos, dtype=torch.long, device=dev)
+            toks, _kpos, rws = by_exp[eid]
+            sp_s, sp_e = exp_spans[eid]
+            tok_t = all_tok_t[sp_s:sp_e]
+            tok_line_t = all_tok_line_t[sp_s:sp_e]
+            w_t = all_w_f32[sp_s:sp_e]
             mean_rw = sum(rws) / max(1, len(rws))
-            p_use = c.cubes_for_weight(mean_rw)
+            # Each projection clamps independently to its own stored depth.
+            # A shallower down projection must not truncate calibrated gate/up bits.
+            p_use = max(int(gu_t["packed_lo"].shape[0]), int(dn_t["packed_lo"].shape[0]))
             x_e = hidden_states.index_select(0, tok_t)
             gu = c._run_proj(x_e, gu_t, p_use)
             g_part, u_part = gu.chunk(2, dim=-1)
             act = act_fn(g_part) * u_part
             y_e = c._run_proj(act, dn_t, p_use)
-            _, used_cuda = launch_pure_mirror_line_step(line_spine, y_e, tok_t, top_k_weights[tok_t, kpos_t])
+            _, used_cuda = launch_pure_mirror_line_step(line_spine, y_e, tok_line_t, w_t)
             if used_cuda:
                 self.line_cuda_launches += 1
             c.routed_slots_executed += len(toks)
@@ -3190,9 +3043,19 @@ class MirrorIsolatedMoEOverlayV4:
             ) / 2
         prev_gpu_ms = (time.perf_counter() - t_hot0) * 1000.0
 
+        # Covers the all-hot snapshot whose entries expired before use: its
+        # original cold queue was empty, so there was no initial IO future.
+        while next_b_idx < len(cold_bursts) and len(pending) < in_flight_cap:
+            b_eids = cold_bursts[next_b_idx]
+            pending.append((b_eids, self._submit_io(
+                self._fetch_raw_region_async, li, b_eids, self._next_io_stream())))
+            next_b_idx += 1
+
         # Execute cold bursts directly through M2 MirrorRegionBreathingPool (NO rotate(), NO C(0)!)
         burst_i = 0
         while pending:
+            if self._closed:
+                raise RuntimeError("MirrorIsolatedMoEOverlayV4 closed during prefill")
             load_dec = self._apply_m1_load(li, all_eids_in_layer)
             b_eids, fut = pending.popleft()
             reg_key = ("prefill", li, tuple(b_eids))
@@ -3203,8 +3066,10 @@ class MirrorIsolatedMoEOverlayV4:
 
             # Keep M1's async window filled (up to live `load_dec.in_flight_cap`)
             while next_b_idx < len(cold_bursts) and len(pending) < load_dec.in_flight_cap:
+                if self._closed:
+                    break
                 nb = cold_bursts[next_b_idx]
-                nfut = self._io_pool.submit(self._fetch_raw_region_async, li, nb, self._next_io_stream())
+                nfut = self._submit_io(self._fetch_raw_region_async, li, nb, self._next_io_stream())
                 pending.append((nb, nfut))
                 next_b_idx += 1
 
@@ -3217,9 +3082,11 @@ class MirrorIsolatedMoEOverlayV4:
             for eid in b_eids:
                 gu_raw, dn_raw = raw_map.pop(eid)
                 c.misses += 1
-                toks, kpos, _rws = by_exp[eid]
-                tok_t = torch.tensor(toks, dtype=torch.long, device=dev)
-                kpos_t = torch.tensor(kpos, dtype=torch.long, device=dev)
+                toks, _kpos, _rws = by_exp[eid]
+                sp_s, sp_e = exp_spans[eid]
+                tok_t = all_tok_t[sp_s:sp_e]
+                tok_line_t = all_tok_line_t[sp_s:sp_e]
+                w_t = all_w_f32[sp_s:sp_e]
                 x_e = hidden_states.index_select(0, tok_t).to(dtype=gu_raw.dtype)
 
                 gu_out = F.linear(x_e, gu_raw)
@@ -3227,15 +3094,21 @@ class MirrorIsolatedMoEOverlayV4:
                 act = act_fn(g_part) * u_part
                 y_e = F.linear(act, dn_raw)
 
-                _, used_cuda = launch_pure_mirror_line_step(line_spine, y_e, tok_t, top_k_weights[tok_t, kpos_t])
+                _, used_cuda = launch_pure_mirror_line_step(line_spine, y_e, tok_line_t, w_t)
                 if used_cuda:
                     self.line_cuda_launches += 1
                 c.routed_slots_executed += len(toks)
                 c.expert_calls += 1
 
                 if eid in crystallize_set:
+                    # Probe on at most the last 4 tail activations (preserves exact decode anchor x_e[-1]
+                    # while cutting carve verification FLOPs by ~10x on 40..100-token prefill buckets!).
+                    if int(x_e.shape[0]) > 4:
+                        xp, gup, actp, yp = x_e[-4:], gu_out[-4:], act[-4:], y_e[-4:]
+                    else:
+                        xp, gup, actp, yp = x_e, gu_out, act, y_e
                     self._crystallize_with_probe(
-                        li, eid, gu_raw, dn_raw, x_e, gu_out, act, y_e, cold_depths[eid], all_eids_in_layer
+                        li, eid, gu_raw, dn_raw, xp, gup, actp, yp, cold_depths[eid], all_eids_in_layer
                     )
                     self.prefill_crystallized += 1
                 else:
@@ -3265,6 +3138,8 @@ class MirrorIsolatedMoEOverlayV4:
             burst_i += 1
 
         # Prime Linear CPU->GPU Raw Byte Injector right at the end of prefill so L0..L2 are ready for token #1!
+        if li == int(c.num_layers) - 1:
+            self._queue_prefill_regions(li)
         if li == int(c.num_layers) - 1 and self._has_raw_injector():
             def _is_res_pf(target_l: int, eid: int) -> bool:
                 return ((target_l, eid) in c._lru) or ((target_l, eid) in c._host_lru) or self._in_l3(target_l, eid)
@@ -3355,8 +3230,8 @@ class MirrorIsolatedMoEOverlayV4:
                     sim_w_e += rw
                 else:
                     break
-            if eager_eids:
-                eager_fut = self._io_pool.submit(
+            if eager_eids and self._io_pool is not None and not self._closed:
+                eager_fut = self._submit_io(
                     self._fetch_raw_region_async, li, eager_eids, self._next_io_stream()
                 )
                 self.decode_eager_overlaps += 1
@@ -3374,23 +3249,25 @@ class MirrorIsolatedMoEOverlayV4:
             gu_t, dn_t = pair
             key = (li, e_int)
             # Reversible Expand o Compress: reattach shed Q1 scar plane if this expert is strong & room exists
-            if key in self._shed_scars and rw >= 0.5 * max_rw:
-                s_gu, s_dn, sb = self._shed_scars[key]
-                if c._cached_bytes + sb <= c.max_cache_bytes and self.load_dispatcher.can_admit_bytes(sb):
-                    self._shed_scars.pop(key, None)
-                    self._shed_scar_bytes -= sb
-                    if s_gu is not None:
-                        gu_t = _reattach_q1_scar(gu_t, s_gu, self.device)
-                    if s_dn is not None:
-                        dn_t = _reattach_q1_scar(dn_t, s_dn, self.device)
-                    new_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
-                    old_ent = c._lru.get(key)
-                    if old_ent is not None:
-                        c._cached_bytes += new_b - old_ent[2]
-                        c._lru[key] = (gu_t, dn_t, new_b)
-                    self.shed_scars_restored += 1
-            stored_k = min(int(gu_t["packed_lo"].shape[0]), int(dn_t["packed_lo"].shape[0]))
-            p_use = mirror_cube_depth_math(rw / max_rw, rw / tok_total_w, min(self.rim_k, stored_k), stored_k)
+            if key in self._shed_scars:
+                with self._cache_lock:
+                    if key in self._shed_scars:
+                        s_gu, s_dn, sb = self._shed_scars[key]
+                        if c._cached_bytes + sb <= c.max_cache_bytes and self.load_dispatcher.can_admit_bytes(sb):
+                            self._shed_scars.pop(key, None)
+                            self._shed_scar_bytes -= sb
+                            if s_gu is not None:
+                                gu_t = _reattach_q1_scar(gu_t, s_gu, self.device)
+                            if s_dn is not None:
+                                dn_t = _reattach_q1_scar(dn_t, s_dn, self.device)
+                            new_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
+                            old_ent = c._lru.get(key)
+                            if old_ent is not None:
+                                c._cached_bytes += new_b - old_ent[2]
+                                c._lru[key] = (gu_t, dn_t, new_b)
+                            self.shed_scars_restored += 1
+            stored_k = max(int(gu_t["packed_lo"].shape[0]), int(dn_t["packed_lo"].shape[0]))
+            p_use = stored_k  # All stored, probe-calibrated planes; no importance-to-precision guess.
             anc = c._mirror_anchors.get(key)
             ready_hot.append((e_int, k_pos, rw, gu_t, dn_t, p_use, anc))
 
@@ -3479,117 +3356,13 @@ class MirrorIsolatedMoEOverlayV4:
                     min(p_use, gu_t["packed_lo"].shape[0]) + min(p_use, dn_t["packed_lo"].shape[0])
                 ) / 2
 
-        # 4. Local M5 Mirror Equality on line_spine for remaining cold experts (strict `and` -> crisp spelling!)
-        cold_to_run: List[Tuple[int, int, float, bool]] = []
-        line_norm = 0.0
-        last_delta_norm = 0.0
-        prev_delta_norm = 0.0
-
-        # Compute & sync [line_norm, last_norm, prev_norm] ONCE per layer ONLY if a cold candidate will enter mirror rest check
-        needs_mirror_norms = False
-        if cold_queue and not in_entry_cone:
-            sim_done = done_count
-            sim_w = w_done
-            for _e_int, _k_pos, rw in cold_queue:
-                if sim_done < eff_min or sim_w < max(0.0, tok_total_w - sim_w):
-                    sim_done += 1
-                    sim_w += rw
-                else:
-                    needs_mirror_norms = True
-                    break
-
-        if needs_mirror_norms:
-            if self._async_norm_cpu is not None and dev.type == "cuda":
-                # Non-blocking async mirror-norm harvesting: NEVER stall the GPU stream with `.tolist()`!
-                # First harvest any previously completed async norm copy from an earlier layer/token.
-                if self._async_norm_ev is not None and self._async_norm_meta is not None and self._async_norm_ev.query():
-                    p_li, p_lrw, p_prw = self._async_norm_meta
-                    self._layer_norm_trace[p_li] = (
-                        float(self._async_norm_cpu[0]),
-                        float(self._async_norm_cpu[1]) * p_lrw,
-                        float(self._async_norm_cpu[2]) * p_prw,
-                    )
-                    self._async_norm_ev = None
-                    self._async_norm_meta = None
-                # Queue a fresh non-blocking copy if slot is free
-                if self._async_norm_ev is None:
-                    z0 = line_spine.new_zeros(())
-                    norm_vec = torch.stack([
-                        line_spine.norm(),
-                        last_y_ref.float().norm() if last_y_ref is not None else z0,
-                        prev_y_ref.float().norm() if prev_y_ref is not None else z0,
-                    ])
-                    self._async_norm_cpu.copy_(norm_vec, non_blocking=True)
-                    ev = torch.cuda.Event(enable_timing=False)
-                    ev.record(torch.cuda.current_stream(dev))
-                    self._async_norm_ev = ev
-                    self._async_norm_meta = (li, last_y_rw, prev_y_rw)
-                prev_trace = self._layer_norm_trace.get(li)
-                if prev_trace is not None:
-                    line_norm, last_delta_norm, prev_delta_norm = prev_trace
-                self.decode_norm_syncs_avoided += 1
-            else:
-                norm_tensors = [line_spine.norm()]
-                if last_y_ref is not None:
-                    norm_tensors.append(last_y_ref.float().norm())
-                if prev_y_ref is not None:
-                    norm_tensors.append(prev_y_ref.float().norm())
-                norm_vals = torch.stack(norm_tensors).tolist()
-                self.decode_norm_syncs_performed += 1
-                line_norm = float(norm_vals[0])
-                if last_y_ref is not None:
-                    last_delta_norm = float(norm_vals[1]) * last_y_rw
-                if prev_y_ref is not None:
-                    prev_delta_norm = float(norm_vals[2 if last_y_ref is not None else 1]) * prev_y_rw
-        else:
-            self.decode_norm_syncs_avoided += 1
-        prev_y_ref = None
-        last_y_ref = None
-
-        for e_int, k_pos, rw in cold_queue:
-            rem_w = max(0.0, tok_total_w - w_done)
-            if done_count < eff_min or w_done < rem_w:
-                cold_to_run.append((e_int, k_pos, rw, False))
-                w_done += rw
-                done_count += 1
-                self.decode_cold_woken_split += 1
-                continue
-
-            if in_entry_cone:
-                cold_to_run.append((e_int, k_pos, rw, True))
-                w_done += rw
-                done_count += 1
-                self.decode_direct_unclosed += 1
-                continue
-
-            if self.rest_tol <= 0.0:
-                cold_to_run.append((e_int, k_pos, rw, False))
-                w_done += rw
-                done_count += 1
-                self.decode_cold_woken_split += 1
-                continue
-
-            mean_w = w_done / max(1, done_count)
-            est_next_delta = max(last_delta_norm, 0.5 * prev_delta_norm) * (rw / max(mean_w, 1e-6))
-            scale_ref = max(line_norm, est_next_delta, 1e-6)
-            bal = eval_mirror_equality_step(
-                (line_norm / scale_ref, w_done / tok_total_w),
-                (max(1e-6, last_delta_norm / scale_ref), mean_w / tok_total_w),
-                (max(1e-6, est_next_delta / scale_ref), rw / tok_total_w),
-                ((line_norm + est_next_delta) / scale_ref, min(1.0, (w_done + rw) / tok_total_w)),
-            )
-            rel_tail_impact = est_next_delta / (line_norm + 1e-6)
-            # Rest ONLY when BOTH canonical L4 mirror converged (EQUAL) AND explicit caller error bound < rest_tol
-            if bal.state == "EQUAL" and rel_tail_impact < self.rest_tol:
-                c.cold_experts_rested += 1
-                c.cold_disk_reads_avoided += 1
-                self.decode_cold_rested_equal += 1
-                continue
-
-            cold_to_run.append((e_int, k_pos, rw, False))
-            w_done += rw
-            done_count += 1
-            self.decode_cold_woken_split += 1
+        # Remaining actual router demands remain open until computed. A norm
+        # from another expert is a forecast, not an upper bound on this expert.
+        # Only actual zero router weights (filtered above) can remove demand.
+        cold_to_run = [(eid,kpos,rw,in_entry_cone) for eid,kpos,rw in cold_queue]
+        self.decode_norm_syncs_avoided += 1
+        self.decode_cold_woken_split += len(cold_to_run)
+        self.decode_direct_unclosed += len(cold_to_run) if in_entry_cone else 0
 
         # 5. Execute woken cold experts directly through M2 MirrorRegionBreathingPool (NO conveyor!)
         #    Recurring entry-cone experts (`L0..L3`) stay warm in M2 (`HOLD_WARM_REGION -> PIN_REUSE`)!
@@ -3639,7 +3412,7 @@ class MirrorIsolatedMoEOverlayV4:
                 if extra_eids:
                     reg_key = ("decode", li, tuple(extra_eids))
                     tw0 = time.perf_counter()
-                    fut = self._io_pool.submit(self._fetch_raw_region_async, li, extra_eids, self._next_io_stream())
+                    fut = self._submit_io(self._fetch_raw_region_async, li, extra_eids, self._next_io_stream())
                     raw_map_in, gpu_b, ready_ev, x_io_ms = fut.result()
                     wait_ms += (time.perf_counter() - tw0) * 1000.0
                     io_ms += x_io_ms
@@ -3681,7 +3454,9 @@ class MirrorIsolatedMoEOverlayV4:
                     )
                     if eb <= self.region_pool.max_pool_bytes // 4 and self.load_dispatcher.can_admit_bytes(eb, margin_bytes=256 * 1024**2):
                         ckey = ("cone_bf16", li, e_int)
-                        self.region_pool.admit_region(ckey, (gu_raw, dn_raw), gpu_bytes=eb, recurring_hint=True)
+                        g_pin = gu_raw.detach().clone() if gu_raw._base is not None else gu_raw
+                        d_pin = dn_raw.detach().clone() if dn_raw._base is not None else dn_raw
+                        self.region_pool.admit_region(ckey, (g_pin, d_pin), gpu_bytes=eb, recurring_hint=True)
                         self.region_pool.finish_region(ckey, keep_if_reusable=True)
                 elif (not is_unclosed) and (key in self._decode_seen_cold):
                     self._submit_bg_crystal(
@@ -3726,15 +3501,16 @@ class MirrorIsolatedMoEOverlayV4:
             # Linear CPU->GPU Raw Byte Injector replaces legacy narrow M4 Q1-carve warmup:
             # CPU streams wide raw quantized byte corridors ahead of GPU without computing/carving!
             self._pump_raw_injector(li, _is_resident)
-        elif plan.eids_to_warm and self._warm_future is None:
+        elif plan.eids_to_warm and self._warm_future is None and self._io_pool is not None and not self._closed:
             self._warm_target_layer = int(plan.target_layer)
             self._warm_eids = tuple(plan.eids_to_warm)
-            self._warm_future = self._io_pool.submit(
+            self._warm_future = self._submit_io(
                 self._fetch_post_prefill_warm_async,
                 int(plan.target_layer),
                 list(plan.eids_to_warm),
                 self._next_io_stream(),
             )
+            self.post_prefill_warmup_scale.record_submission(plan.eids_to_warm)
 
         self.last_trace = {
             "layer": li,
@@ -3747,16 +3523,31 @@ class MirrorIsolatedMoEOverlayV4:
             "m4_state": plan.mirror_state,
             "imprint_cached": len(c._lru),
         }
+        if self.relay is not None:
+            with self._relay_lock:
+                self._raw_window.pop(li, None)
+                self.relay.release_active_A()
         return line_spine.to(hidden_states.dtype)
 
     def stats(self) -> Dict[str, Any]:
         c = self.cache
         depth_hist: Dict[int, int] = defaultdict(int)
-        for gu_t, _dn_t, _b in c._lru.values():
+        with self._cache_lock:
+            lru_vals = list(c._lru.values())
+        for gu_t, _dn_t, _b in lru_vals:
             depth_hist[int(gu_t["packed_lo"].shape[0])] += 1
         return {
-            "version": "v4_conveyor_free_isolated_mirror",
-            "conveyor_removed": True,
+            "version": "v4_prefill_expert_relay" if self.relay is not None else "v4_conveyor_free_isolated_mirror",
+            "conveyor_removed": self.relay is None,
+            "host_commit_available_bytes": self.last_host_commit_bytes,
+            "commit_cache_trims": self.commit_cache_trims,
+            "commit_host_admissions_declined": self.commit_host_admissions_declined,
+            "effective_expert_cache_bytes": c.max_cache_bytes,
+            **({"relay": ({k: v for k, v in self.relay.stats().items() if k != "role_history"}
+                      | {"wait_seconds": self.relay_wait_seconds,
+                         "preparation_failures": self.relay_preparation_failures,
+                         "last_error": self.relay_last_error,
+                         "source": "post_prefill_map_raw_bytes"})} if self.relay is not None else {}),
             "graphify_removed": True,
             "cross_scale_coupling": False,
             "vram_depth_histogram": {str(k): v for k, v in sorted(depth_hist.items())},
@@ -3816,6 +3607,7 @@ class MirrorIsolatedMoEOverlayV4:
         }
 
     def close(self) -> None:
+        self._closed = True
         self._clear_raw_injector()
         if self._raw_injector_pool is not None:
             self._raw_injector_pool.shutdown(wait=True, cancel_futures=True)

@@ -48,6 +48,98 @@ def _cfg_num_layers(cfg: Any) -> int:
     raise AttributeError(f"{type(cfg).__name__} has no layer count attribute")
 
 
+def _resolve_native_transformers_config(cfg: Any) -> Any:
+    """Rebuild an `fla.*` config into its native `transformers.models.<arch>.configuration_<arch>` class."""
+    import importlib
+
+    if cfg is None or not getattr(type(cfg), "__module__", "").startswith("fla."):
+        return cfg
+    model_type = str(getattr(cfg, "model_type", "") or "").strip()
+    if not model_type:
+        return cfg
+    cls_name = None
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+        cls_name = CONFIG_MAPPING_NAMES.get(model_type)
+    except Exception:
+        cls_name = None
+    mod_stem = model_type.replace("-", "_")
+    stems = [mod_stem]
+    if mod_stem.endswith("_text"):
+        stems.append(mod_stem.removesuffix("_text"))
+    native_cfg_cls = None
+    for stem in stems:
+        try:
+            mod = importlib.import_module(f"transformers.models.{stem}.configuration_{stem}")
+        except Exception:
+            continue
+        if cls_name and hasattr(mod, cls_name):
+            cand = getattr(mod, cls_name)
+            if isinstance(cand, type) and not getattr(cand, "__module__", "").startswith("fla."):
+                native_cfg_cls = cand
+                break
+        for attr_name in dir(mod):
+            if attr_name.endswith("Config") and attr_name not in ("PreTrainedConfig", "PretrainedConfig"):
+                cand = getattr(mod, attr_name)
+                if (
+                    isinstance(cand, type)
+                    and getattr(cand, "__module__", "") == mod.__name__
+                    and not getattr(cand, "__module__", "").startswith("fla.")
+                ):
+                    native_cfg_cls = cand
+                    break
+        if native_cfg_cls is not None:
+            break
+    if native_cfg_cls is None:
+        return cfg
+    try:
+        d = dict(cfg.to_dict()) if hasattr(cfg, "to_dict") else {}
+        d.pop("architectures", None)
+        for k in list(d):
+            prop = getattr(native_cfg_cls, k, None)
+            if isinstance(prop, property) and prop.fset is None:
+                d.pop(k, None)
+        return native_cfg_cls(**d)
+    except Exception:
+        return cfg
+
+
+def _resolve_native_transformers_causal_lm_cls(cfg: Any) -> Any:
+    """Resolve native `transformers.models.<arch>.modeling_<arch>` CausalLM class, bypassing `fla.*`."""
+    import importlib
+
+    model_type = str(getattr(cfg, "model_type", "") or "").strip()
+    if not model_type:
+        return None
+    cls_name = None
+    try:
+        from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+
+        cls_name = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.get(model_type)
+    except Exception:
+        cls_name = None
+    mod_stem = model_type.replace("-", "_")
+    stems = [mod_stem]
+    if mod_stem.endswith("_text"):
+        stems.append(mod_stem.removesuffix("_text"))
+    for stem in stems:
+        try:
+            mod = importlib.import_module(f"transformers.models.{stem}.modeling_{stem}")
+        except Exception:
+            continue
+        if cls_name and hasattr(mod, cls_name):
+            cls = getattr(mod, cls_name)
+            if isinstance(cls, type) and not getattr(cls, "__module__", "").startswith("fla."):
+                return cls
+        for attr_name in dir(mod):
+            if attr_name.endswith("ForCausalLM"):
+                cls = getattr(mod, attr_name)
+                if isinstance(cls, type) and not getattr(cls, "__module__", "").startswith("fla."):
+                    return cls
+    return None
+
+
 _NORM_WEIGHT_CANDIDATES: Tuple[str, ...] = (
     "model.norm.weight",
     "model.language_model.norm.weight",
@@ -95,6 +187,13 @@ def _fail_runtime_on_error(forward):
     def wrapped(self, *args, **kwargs):
         try:
             return forward(self, *args, **kwargs)
+        except torch.cuda.OutOfMemoryError:
+            # Recoverable transient OOM (e.g. long KV request): clear allocator cache and keep server runtime alive!
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            raise
         except BaseException as exc:
             if not getattr(exc, "_is_cooperative_cancel", False):
                 # Initial embedding / ring preparation can already own resources,
@@ -162,6 +261,7 @@ class QuintessentiaModel:
         puzzle_overlay: bool = False,
         puzzle_slice_ratio: float = 0.35,
         puzzle_slot_budget_bytes: Optional[int] = None,
+        defer_q1_cube_head: bool = False,
     ):
         if pipeline_mode not in ("sequential", "double_buffer", "triple_ring", "triple_ring_prefetch"):
             raise ValueError("Unsupported pipeline mode")
@@ -224,6 +324,8 @@ class QuintessentiaModel:
         self._step_cancel_check = None
         self.sub_layer_cubes = bool(sub_layer_cubes)
         self.streamed_lm_head = bool(streamed_lm_head)
+        self.defer_q1_cube_head = bool(defer_q1_cube_head)
+        self._deferred_q1_cube_head = False
         self.q1_slot_budget_bytes = int(q1_slot_budget_bytes) if q1_slot_budget_bytes is not None else None
         self.q1_arena = None
         self.survivor_tracker = None
@@ -280,6 +382,22 @@ class QuintessentiaModel:
         # Discover module-call projections before sizing the packed streaming slots.
         with init_empty_weights():
             self.model = AutoModelForCausalLM.from_config(self.config, dtype=self.dtype)
+            if self.device.type == "cpu" and (
+                type(self.model).__module__.startswith("fla.")
+                or type(self.config).__module__.startswith("fla.")
+            ):
+                self.config = _resolve_native_transformers_config(self.config)
+                native_cls = _resolve_native_transformers_causal_lm_cls(self.config)
+                if native_cls is not None:
+                    try:
+                        self.model = native_cls._from_config(self.config, dtype=self.dtype)
+                    except TypeError:
+                        try:
+                            self.model = native_cls._from_config(self.config, torch_dtype=self.dtype)
+                        except TypeError:
+                            self.model = native_cls(self.config).to(dtype=self.dtype)
+                elif hasattr(self.model, "config"):
+                    self.model.config = self.config
         self.model.eval()
         quantized_projections = None
         if self.quant_bits:
@@ -328,6 +446,10 @@ class QuintessentiaModel:
                 patch_norms=True,
                 patch_zero_centered_norm=not self.is_q4,
             )
+        elif self.device.type == "cpu":
+            from src.quintessentia_deltanet_nvrtc import install_cpu_safe_kernel_guards
+
+            install_cpu_safe_kernel_guards(self.model)
         try:
             sig_params = inspect.signature(self.model.forward).parameters
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
@@ -634,6 +756,13 @@ class QuintessentiaModel:
         # LM Head на GPU (lm_head, embed_out, head, output_projection)
         lm_w_path = next((c for c in _LM_HEAD_WEIGHT_CANDIDATES if c in model_param_names), "lm_head.weight")
         defer_head_q1 = bool((self.streamed_lm_head or (self.quant_bits == 1 and not self.fast_qwen)) and self.progressive is None)
+        if self.defer_q1_cube_head and self.progressive is None and "lm_head.weight" in self.weight_manager.globals:
+            shape = self.weight_manager.globals.get_tensor_slice("lm_head.weight").get_shape()
+            supported = any(isinstance(getattr(self.model,name,None),torch.nn.Linear)
+                            for name in ("lm_head","embed_out","head","output_projection"))
+            self._deferred_q1_cube_head = bool(supported and len(shape)==2 and shape[1]%64==0
+                                               and shape[0]*shape[1]*2>=256*1024**2)
+            defer_head_q1 = defer_head_q1 or self._deferred_q1_cube_head
         if "lm_head.weight" in self.weight_manager.globals and not defer_head_q1:
             out_emb = (
                 self.model.get_output_embeddings()
@@ -655,6 +784,8 @@ class QuintessentiaModel:
 
         # Дополнительные глобальные параметры (transformer.wpe, embed_positions, word_embeddings_layernorm и др.)
         for extra_k in list(self.weight_manager.globals.keys()):
+            if defer_head_q1 and extra_k in ("lm_head.weight","lm_head.bias"):
+                continue
             if extra_k == "model.embed_tokens.weight":
                 continue
             if self.lazy_embed_lookup and extra_k == "model.embed_tokens_per_layer.weight":
@@ -1210,6 +1341,14 @@ class QuintessentiaModel:
                       return_all_logits: bool = False) -> Tuple[torch.Tensor, Any]:
         if self._failed or self.model is None:
             raise RuntimeError("Model is closed or failed; create a new runtime")
+        if (past_key_values is None and self.device.type == 'cpu'
+                and getattr(self, '_cache_kwarg', 'past_key_values') == 'past_key_values'):
+            from quintessentia_cli.host_memory_pool import active_pool
+            if active_pool() is not None:
+                from quintessentia_cli.kv_offload import make_pooled_cpu_kv_cache
+                past_key_values = make_pooled_cpu_kv_cache(self.config, step_tokens.shape[-1]+256)
+                if prefill is None:
+                    prefill = True
         if self.progressive is not None and not self.progressive.complete:
             return self.progressive.forward(step_tokens, past_key_values, prefetch_next,
                                             cache_position, prefill, prefill_end, return_all_logits)
@@ -1243,6 +1382,7 @@ class QuintessentiaModel:
             if ple_inputs is not None:
                 extra["per_layer_inputs"] = ple_inputs
             cache_kw = getattr(self, "_cache_kwarg", "past_key_values")
+            initial_cache_missing = past_key_values is None
             if cache_kw == "cache" and past_key_values is None and getattr(self, "_supports_use_cache", True):
                 inner_m = getattr(self.model, "model", None)
                 if inner_m is not None and callable(getattr(inner_m, "_setup_cache", None)):
@@ -1263,7 +1403,7 @@ class QuintessentiaModel:
             if getattr(self, "_supports_logits_to_keep", False):
                 extra["logits_to_keep"] = 0 if return_all_logits else 1
             tracker = getattr(self, "survivor_tracker", None)
-            is_prefill_step = (past_key_values is None or step_tokens.shape[-1] > 1) if prefill is None else bool(prefill)
+            is_prefill_step = (initial_cache_missing or step_tokens.shape[-1] > 1) if prefill is None else bool(prefill)
             is_last_chunk = is_prefill_step and bool(prefill_end)
             is_aux = bool(getattr(self, "_auxiliary_depth", 0)
                           or (warmup is not None and getattr(warmup, "_auxiliary_depth", 0))
@@ -1281,6 +1421,12 @@ class QuintessentiaModel:
                     tracker.end_prefill_chunk()
                     if is_last_chunk and not is_aux:
                         tracker.sync_draft_vocab()
+        except torch.cuda.OutOfMemoryError:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            raise
         except BaseException as exc:
             if not getattr(exc, "_is_cooperative_cancel", False):
                 self._failed = True

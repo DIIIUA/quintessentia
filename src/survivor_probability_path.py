@@ -108,6 +108,9 @@ class SurvivorProbabilityTracker:
         self.route_revisions = 0
         self.skipped_meta = 0
         self.anchor_applications = 0
+        self.anchor_evidence_updates = 0
+        self.probability_path_evidence = None
+        self.deferred_candidate_ids = None
         self.draft_vocab_syncs = 0
         self.probability_bus: Any = None
 
@@ -319,80 +322,18 @@ class SurvivorProbabilityTracker:
         lp_max = lp_stack.max(dim=0).values
 
         if self.mirror_mode:
-            # Pure-math M6 MirrorProbabilityPath (ZERO 0.65/0.35 heuristics, ZERO -12.0 cutoff!):
-            #   Delta_c = L_c - L_{c-1}
-            #   S_prob  = 0.5*(L_{-2} + L_{-1}) + 0.5*(mean(Delta_{:-1}) + Delta_{-1})
-            #   tau_spl = |Delta_{-1} - mean(Delta_{:-1})| / (|Delta_{-1}| + |mean(Delta_{:-1})| + eps) * I[Delta_{-1} > 0]
-            #   floor   = max(L_{-1}) - 2 * max(H(p_{-1}), 1.0)
-            c_cnt = int(lp_stack.shape[0])
-            if c_cnt >= 3:
-                deltas = lp_stack[1:] - lp_stack[:-1]
-                d_last = deltas[-1]
-                d_prev = deltas[:-1].mean(dim=0)
-                s_prob = 0.5 * (lp_stack[-2] + lp_last) + 0.5 * (d_prev + d_last)
-                tau_split = (
-                    (d_last - d_prev).abs() / (d_last.abs() + d_prev.abs() + 1e-8)
-                ) * (d_last > 0.0).to(lp_last.dtype)
-            elif c_cnt == 2:
-                d_last = lp_last - lp_stack[0]
-                s_prob = 0.5 * (lp_stack[0] + lp_last) + 0.5 * d_last
-                tau_split = (
-                    d_last.abs() / (lp_stack[0].abs() + lp_last.abs() + 1e-8)
-                ) * (d_last > 0.0).to(lp_last.dtype)
-            else:
-                d_last = torch.zeros_like(lp_last)
-                s_prob = lp_last
-                tau_split = torch.zeros_like(lp_last)
-
-            p_last = lp_last.exp()
-            entropy = float((-(p_last * lp_last).sum()).clamp_min(1.0).item())
-            peak_lp = float(lp_last.max().item())
-            dyn_floor = peak_lp - 2.0 * entropy
-
-            # 8-pair probability-path balance (M6): I = survivor concentration, Q = late surge, S = entropy
-            from src.rssf_dynamic_operators import is_rssf_balance_enabled, observe_probability_path_balance
-
-            base_alive = lp_max >= dyn_floor
-            split_tau_thresh = 0.5
-            if is_rssf_balance_enabled():
-                max_ent = max(1.0, math.log(max(2, int(cand.numel()))))
-                top_k_m = min(8, int(p_last.numel()))
-                top_mass = float(p_last.topk(top_k_m).values.sum().item()) if top_k_m > 0 else 0.0
-                late_surge = float(d_last.clamp_min(0.0).max().item()) / max(1.0, entropy)
-                ckpt_agree = (
-                    float(
-                        F.cosine_similarity(
-                            lp_stack[0].unsqueeze(0), lp_last.unsqueeze(0), dim=-1
-                        ).clamp(0.0, 1.0).item()
-                    )
-                    if c_cnt >= 2
-                    else 1.0
-                )
-                alive_frac = float(base_alive.float().mean().item())
-                rssf_m6 = observe_probability_path_balance(
-                    top_mass=top_mass,
-                    entropy=entropy,
-                    max_entropy=max_ent,
-                    late_surge=late_surge,
-                    checkpoint_agreement=ckpt_agree,
-                    alive_frac=alive_frac,
-                )
-                self._last_rssf_balance = rssf_m6
-                if rssf_m6.regime == "SCALE_BREAK":
-                    self.rssf_scale_breaks += 1
-                    # Strong late probability surge under high entropy: widen split protection gently
-                    split_tau_thresh = 0.35
-                    dyn_floor = peak_lp - 2.25 * entropy
-                    base_alive = lp_max >= dyn_floor
-            else:
-                self._last_rssf_balance = None
-
-            self.last_entropy_floor = round(dyn_floor, 4)
-
-            split_rising = (tau_split > split_tau_thresh) & (d_last > 0.0)
-            self.split_protected_count = int((split_rising & (~base_alive)).sum().item())
-            alive = base_alive | split_rising
-            score = s_prob + 0.5 * tau_split * d_last.clamp_min(0.0)
+            # The complete observed path survives. A small early log-probability
+            # is not proof of a permanently dead branch. Budget limits select
+            # proposal candidates only, never rewrite the main distribution.
+            self.probability_path_evidence = {
+                "candidate_ids": cand.detach().clone(),
+                "checkpoint_log_probs": lp_stack.detach().clone(),
+            }
+            alive = torch.ones_like(lp_last,dtype=torch.bool)
+            score = lp_last
+            self.last_entropy_floor = None
+            self.split_protected_count = int((lp_last > lp_stack[0]).sum().item())
+            self._last_rssf_balance = None
         else:
             lp_mean = lp_stack.mean(dim=0)
             score = 0.65 * lp_last + 0.35 * lp_mean
@@ -412,7 +353,11 @@ class SurvivorProbabilityTracker:
         prune_idx = (~keep_mask).nonzero(as_tuple=False).reshape(-1)
 
         self.survivor_ids = cand[keep_idx].detach().clone()
-        self.early_pruned_ids = cand[prune_idx].detach().clone()
+        if self.mirror_mode:
+            self.deferred_candidate_ids = cand[prune_idx].detach().clone()
+            self.early_pruned_ids = cand[:0].detach().clone()
+        else:
+            self.early_pruned_ids = cand[prune_idx].detach().clone()
         centered = lp_last[keep_idx] - lp_last[keep_idx].mean()
         self.survivor_log_prior = centered.clamp(-self.max_log_odds_shift, self.max_log_odds_shift).detach().clone()
         self.updates += 1
@@ -449,6 +394,18 @@ class SurvivorProbabilityTracker:
             self._dirty = False
         if self.survivor_ids is None or self.survivor_log_prior is None:
             return
+        if self.mirror_mode:
+            evidence = self.probability_path_evidence
+            if evidence is not None:
+                # Pass physical evidence, not another scale's Strategy or an
+                # instruction to bias the verified distribution.
+                anchor.probability_path_evidence = {key:value.detach().clone() for key,value in evidence.items()}
+                if getattr(anchor, "initial_probability_path_evidence", None) is None:
+                    anchor.initial_probability_path_evidence = {
+                        key:value.detach().clone() for key,value in evidence.items()
+                    }
+                self.anchor_evidence_updates += 1
+            return
         buf = getattr(anchor, "phi_buf", None)
         if not isinstance(buf, torch.Tensor) or buf.numel() == 0:
             return
@@ -467,6 +424,8 @@ class SurvivorProbabilityTracker:
         self.anchor_applications += 1
 
     def reset(self) -> None:
+        self.probability_path_evidence = None
+        self.deferred_candidate_ids = None
         self._active_capture = False
         self._capture_next_final = False
         self._dirty = False
@@ -485,6 +444,9 @@ class SurvivorProbabilityTracker:
         return {
             "checkpoints": list(self.checkpoints),
             "mirror_mode": self.mirror_mode,
+            "anchor_evidence_updates": self.anchor_evidence_updates,
+            "evidence_only": self.mirror_mode,
+            "deferred_candidates": int(self.deferred_candidate_ids.numel()) if self.deferred_candidate_ids is not None else 0,
             "survivors": int(self.survivor_ids.numel()) if self.survivor_ids is not None else 0,
             "early_pruned": int(self.early_pruned_ids.numel()) if self.early_pruned_ids is not None else 0,
             "split_protected": self.split_protected_count,

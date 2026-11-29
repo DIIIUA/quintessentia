@@ -160,7 +160,9 @@ def test_explicit_cpu_choice_never_starts_gpu_and_doctor_accepts_it(tmp_path, mo
     def no_pin(*args, **kwargs):
         raise AssertionError("CPU session tried to allocate CUDA-pinned memory")
     monkeypatch.setattr(torch.Tensor, "pin_memory", no_pin)
-    with QuintessentiaUnifiedEngine(tmp_path, device="cpu", progressive_start=False, verbose=False) as u:
+    with QuintessentiaUnifiedEngine(
+        tmp_path, device="cpu", progressive_start=False, verbose=False, token_ledger_dir=tmp_path / "sessions"
+    ) as u:
         assert u.engine.progressive.worker is None
         assert u.status_snapshot()["progressive_execution"]["gpu_state"] == "disabled"
         assert list(u.stream_chat([{"role": "user", "content": "Hi"}],
@@ -202,7 +204,9 @@ def test_cpu_prefill_map_and_original_probabilities_survive_decode(tmp_path, mon
     from quintessentia_cli.unified_runtime import QuintessentiaUnifiedEngine
     make_model(tmp_path, "granitemoe")
     forbid_cuda(monkeypatch)
-    with QuintessentiaUnifiedEngine(tmp_path, weight_format=f"q{bits}", device="cpu", verbose=False) as u:
+    with QuintessentiaUnifiedEngine(
+        tmp_path, weight_format=f"q{bits}", device="cpu", verbose=False, token_ledger_dir=tmp_path / "sessions"
+    ) as u:
         pending = u.enable_unified_memory(region_experts=2, host_cache_bytes=2**20)
         anchor = InitialProbabilityAnchor()
         logits, past = u.engine._forward_step(torch.tensor([[3, 7, 4]]), prefill=True)

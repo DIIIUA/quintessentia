@@ -293,3 +293,66 @@ def test_second_server_cannot_shadow_the_loaded_model(server, tmp_path):
     try:
         with pytest.raises(OSError):second.start_background()
     finally:second.stop()
+
+
+def test_lan_auth_protects_api_info_redacts_health_and_single_snapshot(server):
+    class _CountingEngine(FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.snaps = 0
+
+        def status_snapshot(self):
+            self.snaps += 1
+            return super().status_snapshot()
+
+    srv, eng = server(engine=_CountingEngine(), api_key="sekret", require_auth=True)
+    eng.snaps = 0  # reset after start_background() if any
+
+    st_unauth, _ = _get(srv.http_port, "/api/info")
+    assert st_unauth == 401
+    assert eng.snaps == 0
+
+    st_health_unauth, body_h = _get(srv.http_port, "/health")
+    assert st_health_unauth == 200
+    assert body_h == {"status": "ok", "service": "quintessentia", "auth_required": True}
+    assert eng.snaps == 0
+
+    st_ok, body_info = _get(srv.http_port, "/api/info", headers={"Authorization": "Bearer sekret"})
+    assert st_ok == 200 and body_info["model_id"] == "fake-model"
+    assert eng.snaps == 1
+
+    st_h_ok, body_h_ok = _get(srv.http_port, "/health", headers={"Authorization": "Bearer sekret"})
+    assert st_h_ok == 200 and body_h_ok["status"] == "ok" and "engine" in body_h_ok
+    assert eng.snaps == 2
+
+
+def test_lan_reset_499_sampling_validation_and_stop_closes_logs(server):
+    eng = FakeEngine()
+    def _cancel_reset():
+        raise GenerationCancelled("reset", "preempted")
+    eng.reset_session = _cancel_reset
+    srv, _ = server(engine=eng)
+
+    st_r, body_r = _post(srv.http_port, "/api/reset")
+    assert st_r == 499 and json.loads(body_r) == {"ok": False, "cancelled": True}
+
+    base_msg = [{"role": "user", "content": "hi"}]
+    for bad_kw in (
+        {"temperature": True},
+        {"temperature": -0.1},
+        {"temperature": "nan"},
+        {"top_p": 0.0},
+        {"top_p": 1.5},
+        {"repetition_penalty": 0.9},
+        {"presence_penalty": -1.0},
+        {"top_k": True},
+        {"top_k": 1.5},
+        {"top_k": -1},
+        {"seed": False},
+    ):
+        st_bad, err_raw = _post(srv.http_port, "/v1/chat/completions", body={"messages": base_msg, **bad_kw})
+        assert st_bad == 400 and "error" in json.loads(err_raw)
+
+    assert len(srv.log.handlers) > 0
+    srv.stop()
+    assert len(srv.log.handlers) == 0

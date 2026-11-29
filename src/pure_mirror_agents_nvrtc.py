@@ -2431,6 +2431,36 @@ extern "C" __global__ void pure_mirror_sinkhorn_apply_bf16(
         dst[c] = pm_bf16_to_f32(wr[c]) * inv_r * inv_c;
     }
 }
+
+// Retain each of the original column kernel's eight FMA chains across tiles.
+// Tile boundaries are multiples of eight; no partial sums are regrouped.
+extern "C" __global__ void pure_mirror_sinkhorn_col_accum_bf16(
+    const unsigned short* __restrict__ w_bf16,
+    const float* __restrict__ dr, const float* __restrict__ dc,
+    float* __restrict__ chains, int N, int K
+) {
+    int col = blockIdx.x * 32 + threadIdx.x;
+    int ty = threadIdx.y;
+    if (col >= K) return;
+    float acc = chains[(long long)ty * K + col];
+    float dc_v = dc[col];
+    for (int r = ty; r < N; r += 8) {
+        float v = pm_bf16_to_f32(w_bf16[(long long)r * K + col]) / (dr[r] * dc_v);
+        acc = fmaf(v, v, acc);
+    }
+    chains[(long long)ty * K + col] = acc;
+}
+
+extern "C" __global__ void pure_mirror_sinkhorn_col_finish(
+    const float* __restrict__ chains, float* __restrict__ dc, int N, int K
+) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K) return;
+    float tot = chains[col] + chains[K+col] + chains[2*K+col] + chains[3*K+col]
+              + chains[4*K+col] + chains[5*K+col] + chains[6*K+col] + chains[7*K+col];
+    float rms = sqrtf(tot / (float)N + 1e-12f);
+    dc[col] = fmaxf(dc[col] * rms, 1e-6f);
+}
 """
 
 _PM_LOCK = threading.Lock()
@@ -2460,6 +2490,8 @@ _PM_KERNELS = (
     b"pure_mirror_carve_q1_ballot_f32",
     b"pure_mirror_sinkhorn_row_bf16",
     b"pure_mirror_sinkhorn_col_bf16",
+    b"pure_mirror_sinkhorn_col_accum_bf16",
+    b"pure_mirror_sinkhorn_col_finish",
     b"pure_mirror_sinkhorn_apply_bf16",
 )
 
@@ -3145,6 +3177,45 @@ def launch_pure_mirror_carve_q1_ballot(
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(pure_mirror_carve_q1_ballot_f32) failed: {rc}")
     return pk, qs, qz, y_zero, delta_y
+
+
+@torch.no_grad()
+def launch_pure_mirror_sinkhorn_l2_rows(shape, read_rows, device, *, iters=3, chunk_rows=2048):
+    """The same L2 equilibration, with bounded weight tiles and unchanged FMA chains."""
+    N,K=map(int,shape)
+    if N<=0 or K<=0 or chunk_rows<8 or chunk_rows%8:
+        raise ValueError('Sinkhorn row tiles must be positive multiples of eight')
+    dev=torch.device(device)
+    if dev.type!='cuda':raise ValueError('Streamed mirror equilibration requires CUDA')
+    dr=torch.ones(N,dtype=torch.float32,device=dev)
+    dc=torch.ones(K,dtype=torch.float32,device=dev)
+    chains=torch.empty((8,K),dtype=torch.float32,device=dev)
+    driver,fns=get_pure_mirror_kernels(dev)
+    stream=ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+    def launch(name,grid,block,tensors,rows):
+        values=[ctypes.c_void_p(t.data_ptr()) for t in tensors]+[ctypes.c_int(rows),ctypes.c_int(K)]
+        args=(ctypes.c_void_p*len(values))(*(ctypes.addressof(v) for v in values))
+        rc=driver.cuLaunchKernel(fns[name],grid,1,1,*block,0,stream,args,None)
+        if rc:raise RuntimeError(f'cuLaunchKernel({name!r}) failed: {rc}')
+    for _ in range(max(1,int(iters))):
+        for start in range(0,N,chunk_rows):
+            end=min(start+chunk_rows,N)
+            tile=read_rows(start,end).to(device=dev,dtype=torch.bfloat16).contiguous()
+            launch(b'pure_mirror_sinkhorn_row_bf16',end-start,(256,1,1),
+                   (tile,dc,dr[start:end]),end-start)
+            del tile
+        chains.zero_()
+        for start in range(0,N,chunk_rows):
+            end=min(start+chunk_rows,N)
+            tile=read_rows(start,end).to(device=dev,dtype=torch.bfloat16).contiguous()
+            launch(b'pure_mirror_sinkhorn_col_accum_bf16',(K+31)//32,(32,8,1),
+                   (tile,dr[start:end],dc,chains),end-start)
+            del tile
+        launch(b'pure_mirror_sinkhorn_col_finish',(K+255)//256,(256,1,1),(chains,dc),N)
+    norm_c=dc.mean().clamp_min(1e-8)
+    dc=(dc/norm_c).clamp_min(1e-6)
+    dr=(dr*norm_c).clamp_min(1e-6)
+    return dr.to(torch.bfloat16),dc.to(torch.bfloat16)
 
 
 @torch.no_grad()

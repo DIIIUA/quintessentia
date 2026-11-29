@@ -13,8 +13,10 @@ exits automatically when its parent UI process closes.
 from __future__ import annotations
 
 import ctypes
+from collections import deque
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -25,6 +27,28 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+class TelemetryHistory:
+    """Aligned, timestamped measurements; no synthetic startup points or EMA."""
+    _keys = ('history_times', 'tok_history', 'gpu_history', 'vram_history', 'pcie_history')
+
+    def __init__(self, limit: int = 80):
+        self.samples = deque(maxlen=limit)
+
+    def clear(self):
+        self.samples.clear()
+
+    def append(self, timestamp, tokens, gpu, vram, pcie):
+        values = tuple(float(v) for v in (timestamp, tokens, gpu, vram, pcie))
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError('Non-finite HUD measurement')
+        if self.samples and values[0] == self.samples[-1][0]:
+            return
+        self.samples.append(values)
+
+    def as_payload(self):
+        return {key: [row[i] for row in self.samples] for i, key in enumerate(self._keys)}
 
 
 def _resolve_cache_dir() -> Path:
@@ -106,188 +130,13 @@ class _WinCpuTracker:
 # ---------------------------------------------------------------------------
 # Direct NVML reader (zero subprocess, ~0.05 ms per poll, outlier-filtered)
 # ---------------------------------------------------------------------------
-class _NvmlMemory(ctypes.Structure):
-    _fields_ = [
-        ("total", ctypes.c_ulonglong),
-        ("free", ctypes.c_ulonglong),
-        ("used", ctypes.c_ulonglong),
-    ]
-
-
-class _NvmlUtilization(ctypes.Structure):
-    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
-
-
-# Physical ceiling filter: PCIe 4.0 x16 max bidirectional is ~31.5 GB/s (~32000 MB/s).
-# NVML occasionally emits transient counter wrap spikes (>32000 MB/s) on P-state wakeups.
-_MAX_VALID_PCIE_MBS = 32000.0
-
-
-class DirectNVMLReader:
-    def __init__(self) -> None:
-        self._lib = None
-        self._handle = ctypes.c_void_p()
-        self.gpu_name = "CPU / No NVIDIA GPU"
-        self.power_cap_w = 0.0
-        self.ok = False
-        self._init()
-
-    def _init(self) -> None:
-        candidates = [
-            str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvml.dll"),
-            "nvml.dll",
-            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
-        ]
-        lib = None
-        for path in candidates:
-            try:
-                lib = ctypes.CDLL(path)
-                break
-            except OSError:
-                continue
-        if lib is None:
-            return
-        try:
-            if lib.nvmlInit_v2() != 0:
-                return
-            get_h = lib.nvmlDeviceGetHandleByIndex_v2
-            get_h.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
-            get_h.restype = ctypes.c_int
-            if get_h(0, ctypes.byref(self._handle)) != 0:
-                lib.nvmlShutdown()
-                return
-
-            lib.nvmlDeviceGetName.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
-            lib.nvmlDeviceGetName.restype = ctypes.c_int
-            lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
-            lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
-            lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
-            lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
-            lib.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
-            lib.nvmlDeviceGetTemperature.restype = ctypes.c_int
-            lib.nvmlDeviceGetPowerUsage.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-            lib.nvmlDeviceGetPowerUsage.restype = ctypes.c_int
-            lib.nvmlDeviceGetPowerManagementLimit.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-            lib.nvmlDeviceGetPowerManagementLimit.restype = ctypes.c_int
-            lib.nvmlDeviceGetClockInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
-            lib.nvmlDeviceGetClockInfo.restype = ctypes.c_int
-            try:
-                lib.nvmlDeviceGetFanSpeed.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-                lib.nvmlDeviceGetFanSpeed.restype = ctypes.c_int
-            except AttributeError:
-                pass
-            try:
-                lib.nvmlDeviceGetPcieThroughput.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
-                lib.nvmlDeviceGetPcieThroughput.restype = ctypes.c_int
-            except AttributeError:
-                pass
-
-            name_buf = ctypes.create_string_buffer(96)
-            if lib.nvmlDeviceGetName(self._handle, name_buf, 96) == 0:
-                raw = name_buf.value.decode("utf-8", errors="ignore").strip()
-                self.gpu_name = raw.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
-
-            lim = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetPowerManagementLimit(self._handle, ctypes.byref(lim)) == 0 and lim.value > 0:
-                self.power_cap_w = round(lim.value / 1000.0, 1)
-
-            self._lib = lib
-            self.ok = True
-        except Exception:
-            try:
-                lib.nvmlShutdown()
-            except Exception:
-                pass
-            self._lib = None
-            self.ok = False
-
-    def poll(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {
-            "name": self.gpu_name,
-            "vram_used_mib": 0.0,
-            "vram_free_mib": 0.0,
-            "vram_total_mib": 0.0,
-            "power_w": 0.0,
-            "power_cap_w": self.power_cap_w,
-            "temp_c": 0.0,
-            "util_pct": 0.0,
-            "mem_util_pct": 0.0,
-            "clock_mhz": 0.0,
-            "mem_clock_mhz": 0.0,
-            "fan_pct": 0,
-            "pcie_tx_mbs": 0.0,
-            "pcie_rx_mbs": 0.0,
-            "pcie_total_mbs": 0.0,
-            "nvml_direct": self.ok,
-        }
-        if not self.ok or self._lib is None:
-            return out
-
-        lib = self._lib
-        h = self._handle
-
-        mem = _NvmlMemory()
-        if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem)) == 0:
-            out["vram_used_mib"] = round(mem.used / (1024**2), 1)
-            out["vram_free_mib"] = round(mem.free / (1024**2), 1)
-            out["vram_total_mib"] = round(mem.total / (1024**2), 1)
-
-        util = _NvmlUtilization()
-        if lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(util)) == 0:
-            out["util_pct"] = float(util.gpu)
-            out["mem_util_pct"] = float(util.memory)
-
-        temp = ctypes.c_uint(0)
-        if lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(temp)) == 0:
-            out["temp_c"] = float(temp.value)
-
-        pwr = ctypes.c_uint(0)
-        if lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(pwr)) == 0:
-            out["power_w"] = round(pwr.value / 1000.0, 1)
-
-        gclk = ctypes.c_uint(0)
-        if lib.nvmlDeviceGetClockInfo(h, 0, ctypes.byref(gclk)) == 0:
-            out["clock_mhz"] = float(gclk.value)
-
-        mclk = ctypes.c_uint(0)
-        if lib.nvmlDeviceGetClockInfo(h, 2, ctypes.byref(mclk)) == 0:
-            out["mem_clock_mhz"] = float(mclk.value)
-
-        try:
-            fan = ctypes.c_uint(0)
-            if lib.nvmlDeviceGetFanSpeed(h, ctypes.byref(fan)) == 0:
-                out["fan_pct"] = int(fan.value)
-        except Exception:
-            pass
-
-        try:
-            tx = ctypes.c_uint(0)
-            rx = ctypes.c_uint(0)
-            tx_ok = lib.nvmlDeviceGetPcieThroughput(h, 0, ctypes.byref(tx)) == 0
-            rx_ok = lib.nvmlDeviceGetPcieThroughput(h, 1, ctypes.byref(rx)) == 0
-            tx_mbs = round(tx.value / 1024.0, 1) if tx_ok else 0.0
-            rx_mbs = round(rx.value / 1024.0, 1) if rx_ok else 0.0
-            # Drop physically impossible NVML counter wrap glitches
-            if tx_mbs < 0.0 or tx_mbs > _MAX_VALID_PCIE_MBS:
-                tx_mbs = 0.0
-            if rx_mbs < 0.0 or rx_mbs > _MAX_VALID_PCIE_MBS:
-                rx_mbs = 0.0
-            out["pcie_tx_mbs"] = tx_mbs
-            out["pcie_rx_mbs"] = rx_mbs
-            out["pcie_total_mbs"] = round(tx_mbs + rx_mbs, 1)
-        except Exception:
-            pass
-
-        return out
-
-    def close(self) -> None:
-        if self.ok and self._lib is not None:
-            try:
-                self._lib.nvmlShutdown()
-            except Exception:
-                pass
-            self._lib = None
-            self.ok = False
+if __package__:
+    from ..gpu_probe import DirectNVMLReader, _NvmlMemory, _NvmlUtilization, _MAX_VALID_PCIE_MBS
+else:
+    # The CLI also installs the standalone HUD bundle outside the package.
+    probe_dir = BASE_DIR if (BASE_DIR / "gpu_probe.py").is_file() else BASE_DIR.parent
+    sys.path.insert(0, str(probe_dir))
+    from gpu_probe import DirectNVMLReader, _NvmlMemory, _NvmlUtilization, _MAX_VALID_PCIE_MBS
 
 
 def poll_host_and_wsl(cpu_tracker: Optional[_WinCpuTracker] = None) -> Dict[str, Any]:
@@ -335,56 +184,57 @@ def poll_host_and_wsl(cpu_tracker: Optional[_WinCpuTracker] = None) -> Dict[str,
         except OSError:
             pass
 
-    try:
-        ntdll = ctypes.windll.ntdll
-        buf_size = 512 * 1024
-        ret_len = ctypes.c_ulong(0)
-        buf = None
-        for _ in range(5):
-            buf = (ctypes.c_ubyte * buf_size)()
-            status = ntdll.NtQuerySystemInformation(5, ctypes.byref(buf), buf_size, ctypes.byref(ret_len))
-            if status == 0:
-                break
-            if (status & 0xFFFFFFFF) == 0xC0000004:
-                buf_size = max(buf_size * 2, ret_len.value + 65536)
-            else:
-                buf = None
-                break
-        if buf is not None:
-            raw = memoryview(buf)
-            off = 0
-            while off + 200 <= len(raw):
-                next_off = int.from_bytes(raw[off : off + 4], "little")
-                img_len = int.from_bytes(raw[off + 56 : off + 58], "little")
-                img_ptr = int.from_bytes(raw[off + 64 : off + 72], "little")
-                if img_len > 0 and img_ptr:
-                    try:
-                        name = ctypes.wstring_at(img_ptr, img_len // 2).lower()
-                    except Exception:
-                        name = ""
-                    if name in ("vmmemwsl", "vmmemwsl.exe", "vmmem", "vmmem.exe"):
-                        info["wsl_running"] = True
-                        base_prio = int.from_bytes(raw[off + 72 : off + 76], "little", signed=True)
-                        ws_bytes = int.from_bytes(raw[off + 144 : off + 152], "little")
-                        info["wsl_ram_used_gib"] = round(ws_bytes / (1024**3), 2)
-                        if base_prio >= 24:
-                            info["wsl_priority"] = "Realtime"
-                        elif base_prio >= 13:
-                            info["wsl_priority"] = "High"
-                        elif base_prio >= 10:
-                            info["wsl_priority"] = "AboveNorm"
-                        elif base_prio >= 8:
-                            info["wsl_priority"] = "Normal"
-                        elif base_prio >= 6:
-                            info["wsl_priority"] = "BelowNorm"
-                        else:
-                            info["wsl_priority"] = "Idle"
-                        break
-                if next_off == 0:
+    if sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:
+        try:
+            ntdll = ctypes.windll.ntdll
+            buf_size = 512 * 1024
+            ret_len = ctypes.c_ulong(0)
+            buf = None
+            for _ in range(5):
+                buf = (ctypes.c_ubyte * buf_size)()
+                status = ntdll.NtQuerySystemInformation(5, ctypes.byref(buf), buf_size, ctypes.byref(ret_len))
+                if status == 0:
                     break
-                off += next_off
-    except Exception:
-        pass
+                if (status & 0xFFFFFFFF) == 0xC0000004:
+                    buf_size = max(buf_size * 2, ret_len.value + 65536)
+                else:
+                    buf = None
+                    break
+            if buf is not None:
+                raw = memoryview(buf)
+                off = 0
+                while off + 200 <= len(raw):
+                    next_off = int.from_bytes(raw[off : off + 4], "little")
+                    img_len = int.from_bytes(raw[off + 56 : off + 58], "little")
+                    img_ptr = int.from_bytes(raw[off + 64 : off + 72], "little")
+                    if img_len > 0 and img_ptr:
+                        try:
+                            name = ctypes.wstring_at(img_ptr, img_len // 2).lower()
+                        except Exception:
+                            name = ""
+                        if name in ("vmmemwsl", "vmmemwsl.exe", "vmmem", "vmmem.exe"):
+                            info["wsl_running"] = True
+                            base_prio = int.from_bytes(raw[off + 72 : off + 76], "little", signed=True)
+                            ws_bytes = int.from_bytes(raw[off + 144 : off + 152], "little")
+                            info["wsl_ram_used_gib"] = round(ws_bytes / (1024**3), 2)
+                            if base_prio >= 24:
+                                info["wsl_priority"] = "Realtime"
+                            elif base_prio >= 13:
+                                info["wsl_priority"] = "High"
+                            elif base_prio >= 10:
+                                info["wsl_priority"] = "AboveNorm"
+                            elif base_prio >= 8:
+                                info["wsl_priority"] = "Normal"
+                            elif base_prio >= 6:
+                                info["wsl_priority"] = "BelowNorm"
+                            else:
+                                info["wsl_priority"] = "Idle"
+                            break
+                    if next_off == 0:
+                        break
+                    off += next_off
+        except Exception:
+            pass
     return info
 
 
@@ -450,6 +300,15 @@ def read_live_telemetry(cfg: Dict[str, Any], *, wsl_running: bool = False) -> Di
     default_p = Path.home() / ".quintessentia" / "live_telemetry.json"
     if default_p not in candidates:
         candidates.append(default_p)
+    try:
+        port = urllib.parse.urlparse(str(cfg.get("lan_url") or "http://127.0.0.1:8787")).port or 8787
+        port_path = default_p.with_name(f"live_telemetry_{port}.json")
+        if port_path not in candidates:
+            candidates.append(port_path)
+        if port_path.is_file() and (not tf or Path(tf) == default_p):
+            candidates = [port_path]
+    except (ValueError, TypeError):
+        pass
     for extra in cfg.get("extra_telemetry_files") or []:
         p = Path(str(extra))
         if p not in candidates:
@@ -522,7 +381,8 @@ def read_live_telemetry(cfg: Dict[str, Any], *, wsl_running: bool = False) -> Di
             "moe_hits": 0,
             "moe_host_hits": 0,
             "moe_misses": 0,
-            "env": "Windows",
+            "env": "WSL2" if wsl_running else "Windows",
+            "wsl_running": bool(wsl_running),
             "age_s": 0.0,
             "answer_preview": "Run `quint ask`, `quint chat`, or `quint serve` — live speed, layers, memory, PCIe flow and scrollable output history will appear here.",
             "thinking_preview": "",
@@ -532,7 +392,10 @@ def read_live_telemetry(cfg: Dict[str, Any], *, wsl_running: bool = False) -> Di
     phase = str(best_data.get("phase") or "IDLE").upper()
     active = bool(best_data.get("active", False))
 
-    if active and phase in ("GENERATING", "THINKING") and age > 12.0:
+    if not wsl_running and str(best_data.get("env") or "").upper().startswith("WSL") and active:
+        active = False
+        phase = "IDLE"
+    elif active and phase in ("GENERATING", "THINKING") and age > 12.0:
         active = False
         phase = "DONE"
     elif active and phase in ("PREFILL", "LOADING", "READY") and age > 180.0:
@@ -543,6 +406,7 @@ def read_live_telemetry(cfg: Dict[str, Any], *, wsl_running: bool = False) -> Di
     out["source"] = "live_json"
     out["active"] = active
     out["phase"] = phase
+    out["wsl_running"] = bool(wsl_running)
     out["age_s"] = round(age, 1)
     if not active and phase in ("DONE", "IDLE"):
         out["live_tok_s"] = 0.0
@@ -551,7 +415,7 @@ def read_live_telemetry(cfg: Dict[str, Any], *, wsl_running: bool = False) -> Di
     return out
 
 
-def poll_lan_server(lan_url: str) -> Dict[str, Any]:
+def poll_lan_server(lan_url: str, api_key: str = "") -> Dict[str, Any]:
     urls: List[str] = []
     if lan_url:
         urls.append(lan_url)
@@ -562,6 +426,8 @@ def poll_lan_server(lan_url: str) -> Dict[str, Any]:
     for u in urls:
         try:
             req = urllib.request.Request(u, method="GET")
+            if api_key:
+                req.add_header("Authorization", f"Bearer {api_key}")
             with urllib.request.urlopen(req, timeout=0.18) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -634,18 +500,12 @@ def main() -> None:
 
     nvml = DirectNVMLReader()
     cpu_tracker = _WinCpuTracker()
-    hist_len = 80
-    tok_history: List[float] = [0.0] * hist_len
-    gpu_history: List[float] = [0.0] * hist_len
-    vram_history: List[float] = [0.0] * hist_len
-    pcie_history: List[float] = [0.0] * hist_len
+    history = TelemetryHistory(80)
 
     last_lan_check = 0.0
     lan_info: Dict[str, Any] = {"online": False, "url": "", "port": 8787, "model": "", "backend": "", "last_metrics": {}}
     session_peak_tok = 0.0
     session_peak_pcie = 0.0
-    ema_tok = 0.0
-    ema_gpu = 0.0
     last_model_seen = ""
 
     try:
@@ -662,13 +522,9 @@ def main() -> None:
                         CLEAR_FLAG.unlink()
                     except OSError:
                         pass
-                    tok_history = [0.0] * hist_len
-                    gpu_history = [0.0] * hist_len
-                    vram_history = [0.0] * hist_len
-                    pcie_history = [0.0] * hist_len
+                    history.clear()
                     session_peak_tok = 0.0
                     session_peak_pcie = 0.0
-                    ema_tok = 0.0
 
                 gpu = nvml.poll()
                 sys_mem = poll_host_and_wsl(cpu_tracker)
@@ -676,7 +532,7 @@ def main() -> None:
 
                 now = time.time()
                 if now - last_lan_check >= 3.0:
-                    lan_info = poll_lan_server(str(cfg.get("lan_url") or ""))
+                    lan_info = poll_lan_server(str(cfg.get("lan_url") or ""), str(cfg.get("api_key") or ""))
                     last_lan_check = now
 
                 # Enrich RSSF / KV fields from live LAN server if telemetry file omitted them
@@ -692,48 +548,30 @@ def main() -> None:
                 # Auto-reset speed peaks when switching to a different model
                 cur_model = str(run.get("model") or "")
                 if cur_model and last_model_seen and cur_model != last_model_seen:
-                    tok_history = [0.0] * hist_len
+                    history.clear()
                     session_peak_tok = 0.0
-                    ema_tok = 0.0
                 if cur_model:
                     last_model_seen = cur_model
 
                 raw_live_tok = float(run.get("live_tok_s", 0.0) or 0.0)
-                if raw_live_tok > 600.0:
+                if not math.isfinite(raw_live_tok) or raw_live_tok < 0.0:
                     raw_live_tok = 0.0
-                if raw_live_tok > 0.0:
-                    ema_tok = raw_live_tok if ema_tok <= 0.01 else (0.55 * raw_live_tok + 0.45 * ema_tok)
-                else:
-                    ema_tok = ema_tok * 0.45 if ema_tok > 0.08 else 0.0
 
                 raw_gpu = float(gpu.get("util_pct", 0.0) or 0.0) if gpu.get("nvml_direct") else float(sys_mem.get("cpu_pct", 0.0) or 0.0)
-                ema_gpu = 0.65 * raw_gpu + 0.35 * ema_gpu
 
                 pcie_val = float(gpu.get("pcie_total_mbs", 0.0) or 0.0)
                 vram_val = float(gpu.get("vram_used_mib", 0.0) or 0.0)
 
                 peak_reported = float(run.get("peak_tok_s", 0.0) or 0.0)
-                avg_reported = float(run.get("avg_tok_s", 0.0) or 0.0)
                 toks_cnt = int(run.get("tokens", 0) or 0)
-                if toks_cnt >= 4 and 0.0 < raw_live_tok <= 600.0:
+                if toks_cnt >= 4 and raw_live_tok > 0.0:
                     session_peak_tok = max(session_peak_tok, raw_live_tok)
-                if 0.0 < peak_reported <= 600.0:
+                if math.isfinite(peak_reported) and peak_reported > 0.0:
                     session_peak_tok = max(session_peak_tok, peak_reported)
-                if 0.0 < avg_reported <= 600.0:
-                    session_peak_tok = max(session_peak_tok, avg_reported)
                 if 0.0 <= pcie_val <= _MAX_VALID_PCIE_MBS:
                     session_peak_pcie = max(session_peak_pcie, pcie_val)
 
-                tok_history.append(round(ema_tok, 2))
-                gpu_history.append(round(ema_gpu, 1))
-                vram_history.append(round(vram_val, 1))
-                pcie_history.append(round(pcie_val, 1))
-
-                if len(tok_history) > hist_len:
-                    tok_history = tok_history[-hist_len:]
-                    gpu_history = gpu_history[-hist_len:]
-                    vram_history = vram_history[-hist_len:]
-                    pcie_history = pcie_history[-hist_len:]
+                history.append(now, raw_live_tok, raw_gpu, vram_val, pcie_val)
 
                 lan_pub = {
                     "online": bool(lan_info.get("online", False)),
@@ -751,10 +589,7 @@ def main() -> None:
                     "run": run,
                     "session_peak_tok_s": round(session_peak_tok, 2),
                     "session_peak_pcie_mbs": round(session_peak_pcie, 1),
-                    "tok_history": tok_history,
-                    "gpu_history": gpu_history,
-                    "vram_history": vram_history,
-                    "pcie_history": pcie_history,
+                    **history.as_payload(),
                 }
                 atomic_write_json(HUD_OUT, payload)
             except Exception as exc:

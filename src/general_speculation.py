@@ -3,6 +3,7 @@
 Native heads and prompt lookup share verification. Only cache state is snapshotted;
 weights remain under the existing bounded layer/expert managers.
 """
+from src.observation_field import ObservationField
 from collections import Counter, deque
 from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -120,11 +121,9 @@ class DraftScar:
 
 
 class MirrorSpeculationScale:
-    """Isolated M7 pure-math canonical L4 mirror equality scale for speculative drafting & reversible scar recycling.
+    """Isolated draft hypotheses, actual verification and reversible rejected-work scars.
 
-    Zero cross-scale coupling with M0..M6 and ZERO hand-tuned magic thresholds:
-    uses strictly the canonical non-commutative contact operator (alpha, r, delta),
-    bracketless central stem + 4x4 shell, and 4-valued logic L4 with natural mirror threshold 1/2.
+    The verified token prefix, rather than a fitted sign/phase, closes a proposal.
     """
 
     def __init__(
@@ -139,13 +138,13 @@ class MirrorSpeculationScale:
         self.max_scars = max(1, int(max_scars))
 
         # Immutable past roles P0 = Outcome_(t-1), P1 = ObservedBehavior_(t-1) and center Strategy_t
-        self._p0_prev: tuple[float, float] = (1.0, 1.0)
-        self._p1_prev: tuple[float, float] = (1.0, 1.0)
-        self._strategy: tuple[float, float] = (1.0, 1.0)
+        self._p0_prev: tuple[float, ...] = ()
+        self._p1_prev: tuple[float, ...] = ()
+        self._strategy: tuple[float, ...] = ()
         self._current_cap: int = self.max_drafts
-        self._last_state: str = "EQUAL"
-        self._last_tau_core: float = 1.0
-        self._last_tau_wing: float = 1.0
+        self._last_state: str = "UNKNOWN"
+        self._last_tau_core: float = 0.0
+        self._last_tau_wing: float = 0.0
         self._last_delta_res: float = 0.0
         self._scars: deque[DraftScar] = deque(maxlen=self.max_scars)
 
@@ -160,138 +159,61 @@ class MirrorSpeculationScale:
         self.diff_recycles: int = 0
         self.q1_anchors_retained: int = 0
         self.last_logp_gap: float = 0.0
-        self._accept_ema: float = 1.0
+        self._accept_ema: float = 0.0
+        self._accepted_total = self._proposed_total = 0
+        self._pending_probabilities: tuple[float, ...] = ()
+        self._observations = ObservationField()
         self._last_balance: Optional[DynamicBalanceSnapshot] = None
         self.balance_scale_breaks: int = 0
 
-    def pick_depth(self, probs: list[float], max_allowed: int) -> int:
-        """Pure-math canonical L4 depth selection using natural 1/2 survival & mirror wing balance."""
-        limit = min(self.max_drafts, max(0, int(max_allowed)), len(probs))
-        if limit <= 0:
-            return 0
-        cap = min(limit, max(1, self._current_cap))
-
-        # Cumulative survival prefix product P_k = prod_{i=1..k} p_i against natural mirror threshold 1/2
-        cum_p = 1.0
-        best_k = 0
-        expected_acc = 0.0
-        for i in range(cap):
-            p_i = max(1e-6, min(1.0, float(probs[i])))
-            cum_p *= p_i
-            expected_acc += cum_p
-            if cum_p >= 0.5 or i == 0:
-                best_k = i + 1
-            else:
-                break
-
-        if best_k <= 0:
-            return 0
-
-        # Canonical L4 evaluation between immutable past (P0, P1), Strategy_t, and proposed wing (P2, P3).
-        # Note: redundant M7 observe_speculation_step_balance branch removed after audit (L4 SPLIT
-        # already triggers at logp_gap > ln(2) ~= 0.69, strictly tighter than SCALE_BREAK at gap ~= 2.5-3).
-        mean_p = sum(float(p) for p in probs[:best_k]) / float(best_k)
-        p2_next = (float(best_k) / float(self.max_drafts), 2.0 * mean_p - 1.0)
-        p3_next = (expected_acc / float(self.max_drafts), 2.0 * cum_p - 1.0)
-        state, tau_core, tau_wing, delta_res = eval_canonical_l4_mirror(
-            self._p0_prev, self._p1_prev, self._strategy, p2_next, p3_next
-        )
-        self._last_tau_core = tau_core
-        self._last_tau_wing = tau_wing
-        self._last_delta_res = delta_res
-
-        if self._last_state == "SPLIT" or state == "SPLIT":
-            return 1
-        if state == "TENSION" and best_k > 1:
-            return max(1, min(best_k, int(round(tau_wing * best_k))))
-        return best_k
+    def pick_depth(self,probs: list[float],max_allowed: int) -> int:
+        """Keep a bounded draft hypothesis; only actual verification changes its cap."""
+        limit=min(self.max_drafts,max(0,int(max_allowed)),len(probs),self._current_cap)
+        if any(not math.isfinite(float(p)) or not 0.0<=float(p)<=1.0 for p in probs[:limit]):
+            raise ValueError("Draft probabilities must be actual finite probabilities")
+        self._pending_probabilities=tuple(float(p) for p in probs[:limit])
+        return limit
 
     @torch.no_grad()
-    def record_verification(
-        self,
-        *,
-        proposed: int,
-        accepted: int,
-        position: int,
-        drafts: list[int],
-        verified_token: int,
-        reject_row_logits: Optional[torch.Tensor] = None,
-        reject_hidden: Optional[torch.Tensor] = None,
-        reject_out: Optional[torch.Tensor] = None,
-    ) -> str:
-        """Close verification step via canonical L4 mirror equality and capture reversible DraftScar on rejection."""
-        self.steps += 1
-        prop = max(1, int(proposed))
-        acc = max(0, min(prop, int(accepted)))
-        accept_ratio = float(acc) / float(prop)
-        depth_ratio = float(prop) / float(self.max_drafts)
-
-        logp_gap = 0.0
-        rejected = acc < prop and acc < len(drafts)
-        if rejected and reject_row_logits is not None:
-            flat_lg = reject_row_logits.detach().float().reshape(-1)
-            draft_tok = int(drafts[acc])
-            ver_tok = int(verified_token)
-            if 0 <= draft_tok < flat_lg.numel() and 0 <= ver_tok < flat_lg.numel():
-                # Exact log-probability ratio gap: log p(ver) - log p(draft) = logit(ver) - logit(draft)
-                logp_gap = max(0.0, float((flat_lg[ver_tok] - flat_lg[draft_tok]).item()))
-        self.last_logp_gap = logp_gap
-        self._accept_ema = 0.7 * self._accept_ema + 0.3 * accept_ratio
-
-        # Capture reversible (x_draft, y_draft) tensor scar instead of discarding rejected compute
-        if rejected and reject_hidden is not None and reject_out is not None:
-            scar = DraftScar(
-                position=int(position),
-                draft_token=int(drafts[acc]),
-                verified_token=int(verified_token),
-                logp_gap=logp_gap,
-                x_draft=reject_hidden.detach().reshape(1, -1).clone(),
-                y_draft=reject_out.detach().reshape(1, -1).clone(),
-            )
-            self._scars.append(scar)
-            self.scars_captured += 1
-
-        # Signed cosine-like log-agreement coordinate: s = 2 * exp(-logp_gap) - 1 in (-1, +1]
-        # Crosses 0 naturally at exp(-logp_gap) = 1/2 (i.e., draft prob < half of verified prob -> SPLIT!)
-        log_agree = 2.0 * math.exp(-logp_gap) - 1.0
-        obs_signed = 2.0 * accept_ratio - 1.0
-        p2_obs = (obs_signed, log_agree) if (rejected and acc == 0) else (depth_ratio, obs_signed)
-        p3_out = (obs_signed, log_agree)
-
-        state, tau_core, tau_wing, delta_res = eval_canonical_l4_mirror(
-            self._p0_prev, self._p1_prev, self._strategy, p2_obs, p3_out
-        )
-        self._last_state = state
-        self._last_tau_core = tau_core
-        self._last_tau_wing = tau_wing
-        self._last_delta_res = delta_res
-
-        if state == "SPLIT":
-            self.split_events += 1
-            self._current_cap = 1
-            # Birth of new branch Strategy_(t+1) without overwriting immutable past record
-            self._strategy = (max(0.5, depth_ratio), max(0.5, abs(log_agree)))
-            self._p1_prev = (max(0.5, depth_ratio), 0.5)
-            self._p0_prev = (max(0.5, accept_ratio if accept_ratio > 0 else 0.5), 0.5)
-        elif state == "EQUAL":
-            self.equal_steps += 1
-            if acc == prop and self._current_cap < self.max_drafts:
-                self._current_cap += 1
-            self._p0_prev = p3_out
-            self._p1_prev = p2_obs
-            self._strategy = (
-                0.5 * (self._p1_prev[0] + p2_obs[0]),
-                0.5 * (self._p1_prev[1] + p2_obs[1]),
-            )
-        else:
-            self.tension_steps += 1
-            if acc == prop and self._current_cap < self.max_drafts:
-                self._current_cap += 1
-            elif rejected and self._current_cap > 1:
-                self._current_cap -= 1
-            self._p0_prev = (max(0.25, accept_ratio), max(0.25, math.exp(-logp_gap)))
-            self._p1_prev = (depth_ratio, max(0.25, accept_ratio))
-
+    def record_verification(self,*,proposed: int,accepted: int,position: int,drafts: list[int],verified_token: int,
+                            reject_row_logits: Optional[torch.Tensor]=None,reject_hidden: Optional[torch.Tensor]=None,
+                            reject_out: Optional[torch.Tensor]=None) -> str:
+        """A verified match/rejection is fact; it never rewrites archived observations."""
+        prop=int(proposed)
+        if prop<=0:
+            return "UNKNOWN"
+        acc=max(0,min(prop,int(accepted)))
+        rejected=acc<prop
+        gap=0.0
+        if rejected and acc<len(drafts) and reject_row_logits is not None:
+            logits=reject_row_logits.detach().float().reshape(-1)
+            draft_tok,ver_tok=int(drafts[acc]),int(verified_token)
+            if 0<=draft_tok<logits.numel() and 0<=ver_tok<logits.numel():
+                gap=max(0.0,float((logits[ver_tok]-logits[draft_tok]).item()))
+        self.steps+=1
+        self.last_logp_gap=gap
+        self._proposed_total+=prop
+        self._accepted_total+=acc
+        self._accept_ema=self._accepted_total/self._proposed_total  # compatibility field; empirical ratio, not fitted EMA
+        if rejected and acc<len(drafts) and reject_hidden is not None and reject_out is not None:
+            self._scars.append(DraftScar(position=int(position),draft_token=int(drafts[acc]),
+                verified_token=int(verified_token),logp_gap=gap,
+                x_draft=reject_hidden.detach().reshape(1,-1).clone(),y_draft=reject_out.detach().reshape(1,-1).clone()))
+            self.scars_captured+=1
+        self._observations.observe(
+            {"proposed_count":prop,"observed_logit_gap":gap},
+            {"accepted_count":acc,"verified_token":int(verified_token),"position":int(position)},
+            Prediction={f"draft_probability.{i}":v for i,v in enumerate(self._pending_probabilities)},
+            action="verified_match" if not rejected else "verified_rejection")
+        # EQUAL/SPLIT here mean an exact token-prefix match/disagreement, not a
+        # half-probability threshold encoded into invented signed coordinates.
+        self._last_state="SPLIT" if rejected else "EQUAL"
+        self.split_events+=int(rejected)
+        self.equal_steps+=int(not rejected)
+        # One unresolved position may be tried beyond the actually accepted prefix.
+        self._current_cap=min(self.max_drafts,max(1,acc+1))
+        self._p0_prev=(float(prop),float(acc))
+        self._p1_prev=(float(position),gap)
         return self._last_state
 
     @property
@@ -343,23 +265,25 @@ class MirrorSpeculationScale:
         return y_rec, True
 
     def reset(self) -> None:
-        self._p0_prev = (1.0, 1.0)
-        self._p1_prev = (1.0, 1.0)
-        self._strategy = (1.0, 1.0)
-        self._current_cap = self.max_drafts
-        self._last_state = "EQUAL"
-        self._last_tau_core = 1.0
-        self._last_tau_wing = 1.0
-        self._last_delta_res = 0.0
+        self._p0_prev=self._p1_prev=self._strategy=()
+        self._current_cap=self.max_drafts
+        self._last_state="UNKNOWN"
+        self._last_tau_core=self._last_tau_wing=self._last_delta_res=0.0
         self._scars.clear()
-        self.last_logp_gap = 0.0
-        self._accept_ema = 1.0
-        self._last_balance = None
-        self.balance_scale_breaks = 0
+        self.last_logp_gap=0.0
+        self._accept_ema=0.0
+        self._accepted_total=self._proposed_total=0
+        self._pending_probabilities=()
+        self._observations=ObservationField()
+        self._last_balance=None
+        self.balance_scale_breaks=0
 
     def stats(self) -> dict:
         return {
             "scale": "M7_mirror_speculation",
+            "observations": self._observations.stats(),
+            "depth_basis": "observed_verified_prefix_plus_one_unresolved",
+            "acceptance_ratio": self._accept_ema,
             "max_drafts": self.max_drafts,
             "current_cap": self._current_cap,
             "last_mirror_state": self._last_state,
@@ -462,7 +386,7 @@ class Q1SkeletonDrafter:
                     max_logit = float(row_f[next_tok].item())
                     p = float((1.0 / torch.exp(row_f - max_logit).sum()).item())
                     tokens.append(next_tok)
-                    probs.append(max(0.05, min(0.99, p)))
+                    probs.append(p)
                     cur_tok = next_tok
                     cur_pos += 1
             finally:
@@ -473,6 +397,58 @@ class Q1SkeletonDrafter:
                         mod.active_planes = None
                 restore_cache_snapshot(past, snap)
         return tokens, probs
+
+
+@torch.no_grad()
+def verify_stochastic_speculative_rows(
+    logits: torch.Tensor,
+    drafts: list[int],
+    draft_probs: list[torch.Tensor],
+    *,
+    gen_history: list[int],
+    sampling_cfg,
+    eos: set[int],
+    stop_on_eos: bool,
+    rng: torch.Generator | None = None,
+) -> tuple[list[int], int, bool]:
+    """Exact Leviathan/Chen rejection sampling for stochastic speculative verification (0 distribution bias)."""
+    from quintessentia_cli.unified_runtime import sampling_probs_from_logits
+
+    depth = min(len(drafts), len(draft_probs), int(logits.shape[1]) - 1)
+    emitted: list[int] = []
+    accepted = 0
+    hit_eos = False
+    for j in range(depth + 1):
+        p_j = sampling_probs_from_logits(logits[0, j], gen_history + emitted, sampling_cfg)
+        if j < depth:
+            d_j = int(drafts[j])
+            q_j = draft_probs[j].to(device=p_j.device, dtype=torch.float32)
+            p_d = float(p_j[d_j].item())
+            q_d = float(q_j[d_j].item())
+            accept_prob = 1.0 if (q_d <= 0.0 and p_d > 0.0) else min(1.0, p_d / max(q_d, 1e-12))
+            u_dev = rng.device if rng is not None else p_j.device
+            u_rand = float(torch.rand((), generator=rng, device=u_dev).item())
+            if u_rand <= accept_prob:
+                emitted.append(d_j)
+                accepted += 1
+                if stop_on_eos and d_j in eos:
+                    hit_eos = True
+                    break
+                continue
+            res = torch.clamp(p_j - q_j, min=0.0)
+            res_sum = float(res.sum().item())
+            dist = (res / res_sum) if res_sum > 1e-12 else p_j
+            dist_draw = dist.to(rng.device) if (rng is not None and rng.device != dist.device) else dist
+            token = int(torch.multinomial(dist_draw, num_samples=1, generator=rng).item())
+            emitted.append(token)
+            hit_eos = stop_on_eos and token in eos
+            break
+        p_draw = p_j.to(rng.device) if (rng is not None and rng.device != p_j.device) else p_j
+        token = int(torch.multinomial(p_draw, num_samples=1, generator=rng).item())
+        emitted.append(token)
+        hit_eos = stop_on_eos and token in eos
+        break
+    return emitted, accepted, hit_eos
 
 
 class GeneralSpeculation:
@@ -517,7 +493,18 @@ class GeneralSpeculation:
             if available:
                 try:
                     from src.native_mtp import NativeMTPHead
-                    self.native = NativeMTPHead(runtime.engine, head_path, head_budget_bytes)
+                    pref_dev = getattr(getattr(runtime, "mtp_diagnosis", None), "preferred_device", None)
+                    rt_wf = str((getattr(runtime, "profile", None) or {}).get("weight_format") or "")
+                    q1_p = int(getattr(runtime, "q1_planes", 0) or 0) if rt_wf == "q1_cubes" else 0
+                    q1_rb = int(getattr(runtime, "cube_root_bits", 8) or 8)
+                    self.native = NativeMTPHead(
+                        runtime.engine,
+                        head_path,
+                        head_budget_bytes,
+                        preferred_device=pref_dev,
+                        q1_planes=q1_p,
+                        q1_root_bits=q1_rb,
+                    )
                 except (ValueError, NotImplementedError, FileNotFoundError) as exc:
                     self.native_error = str(exc)
                     if mode == "native":
@@ -652,6 +639,7 @@ class GeneralSpeculation:
         check = u._make_cancel_checker(cancel_check)
         eos = u._effective_eos_token_ids() if hasattr(u, "_effective_eos_token_ids") else _eos_token_set(u.tokenizer.eos_token_id)
         anchor = getattr(u, "_active_thought_anchor", None)
+        anchor_observer_only = bool(anchor is not None and getattr(anchor, "observer_only", False))
         gate = QuintessentiaSpecGate(max_drafts=u.max_drafts)
         before = self.counters.copy()
         all_ids = list(prompt_ids)
@@ -721,38 +709,87 @@ class GeneralSpeculation:
                     decode_pad=max(1, int(u.max_drafts) + 1),
                     extra_decode_tokens=min(2048, max(256, max_new_tokens)),
                 )
+                mtp_graph = None
+                plain_graph = None
+                from src.dense_cudagraph_runner import RollingDenseGraphs
+                graph_session = RollingDenseGraphs(u,self.counters)
+                self.graph_window_events = graph_session.events
+                if anchor is None or anchor_observer_only:
+                    self.capturing = False
+                    mtp_graph,plain_graph = graph_session.ensure(past,cursor,picked,max_new_tokens,native_ready)
                 u._sync_compute()
                 started = time.perf_counter()
-                while generated < max_new_tokens and not (stop_on_eos and picked in eos):
+                try:
+                 while generated < max_new_tokens and not (stop_on_eos and picked in eos):
                     check("decode")
-                    past = self._boundary(past)
+                    if anchor is None or anchor_observer_only:
+                        self.capturing = False
+                        mtp_graph,plain_graph = graph_session.ensure(
+                            past,cursor,picked,max_new_tokens-generated,native_ready)
+                    if plain_graph is not None:
+                        logits_1 = plain_graph.step(picked, cursor)
+                        if anchor_observer_only:
+                            anchor.transform_logits(logits_1, past, generated)
+                        if native_ready or (self.native is not None and getattr(self.native, "committed", 0) > 0):
+                            self.native.reset()
+                            native_ready = False
+                        token = u._sample_next_token(logits_1[0], gen_history)
+                        cursor += 1
+                        passes += 1
+                        generated += 1
+                        all_ids.append(token)
+                        gen_history.append(token)
+                        picked = token
+                        if anchor_observer_only:
+                            anchor.on_step_committed(past, 1)
+                        yield {"kind": "tokens", "new_ids": [token]}
+                        continue
+                    can_stochastic_mtp = bool(
+                        stochastic_sampling
+                        and native_ready
+                        and (anchor is None or anchor_observer_only)
+                        and self.mode in ("auto", "native")
+                        and hasattr(self.native, "draft_stochastic")
+                    )
+                    if mtp_graph is None:
+                        past = self._boundary(past)
                     remaining = max_new_tokens-generated
                     fast_snap_mgr = getattr(eng, "_q1_snap_mgr", None)
                     use_fast_batched = bool(
-                        fast_snap_mgr is not None
-                        and getattr(getattr(u, "plan", None), "full_residency", False)
-                        and past is not None
-                        and hasattr(past, "layers")
-                        and len(past.layers) > max(fast_snap_mgr.linear_layers, default=-1)
-                        and all(
-                            past.get_conv_state(li, state_idx=0) is not None
-                            and past.get_recurrent_state(li, state_idx=0) is not None
-                            for li in fast_snap_mgr.linear_layers
+                        mtp_graph is not None
+                        or (
+                            fast_snap_mgr is not None
+                            and getattr(getattr(u, "plan", None), "full_residency", False)
+                            and past is not None
+                            and hasattr(past, "layers")
+                            and len(past.layers) > max(fast_snap_mgr.linear_layers, default=-1)
+                            and all(
+                                past.get_conv_state(li, state_idx=0) is not None
+                                and past.get_recurrent_state(li, state_idx=0) is not None
+                                for li in fast_snap_mgr.linear_layers
+                            )
                         )
                     )
                     # Recurrent anchor mixing changes state after each token;
-                    # stochastic sampling also runs plain 1-token steps to preserve exact distribution.
+                    # stochastic sampling uses exact Leviathan/Chen rejection sampling when native MTP is ready!
                     depth = (
                         0
                         if (
-                            stochastic_sampling
+                            (stochastic_sampling and not can_stochastic_mtp)
                             or (anchor is not None and getattr(anchor, "rec_anchor_lambda", 0) > 0)
                         )
                         else min(u.max_drafts, remaining-1)
                     )
-                    if use_fast_batched and depth:
+                    if mtp_graph is not None and depth:
+                        depth = min(
+                            depth,
+                            int(mtp_graph.max_drafts),
+                            max(0, int(mtp_graph.max_m) - 1),
+                            max(0, int(mtp_graph.max_seq) - cursor - 1),
+                        )
+                    elif use_fast_batched and depth and fast_snap_mgr is not None:
                         depth = min(depth, int(fast_snap_mgr.max_slots))
-                    if depth and not self.rowwise.supported:
+                    if depth and mtp_graph is None and not self.rowwise.supported:
                         depth = 0
                         self.counters["decoder_contract_plain_steps"] += 1
                     # Guard state_budget BEFORE proposing Q1 skeleton drafts so long contexts
@@ -769,8 +806,23 @@ class GeneralSpeculation:
                             self.counters["state_budget_plain_steps"] += 1
                     t_draft = time.perf_counter()
                     self._draft_ctx = (past, cursor, gate)
+                    draft_qs = None
+                    # Avoid drafting extra tokens that MirrorSpeculationScale.pick_depth will immediately discard
+                    # (saves ~3 ms/step of lm_head + MTP-layer work whenever _current_cap==1 or last_state==SPLIT).
+                    draft_req = depth
+                    if self.mirror_spec is not None and draft_req > 1:
+                        if self.mirror_spec._last_state == "SPLIT":
+                            draft_req = 1
+                        else:
+                            draft_req = min(draft_req, max(1, int(self.mirror_spec._current_cap)))
                     try:
-                        drafts, probs, source = self.propose(all_ids, depth, native_ready)
+                        if can_stochastic_mtp and draft_req > 0:
+                            drafts, probs, draft_qs = self.native.draft_stochastic(
+                                draft_req, sampling, gen_history, getattr(u, "_sampling_rng", None)
+                            )
+                            source = gate.SRC_MTP
+                        else:
+                            drafts, probs, source = self.propose(all_ids, draft_req, native_ready)
                     finally:
                         self._draft_ctx = None
                     gate_src = source if source < len(gate.d) else gate.SRC_LOOKUP
@@ -779,7 +831,19 @@ class GeneralSpeculation:
                         depth = self.mirror_spec.pick_depth(probs, len(drafts)) if drafts else 0
                     else:
                         depth = min(len(drafts), gate.pick_depth(gate_src, probs)) if drafts else 0
+                    if mtp_graph is not None and depth > min(
+                        int(mtp_graph.max_drafts),
+                        max(0, int(mtp_graph.max_m) - 1),
+                        max(0, int(mtp_graph.max_seq) - cursor - 1),
+                    ):
+                        depth = min(
+                            int(mtp_graph.max_drafts),
+                            max(0, int(mtp_graph.max_m) - 1),
+                            max(0, int(mtp_graph.max_seq) - cursor - 1),
+                        )
                     drafts, probs = drafts[:depth], probs[:depth]
+                    if draft_qs is not None:
+                        draft_qs = draft_qs[:depth]
                     snapshot = None
                     if depth and not use_fast_batched:
                         try:
@@ -791,57 +855,58 @@ class GeneralSpeculation:
                             ):
                                 depth -= 1
                                 drafts, probs = drafts[:depth], probs[:depth]
+                                if draft_qs is not None:
+                                    draft_qs = draft_qs[:depth]
                             if not depth:
                                 self.counters["state_budget_plain_steps"] += 1
-                                depth, drafts, probs = 0, [], []
+                                depth, drafts, probs, draft_qs = 0, [], [], None
                             else:
                                 snapshot = capture_cache_snapshot(past)
                                 self.snapshot_peak_bytes = max(self.snapshot_peak_bytes, needed*(depth+1))
                         except (NotImplementedError, torch.cuda.OutOfMemoryError):
                             self.counters["unsupported_cache_plain_steps"] += 1
-                            depth, drafts, probs = 0, [], []
+                            depth, drafts, probs, draft_qs = 0, [], [], None
                     inputs = [picked]+drafts
-                    routes = getattr(eng, "route_exclusion", None)
+                    routes = getattr(eng, "route_exclusion", None) if mtp_graph is None else None
                     if routes is not None and depth:
                         routes.start_capture()
                     t_forward = time.perf_counter()
-                    # Tentative rows must not rewrite task maps or move a layer
-                    # between devices before a rejection can restore its cache.
-                    row_ctx = nullcontext() if (use_fast_batched and depth) else self.rowwise.execution(past, len(inputs))
-                    if use_fast_batched and depth:
-                        fast_snap_mgr.begin_capture()
-                    try:
-                      with self._verification() if depth else nullcontext(), row_ctx:
-                        self.rowwise.position = cursor
-                        logits, past, hidden = self._run(inputs, past, cursor, all_logits=True, prefetch=remaining > 1)
-                        if use_fast_batched and depth:
-                            fast_snap_mgr.end_capture()
-                        route_trace = routes.finish_capture() if routes is not None and depth else None
-                        rows, emitted, accepted, hit_eos = [], [], 0, False
-                        for j in range(len(inputs)):
-                            row = logits[:, j, :]
-                            if anchor is not None:
-                                row = anchor.transform_logits(row, past, generated+len(emitted))
-                            token = u._sample_next_token(row[0], gen_history + emitted)
-                            rows.append(token)
-                            emitted.append(token)
-                            if j < depth and token == drafts[j]:
-                                accepted += 1
-                                if stop_on_eos and token in eos:
-                                    hit_eos = True
-                                    break
-                                continue
-                            hit_eos = stop_on_eos and token in eos
-                            break
+                    if mtp_graph is not None:
+                        self.capturing = False
+                        logits, hidden = mtp_graph.verify_step(inputs, cursor)
+                        if draft_qs is not None and depth > 0:
+                            emitted, accepted, hit_eos = verify_stochastic_speculative_rows(
+                                logits,
+                                drafts,
+                                draft_qs,
+                                gen_history=gen_history,
+                                sampling_cfg=sampling,
+                                eos=eos,
+                                stop_on_eos=stop_on_eos,
+                                rng=getattr(u, "_sampling_rng", None),
+                            )
+                            draft_qs = None
+                        else:
+                            emitted, accepted, hit_eos = [], 0, False
+                            for j in range(len(inputs)):
+                                row = logits[:, j, :]
+                                token = u._sample_next_token(row[0], gen_history + emitted)
+                                emitted.append(token)
+                                if j < depth and token == drafts[j]:
+                                    accepted += 1
+                                    if stop_on_eos and token in eos:
+                                        hit_eos = True
+                                        break
+                                    continue
+                                hit_eos = stop_on_eos and token in eos
+                                break
                         keep = accepted if hit_eos and accepted == len(emitted) else accepted+1
-                        kept_hidden = hidden[:, :keep].detach() if hidden is not None else None
+                        kept_hidden = hidden[:, :keep].detach()
                         if keep < len(inputs):
                             if self.mirror_spec is not None and depth:
                                 rej_idx = min(accepted, len(inputs) - 1)
                                 rej_lg = logits[:, rej_idx, :]
-                                rej_h = hidden[:, keep:keep + 1, :] if (hidden is not None and keep < hidden.shape[1]) else (
-                                    hidden[:, rej_idx:rej_idx + 1, :] if hidden is not None else None
-                                )
+                                rej_h = hidden[:, keep:keep + 1, :] if keep < hidden.shape[1] else hidden[:, rej_idx:rej_idx + 1, :]
                                 rej_y = logits[:, keep:keep + 1, :] if keep < logits.shape[1] else rej_lg.unsqueeze(1)
                                 self.mirror_spec.record_verification(
                                     proposed=depth,
@@ -853,33 +918,113 @@ class GeneralSpeculation:
                                     reject_hidden=rej_h,
                                     reject_out=rej_y,
                                 )
-                                # Rejected forward already seeded fresh (x_last, y_last) anchors in Q1 trunk layers
                                 self.mirror_spec.q1_anchors_retained += 1
-                            if use_fast_batched and depth and fast_snap_mgr.rollback_to_accepted(past, keep - 1, len(inputs) - 1):
-                                self.counters["row_state_restores"] += 1
-                            elif not self._crop_append_only(past, cursor+keep):
-                                if self.rowwise.restore(past, keep):
+                            mtp_graph.rollback_to_accepted(keep - 1, len(inputs) - 1, cursor + keep)
+                            self.counters["row_state_restores"] += 1
+                            self.counters["rejected_tail_rows"] += len(inputs) - keep
+                        else:
+                            mtp_graph.commit_pos(cursor + keep)
+                            if self.mirror_spec is not None and depth:
+                                self.mirror_spec.record_verification(
+                                    proposed=depth,
+                                    accepted=accepted,
+                                    position=cursor + accepted,
+                                    drafts=drafts,
+                                    verified_token=emitted[-1],
+                                )
+                        self.counters["cudagraph_verify_passes"] += 1
+                    else:
+                        # Tentative rows must not rewrite task maps or move a layer
+                        # between devices before a rejection can restore its cache.
+                        row_ctx = nullcontext() if (use_fast_batched and depth) else self.rowwise.execution(past, len(inputs))
+                        if use_fast_batched and depth and fast_snap_mgr is not None:
+                            fast_snap_mgr.begin_capture()
+                        try:
+                          with self._verification() if depth else nullcontext(), row_ctx:
+                            self.rowwise.position = cursor
+                            logits, past, hidden = self._run(inputs, past, cursor, all_logits=True, prefetch=remaining > 1)
+                            if use_fast_batched and depth and fast_snap_mgr is not None:
+                                fast_snap_mgr.end_capture()
+                            route_trace = routes.finish_capture() if routes is not None and depth else None
+                            if draft_qs is not None and depth > 0 and (anchor is None or anchor_observer_only):
+                                emitted, accepted, hit_eos = verify_stochastic_speculative_rows(
+                                    logits,
+                                    drafts,
+                                    draft_qs,
+                                    gen_history=gen_history,
+                                    sampling_cfg=sampling,
+                                    eos=eos,
+                                    stop_on_eos=stop_on_eos,
+                                    rng=getattr(u, "_sampling_rng", None),
+                                )
+                                draft_qs = None
+                            else:
+                                emitted, accepted, hit_eos = [], 0, False
+                                for j in range(len(inputs)):
+                                    row = logits[:, j, :]
+                                    if anchor is not None and not anchor_observer_only:
+                                        row = anchor.transform_logits(row, past, generated+len(emitted))
+                                    token = u._sample_next_token(row[0], gen_history + emitted)
+                                    emitted.append(token)
+                                    if j < depth and token == drafts[j]:
+                                        accepted += 1
+                                        if stop_on_eos and token in eos:
+                                            hit_eos = True
+                                            break
+                                        continue
+                                    hit_eos = stop_on_eos and token in eos
+                                    break
+                            keep = accepted if hit_eos and accepted == len(emitted) else accepted+1
+                            kept_hidden = hidden[:, :keep].detach() if hidden is not None else None
+                            if keep < len(inputs):
+                                if self.mirror_spec is not None and depth:
+                                    rej_idx = min(accepted, len(inputs) - 1)
+                                    rej_lg = logits[:, rej_idx, :]
+                                    rej_h = hidden[:, keep:keep + 1, :] if (hidden is not None and keep < hidden.shape[1]) else (
+                                        hidden[:, rej_idx:rej_idx + 1, :] if hidden is not None else None
+                                    )
+                                    rej_y = logits[:, keep:keep + 1, :] if keep < logits.shape[1] else rej_lg.unsqueeze(1)
+                                    self.mirror_spec.record_verification(
+                                        proposed=depth,
+                                        accepted=accepted,
+                                        position=cursor + accepted,
+                                        drafts=drafts,
+                                        verified_token=emitted[-1],
+                                        reject_row_logits=rej_lg,
+                                        reject_hidden=rej_h,
+                                        reject_out=rej_y,
+                                    )
+                                    # Rejected forward already seeded fresh (x_last, y_last) anchors in Q1 trunk layers
+                                    self.mirror_spec.q1_anchors_retained += 1
+                                if use_fast_batched and depth and fast_snap_mgr is not None and fast_snap_mgr.rollback_to_accepted(past, keep - 1, len(inputs) - 1):
                                     self.counters["row_state_restores"] += 1
-                                else:
-                                    restore_cache_snapshot(past, snapshot)
-                                    with _auxiliary_forwards(u):
-                                        _, past, kept_hidden = self._run(inputs[:keep], past, cursor)
-                                    self.counters["replay_forwards"] += 1
-                                    passes += 1
-                            self.counters["rejected_tail_rows"] += len(inputs)-keep
-                        elif self.mirror_spec is not None and depth:
-                            self.mirror_spec.record_verification(
-                                proposed=depth,
-                                accepted=accepted,
-                                position=cursor + accepted,
-                                drafts=drafts,
-                                verified_token=emitted[-1],
-                            )
-                    finally:
-                        if use_fast_batched:
-                            fast_snap_mgr.end_capture()
-                    if routes is not None and depth:
-                        routes.commit_capture(route_trace, keep)
+                                elif not self._crop_append_only(past, cursor+keep):
+                                    if self.rowwise.restore(past, keep):
+                                        self.counters["row_state_restores"] += 1
+                                    else:
+                                        restore_cache_snapshot(past, snapshot)
+                                        with _auxiliary_forwards(u):
+                                            _, past, kept_hidden = self._run(inputs[:keep], past, cursor)
+                                        self.counters["replay_forwards"] += 1
+                                        passes += 1
+                                self.counters["rejected_tail_rows"] += len(inputs)-keep
+                            elif self.mirror_spec is not None and depth:
+                                self.mirror_spec.record_verification(
+                                    proposed=depth,
+                                    accepted=accepted,
+                                    position=cursor + accepted,
+                                    drafts=drafts,
+                                    verified_token=emitted[-1],
+                                )
+                        finally:
+                            if use_fast_batched and fast_snap_mgr is not None:
+                                fast_snap_mgr.end_capture()
+                        if routes is not None and depth:
+                            routes.commit_capture(route_trace, keep)
+                    if anchor_observer_only:
+                        # Tentative rejected rows are not observations of the
+                        # committed answer. The passive archive never changes p.
+                        anchor.transform_logits(logits[:, :len(emitted), :], past, generated)
                     gate.record_forward(len(inputs), time.perf_counter()-t_forward)
                     if depth:
                         gate.record_result(gate_src, min(depth, accepted+1), accepted, probs)
@@ -908,6 +1053,8 @@ class GeneralSpeculation:
                     gen_history.extend(emitted)
                     picked = emitted[-1]
                     yield {"kind": "tokens", "new_ids": emitted}
+                finally:
+                    graph_session.close()
                 u._sync_compute()
                 decode_s = time.perf_counter()-started
                 metrics = gate.summary()
@@ -940,6 +1087,7 @@ class GeneralSpeculation:
                    q1_draft_supported=bool(self.q1_drafter and self.q1_drafter.supported),
                    state_budget_bytes=self.state_budget_bytes, snapshot_peak_bytes=self.snapshot_peak_bytes,
                    native_head_error=self.native_error)
+        out['cudagraph_windows'] = list(getattr(self,'graph_window_events',()))
         if self.mirror_spec is not None:
             out["mirror_spec"] = self.mirror_spec.stats()
         return out

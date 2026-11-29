@@ -4,15 +4,17 @@
 
 # Quintessentia
 
+**v2.3.0 adds [Quintessentia Desktop](desktop/README.md)** for Windows and Linux, including approved agent tools, MCP, model management, chat organization, media-provider integrations and per-port live telemetry. Installers contain the client; inference dependencies/models remain separate. See [Desktop release scope](desktop/docs/RELEASE_2_3_0_RU.md) and [model support](MODEL_SUPPORT.md). Benchmark numbers below are explicitly historical unless dated otherwise; they are not universal model-quality or native Windows GPU guarantees.
+
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0"></a>
 </p>
 
 **Quintessentia** is a local inference engine for **Hugging Face and GGUF language models** built around **pure Q1 binary-halving cubes (V4)**, resident **native Multi-Token Prediction (MTP)**, unified **4-layer multi-scale balance (M0–M8 + KV)**, self-contained **NVRTC CUDA kernels**, disk-backed **Token Ledger** persistence, a bilingual **EN / RU interactive TUI & CLI**, a resizable **Windows/WSL 2 Desktop Live HUD**, and an OpenAI-compatible LAN server.
 
-> **Default CUDA runtime (`V4` / `--weight-format auto`):** On NVIDIA GPUs, Quintessentia automatically runs checkpoints through pure **Q1 binary-halving cubes** (`q1_cubes`, `root_bits=8`) with bidirectional mirror-balance depth auto-fit (`k=5` default, stepping down `4->3` under tight VRAM or refining up to `k=8` for compact models fitting inside `<= 35%` VRAM budget), automatic native **MTP speculative decoding** when MTP weights are present, 4-layer solver-free balance across all runtime scales (`M0–M8`, hybrid KV placement, and chunked prefill), bank-conflict-free NVRTC CUDA kernels, and zero-OOM adaptive streaming.
+> **Default CUDA runtime (`V4` / `--weight-format auto`):** On NVIDIA GPUs, Quintessentia automatically runs checkpoints through pure **Q1 binary-halving cubes** (`q1_cubes`, `root_bits=8`) with bidirectional mirror-balance depth auto-fit (`k=5` default, stepping down `4->3` under tight VRAM or refining up to `k=8` for compact models fitting inside `<= 35%` VRAM budget), automatic native **MTP speculative decoding** when MTP weights are present, 4-layer solver-free balance across all runtime scales (`M0–M8`, hybrid KV placement, and chunked prefill), bank-conflict-free NVRTC CUDA kernels, and memory-budgeted adaptive streaming.
 >
-> **Validated across 40 / 46 present local checkpoints (multi-turn isolated suites, 0 OOM, 0 crashes)** on a single **8 GB RTX 3060 Ti** (WSL 2 native ext4): from **124M–350M** (`48–106 tok/s`) and **1B** (`39–41 tok/s`) to **2B–4B MLA/BitNet/VLM** (`6.7–22.5 tok/s`), **7B–9B BF16** fully resident in 5.86–5.95 GiB (**`33.70 tok/s`** with native MTP `d=3` / **`21.17 tok/s`** without MTP), **20B MXFP4 MoE** in 3.77 GiB, **35B 256-expert MoE** in 5.40 GiB (`3.3 tok/s`), and **80B-A3B 24,576-expert MoE (`46 GiB` GGUF)** in **5.38–5.93 GiB VRAM** (`2.61 tok/s`, 4.82 s startup). Explicit `q1`, `q2`, `q4`, `q6`, `q8`, `bf16`, `--rssf off`, `--feedback-mode off`, and `--device cpu` modes remain available; see [model support](MODEL_SUPPORT.md) for the complete per-checkpoint matrix.
+> **Validated across 40 / 46 present local checkpoints (2026-11-26/27 WSL 2 RTX 3060 Ti census, 0 OOM, 0 crashes)** on a single **8 GB RTX 3060 Ti** (`ext4`, isolated multi-turn suites — requires WSL + GPU re-verification after post-2.2.0 updates): from **124M–350M** (`48–106 tok/s`) and **1B** (`39–41 tok/s`) to **2B–4B MLA/BitNet/VLM** (`6.7–22.5 tok/s`), **7B–9B BF16** fully resident in 5.86–5.95 GiB (**`33.70 tok/s`** with native MTP `d=3` / **`21.17 tok/s`** without MTP), **20B MXFP4 MoE** in 3.77 GiB, **35B 256-expert MoE** in 5.40 GiB (`3.3 tok/s`), and **80B-A3B 24,576-expert MoE (`46 GiB` GGUF)** in **5.38–5.93 GiB VRAM** (`2.61 tok/s`, 4.82 s startup). Explicit `q1`, `q2`, `q4`, `q6`, `q8`, `bf16`, `--rssf off`, `--feedback-mode off`, and `--device cpu` modes remain available; see [model support](MODEL_SUPPORT.md) for the complete per-checkpoint matrix and current local inventory.
 
 <a href="https://buymeacoffee.com/silentfish">
   <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" width="217" height="60">
@@ -22,13 +24,23 @@
 ## Requirements
 
 - Optional NVIDIA GPU with CUDA (tested: RTX 3060 Ti 8 GB; smaller budgets use adaptive streaming while still requiring room for individual operators). CPU-only execution is available with `--device cpu`.
-- Python 3.12, PyTorch with CUDA 12.4 / 12.6 (`requirements.txt`)
-- Linux / WSL 2 (recommended for native `ext4` fast I/O, `os.pread()`, `O_DIRECT`, and bundled `nvidia-cuda-nvrtc` discovery) or Windows x64
+- Python 3.12 (`3.12.11` verified on Windows x64), PyTorch `2.6.0` with CUDA 12.4 (`cu124` pinned in `requirements.txt` and verified on Windows; compatible with CUDA 12.4 / 12.6 drivers) or CPU wheel for CPU-only CI.
+- Linux / WSL 2 (recommended for native `ext4` fast I/O, `os.pread()`, `O_DIRECT`, and bundled `nvidia-cuda-nvrtc` discovery) or Windows x64.
+
+**Windows (PowerShell):**
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+**Linux / WSL 2 (bash):**
 
 ```bash
-python -m venv .venv
-.venv/Scripts/python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.venv/Scripts/python -m pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
 ## Model
@@ -62,7 +74,7 @@ repositories requiring `trust_remote_code` are outside the validated scope.
 
 ## Usage
 
-One-button launchers pick the local environment automatically: `./quint` on Linux / WSL 2, `.\quint.cmd` or `.\quintessentia.cmd` on Windows, or `python quintessentia.py`. Running `./quint` with no arguments on a terminal opens the **interactive button-driven TUI** (`menu` / `ui` / `tui`).
+One-button launchers pick the local environment automatically without hardcoded personal paths: `./quint` or `./launch_quintessentia_ui.sh` on Linux / WSL 2 (supports `QUINTESSENTIA_PYTHON`, `QUINTESSENTIA_VENV`, `QUINTESSENTIA_DIR`, `QUINTESSENTIA_WIN_USER`), `.\Start_Quintessentia.cmd`, `.\quint.cmd`, or `.\quintessentia.cmd` on Windows (native `.venv\Scripts\python.exe` with fallback to `python`, plus optional `--wsl` / `QUINTESSENTIA_USE_WSL=1`), or `python quintessentia.py`. Running `./quint` or `.\Start_Quintessentia.cmd` with no arguments opens the **interactive button-driven TUI** (`menu` / `ui` / `tui`).
 
 **Bilingual English & Russian (`EN / RU`) interface:** Pass `--lang en` or `--lang ru` (or set `QUINTESSENTIA_LANG=en|ru`) on any command (including `--help`), press **`[L]`** inside the interactive TUI, run `/lang en|ru` inside `quint chat`, or click the **`EN / RU`** button in the LAN Web UI.
 
@@ -70,7 +82,7 @@ One-button launchers pick the local environment automatically: `./quint` on Linu
 ./quint                                                       # interactive button-driven TUI (arrow keys, [L] EN/RU)
 ./quint --lang ru menu                                        # launch interactive TUI directly in Russian
 ./quint --lang en --help                                      # full CLI help in English (or --lang ru for Russian)
-./quint doctor                                                # GPU, model, V4 Q1, MTP head, RSSF plan, HUD, LAN
+./quint doctor [--model 1] [--device auto|cpu]                # GPU, VRAM plan, V4 Q1, MTP, RSSF & HUD readiness, LAN
 ./quint models                                                # numbered local model catalog
 ./quint ask --model 1 "Hello"                                 # default V4 Q1 cubes + anti-loop profile
 echo "Summarize this" | ./quint ask --model 1 --no-think      # piped stdin prompt support
@@ -85,11 +97,12 @@ echo "Summarize this" | ./quint ask --model 1 --no-think      # piped stdin prom
 ./quint discover                                              # find Quintessentia servers on the LAN
 ```
 
+- **Diagnostics (`quint doctor`):** inspects CUDA/NVML availability, `--device auto|cpu`, `--vram-mode`, `--weight-format`, `--feedback-mode`, `--q1-planes`, `--q1-early-stop` / `--no-q1-early-stop`, `--max-slot-mib`, `--prefill-wavefront`, MTP speculation readiness (`--no-mtp`, `--speculation`, `--mtp-head`, `--mtp-head-budget-mib`), RSSF balance status (`--rssf on|off`), Desktop HUD availability (`quint hud`; `--hud` applies to `ask`/`bench`/`chat`/`serve`), LAN IPv4 addresses, and optional `--json-out`.
 - **Live 0-ms Q1 precision switching:** change active Q1 bit-planes on the fly without reloading weights via `/k <1..loaded>` in `quint chat`, keys `1..9` in the `serve` console, clickable `Q1 K` buttons in the Web UI, or `POST /api/q1`.
-- **Disk-backed Token Ledger & context compaction (`--token-ledger` / `--session-id`):** persists exact committed `token_ids` (`active_window.json`) and non-destructive history (`ledger.jsonl`) bound by tokenizer SHA-256 fingerprint for 100% deterministic retokenization across restarts and edits, with non-destructive epoch compaction via `/compact <summary>` or `POST /api/compact`.
+- **Disk-backed Token Ledger & context compaction (`--token-ledger` / `--session-id` / `QUINTESSENTIA_TOKEN_LEDGER_DIR`):** persists exact committed `token_ids` (`active_window.json`) and non-destructive history (`ledger.jsonl`, defaulting to `sessions/` unless overridden by `QUINTESSENTIA_TOKEN_LEDGER_DIR`) bound by tokenizer SHA-256 fingerprint for deterministic retokenization across restarts and edits, with non-destructive epoch compaction via `/compact <summary>` or `POST /api/compact`.
 - **`--mode default` (default):** unlimited output until natural EOS (`--max-tokens 0`) with anti-loop GPU sampling tuned separately for `<think>` and `--no-think`. Any explicit sampling flag (`--temperature`, `--top-p`, `--top-k`, `--presence-penalty`, `--repetition-penalty`, `--seed`) overrides the profile.
 - **`--mode custom`:** raw manual control (deterministic greedy unless sampling flags are passed).
-- **`--rssf on|off`:** cleanly enables or disables the 4-layer RSSF/Volterra/FDS dynamic balance operators for A/B testing.
+- **`--rssf on|off`:** cleanly enables or disables the 4-layer RSSF/Volterra/FDS dynamic balance operators across `doctor`, `ask`, `bench`, `chat`, and `serve` for A/B testing.
 
 ### Model downloads and preparation
 
@@ -123,8 +136,21 @@ free reading, so another process's allocation enters the startup budget.
 
 If the model fits in VRAM, every layer stays resident. When weights exceed available VRAM,
 V4 `q1_cubes` streams remaining trunk layers and routed MoE experts dynamically within the
-available GPU/host/disk budget without OOM. Legacy `bf16`/`q4`/`q6` modes retain the bounded
+available GPU/host/disk budget. Legacy `bf16`/`q4`/`q6` modes retain the bounded
 rotating-slot ring pipeline.
+
+MoE expert caches scale with measured memory instead of fixed 3 GiB GPU or 2–5 GiB
+host limits. GPU cache space comes from the weight budget after trunk and workspace
+reserves; host caches use a proportional share of available RAM. Under WSL, the host
+budget also checks Windows physical and commit headroom. If that measurement fails,
+optional host caching is disabled and disk streaming remains available. Experts are
+still loaded on demand; sufficient cache capacity does not preload the whole model.
+
+CLI/TUI `--ram-pool auto` physically locks a reusable host-RAM arena, with an operator
+ceiling of 75% of Windows physical RAM; `10GiB`, `75%`, and `off` are also accepted.
+The engine reports the actual OS grant separately from this ceiling. Host caches
+use free capacity inside the already reserved arena. See [RAM pool controls and
+platform verification](HOST_RAM_POOL_RU.md) for WSL limits and Windows coverage.
 
 Requests exceeding `--max-context` (prompt + requested output) are rejected before prefill
 rather than silently truncating history. Prompts are prefilled in chunks (`--prefill-chunk`,
@@ -151,7 +177,7 @@ default 512 tokens), projecting only the last position onto vocabulary logits wh
 
 ### Q1 Cubes V4 + Resident Native MTP + 4-Layer RSSF Balance (`--weight-format auto`) — 2026-11-27
 
-Measured live on **NVIDIA GeForce RTX 3060 Ti 8 GB** (WSL 2 native `ext4`, isolated multi-turn suites; peak decode throughput & peak VRAM):
+Historical release benchmark measured live on **NVIDIA GeForce RTX 3060 Ti 8 GB** (WSL 2 native `ext4`, isolated multi-turn suites; peak decode throughput & peak VRAM — requires WSL + GPU re-verification after post-2.2.0 updates):
 
 | Scale | Checkpoint | Disk | Q1 / Placement | Best Decode | Peak VRAM | Notes |
 |---|---|---:|---|---:|---:|---|
@@ -181,11 +207,25 @@ Measured live on **NVIDIA GeForce RTX 3060 Ti 8 GB** (WSL 2 native `ext4`, isola
 
 ## Tests
 
+**Linux / WSL 2 / CI (CPU-only contract):**
+
 ```bash
-python -m pytest tests -q
+CUDA_VISIBLE_DEVICES="" PYTORCH_NVML_BASED_CUDA_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
+  HF_HUB_OFFLINE=1 QUINTESSENTIA_TOKEN_LEDGER_DIR=/tmp/quintessentia-sessions \
+  python -B -m pytest tests -p no:cacheprovider -q
 ```
 
-CPU tests run anywhere; CUDA and model-dependent tests run automatically when an NVIDIA GPU and local checkpoints are present.
+**Windows PowerShell (CPU-safe when `torch==2.6.0+cu124` is installed, zero repo cache/session writes):**
+
+```powershell
+$env:CUDA_VISIBLE_DEVICES = ""
+$env:PYTORCH_NVML_BASED_CUDA_CHECK = "1"
+$env:PYTHONDONTWRITEBYTECODE = "1"
+$env:QUINTESSENTIA_TOKEN_LEDGER_DIR = "$env:TEMP\quintessentia-sessions"
+.\.venv\Scripts\python.exe -B -m pytest tests -p no:cacheprovider -q
+```
+
+Setting `PYTORCH_NVML_BASED_CUDA_CHECK=1` alongside `CUDA_VISIBLE_DEVICES=""` is required on Windows with `torch 2.6.0+cu124` so `torch.cuda.is_available()` accurately reports `False`. CUDA/NVRTC, LAN server, and local-checkpoint tests skip or require CUDA/GPU and local fixtures.
 
 ## License & acknowledgments
 
@@ -195,3 +235,6 @@ Quintessentia is an independent project licensed under [Apache-2.0](LICENSE), wi
 - **Colibrì:** Vincenzo Fornaro / JustVugg and contributors — [original project](https://github.com/JustVugg/colibri).
 
 Upstream names and marks do not imply endorsement; see [NOTICE](NOTICE), [asset sources](assets/README.md), and [CHANGELOG.md](CHANGELOG.md).
+
+
+The dated 2026-11-28 [current knowledge graph and audit state](GRAPHIFY_CURRENT_RU.md) connects source code, controls, author requirements and verification receipts.

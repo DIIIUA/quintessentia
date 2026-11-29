@@ -1,0 +1,32 @@
+{
+  "date": "2026-11-29",
+  "scope": "pre-Desktop original-reference baseline; not a fresh benchmark of every release path",
+  "model": "empero-ai/Qwythos-9B-v2",
+  "revision": "2178f73a9b5ea28ccd8f6096ef6bac5cd59c9d8b",
+  "reference": {
+    "implementation": "independent Transformers 5.24.0 / PyTorch 2.14.1+cu126 BF16",
+    "small_parameters": "225 original author parameters fetched directly",
+    "large_matrices": "local BF16 GGUF decoded with independent gguf 0.19.0, official permutation inverted",
+    "provenance_check": "28 author matrix slices matched bitwise; complete large-matrix byte identity not verified",
+    "lm_head": "full BF16 GEMM reference",
+    "teacher_forcing": true,
+    "predictions": 254,
+    "vocabulary": 248320,
+    "texts": "two EN/RU sequences of 128 tokens each"
+  },
+  "results_rounded": [
+    {"k":5,"root_bits":8,"head_planes":5,"kl_nats":0.013603,"top1_pct":88.98,"original_ppl":17.3501,"engine_ppl":17.6178},
+    {"k":8,"root_bits":8,"head_planes":8,"kl_nats":0.004366,"top1_pct":96.06,"original_ppl":17.3501,"engine_ppl":17.2965}
+  ],
+  "separate_http_generation": {
+    "k":5,"prompt_tokens":89,"generated_tokens":193,"decode_tok_s":55.34,
+    "request_seconds":8.628,"request_tok_s":22.37,"mtp":true,"ram_pool":"auto",
+    "not_a_30k_context_test":true
+  },
+  "limits": [
+    "k=8 generation speed was not measured",
+    "MTP/CUDAGraph quality not covered by the teacher-forced reference",
+    "GPT-OSS and Huihui full original-model quality references remain pending",
+    "No universal quality threshold or complete-model certification follows from these short sequences"
+  ]
+}

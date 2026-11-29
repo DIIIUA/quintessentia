@@ -1,0 +1,30 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { ToolCall, Json } from "./api";
+import type { Approval } from "./agent";
+import { loadOptions, permissionKey, saveOptions } from "./options";
+import type { PendingApproval } from "./screens/AgentPanel";
+export function askApproval(tool: string, args: Json, workspace: string, signal: AbortSignal, show: (value: PendingApproval | null) => void): Promise<Approval> {
+  const key = permissionKey(workspace, tool);
+  if (signal.aborted) return Promise.reject(new DOMException("Paused", "AbortError"));
+  if (loadOptions().alwaysAllow.includes(key)) return Promise.resolve("always");
+  return new Promise((resolve, reject) => {
+    const abort = () => { show(null); reject(new DOMException("Paused", "AbortError")); };
+    signal.addEventListener("abort", abort, { once: true });
+    show({ tool, args, workspace, decide: decision => {
+      signal.removeEventListener("abort", abort); show(null);
+      if (decision === "always") { const options = loadOptions(); saveOptions({ ...options, alwaysAllow: [...new Set([...options.alwaysAllow, key])] }); }
+      resolve(decision);
+    } });
+  });
+}
+export async function executeNative(runId: string, workspace: string, call: Pick<ToolCall, "function">, args: Json, signal: AbortSignal, bindings = new Map<string, { server_id: string; name: string }>()) {
+  const mcp = bindings.get(call.function.name);
+  const request = { runId, workspace, tool: mcp ? "mcp_call" : call.function.name, arguments: mcp ? { ...mcp, arguments: args } : args };
+  if (signal.aborted) throw new DOMException("Paused", "AbortError");
+  const grant = await invoke<string>("agent_authorize", { request });
+  if (signal.aborted) throw new DOMException("Paused", "AbortError");
+  const abort = () => { void invoke("agent_cancel", { runId }).catch(() => {}); };
+  signal.addEventListener("abort", abort, { once: true });
+  try { const result = await invoke("agent_execute", { request, grant }); if (signal.aborted) throw new DOMException("Command interrupted; inspect its effects", "AbortError"); return result; }
+  finally { signal.removeEventListener("abort", abort); }
+}

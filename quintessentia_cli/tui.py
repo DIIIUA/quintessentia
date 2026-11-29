@@ -49,6 +49,7 @@ KL_TARGET_CHOICES = (0.01, 0.02, 0.05, 0.10, 0.20)
 SPEC_CHOICES = ("auto", "off", "lookup", "native", "q1")
 VRAM_CHOICES = ("normal", "turbo")
 DEVICE_CHOICES = ("auto", "cpu")
+RAM_POOL_CHOICES = ('auto', 'off', '2GiB', '4GiB', '6GiB', '8GiB', '10GiB', '50%', '75%')
 
 
 @dataclass
@@ -68,6 +69,8 @@ class TuiConfig:
     max_q1_planes: int = 8
     device: str = "auto"
     vram_mode: str = "normal"
+    ram_pool: str = 'auto'
+    expert_relay: bool = False
     speculation: str = "auto"
     rssf: str = "on"
     token_ledger: bool = True
@@ -135,12 +138,17 @@ class TuiConfig:
             argv += ["--model", str(self.model)]
 
         argv += ["--device", self.device, "--vram-mode", self.vram_mode, "--weight-format", self.weight_format]
+        argv += ['--ram-pool', self.ram_pool]
 
         is_q1_capable = self.weight_format in ("auto", "q1_cubes", "q1")
         if act == "doctor":
             if is_q1_capable and self.k_mode == "manual":
                 argv += ["--q1-planes", str(int(self.q1_planes))]
             return argv
+
+        if self.expert_relay and is_q1_capable:
+            argv += ['--expert-relay']
+
 
         if is_q1_capable:
             if self.k_mode == "manual":
@@ -673,10 +681,22 @@ def _build_menu_rows(cfg: TuiConfig, models: list[dict[str, Any]]) -> list[dict[
             "hint": "normal / turbo",
         },
         {
+            'id': 'ram_pool',
+            'label': tr('Reserved RAM pool', 'Закреплённый пул RAM', lang=lang),
+            'value': f'◂ {cfg.ram_pool} ▸',
+            'hint': tr('arrows: presets; Enter: auto / off / GiB / %', 'стрелки: варианты; Enter: auto / off / ГиБ / %', lang=lang),
+        },
+        {
             "id": "speculation",
             "label": tr("Speculation / MTP", "Спекуляция / MTP", lang=lang),
             "value": f"◂ {cfg.speculation} ▸",
             "hint": "auto / off / lookup / native / q1",
+        },
+        {
+            'id': 'expert_relay',
+            'label': tr('Expert warmup (ABC)', 'Прогрев экспертов (ABC)', lang=lang),
+            'value': _fmt_on_off(cfg.expert_relay, lang=lang),
+            'hint': tr('Future MoE layers from the prefill map', 'Будущие слои MoE по карте prefill', lang=lang),
         },
         {
             "id": "rssf",
@@ -975,8 +995,20 @@ def run_tui(*, quintessentia_root: str | Path | None = None, lang: str | None = 
                 cfg.device = _cycle(DEVICE_CHOICES, cfg.device, step)
             elif rid == "vram_mode" and step:
                 cfg.vram_mode = _cycle(VRAM_CHOICES, cfg.vram_mode, step)
+            elif rid == 'ram_pool' and step and key != 'ENTER':
+                cfg.ram_pool = _cycle(RAM_POOL_CHOICES, cfg.ram_pool, step)
+            elif rid == 'ram_pool' and key == 'ENTER':
+                from .host_memory_pool import pool_size_arg
+                value = _prompt_line(tr('RAM pool', 'Пул RAM', lang=cur_lang), cfg.ram_pool)
+                if value:
+                    try:
+                        cfg.ram_pool = pool_size_arg(value)
+                    except ValueError as exc:
+                        status_msg = str(exc)
             elif rid == "speculation" and step:
                 cfg.speculation = _cycle(SPEC_CHOICES, cfg.speculation, step)
+            elif rid == 'expert_relay' and step:
+                cfg.expert_relay = not cfg.expert_relay
             elif rid == "rssf" and step:
                 cfg.rssf = "off" if cfg.rssf == "on" else "on"
             elif rid == "token_ledger" and step:

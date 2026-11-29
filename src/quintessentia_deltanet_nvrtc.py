@@ -1053,7 +1053,9 @@ def nvrtc_chunk_gated_delta_rule(
         # Pure canonical Mirror Equality accelerator placement — ZERO hardcoded length thresholds!
         # Buckets by log2(seq_len) so each sequence regime self-selects NVRTC vs FLA on this GPU.
         seq_len = int(query.shape[1])
-        bucket = seq_len.bit_length()
+        bucket = (seq_len.bit_length(), str(query.device), str(query.dtype),
+                  tuple(query.shape[2:]), tuple(value.shape[2:]),
+                  bool(use_qk_l2norm_in_kernel), bool(output_final_state), initial_state is not None)
         router = get_deltanet_mirror_router()
 
         def _run_nvrtc():
@@ -1076,7 +1078,17 @@ def nvrtc_chunk_gated_delta_rule(
         def _is_valid(res) -> bool:
             if not isinstance(res, tuple) or len(res) < 1 or not isinstance(res[0], torch.Tensor):
                 return False
-            return bool(torch.isfinite(res[0]).all().item())
+            return all(t is None or bool(torch.isfinite(t).all().item()) for t in res)
+
+        def _equivalent(primary, candidate) -> bool:
+            # Finiteness alone cannot qualify an alternate recurrent kernel:
+            # a different final state changes every subsequent decode step.
+            if not torch.allclose(primary[0].float(), candidate[0].float(), rtol=0, atol=1e-3):
+                return False
+            if output_final_state:
+                return candidate[1] is not None and torch.allclose(
+                    primary[1].float(), candidate[1].float(), rtol=0, atol=1e-5)
+            return True
 
         out, chosen = router.select_and_run(
             bucket=bucket,
@@ -1086,6 +1098,7 @@ def nvrtc_chunk_gated_delta_rule(
             candidate_fn=_run_fla,
             is_cuda=True,
             validate_fn=_is_valid,
+            equivalence_fn=_equivalent,
         )
         stat_key = "fla_chunk_gated_delta_rule" if chosen == "fla" else "chunk_gated_delta_rule"
         KERNEL_CALL_STATS[stat_key] = KERNEL_CALL_STATS.get(stat_key, 0) + 1
@@ -1210,6 +1223,8 @@ def patch_modeling_module(mod: Any) -> bool:
         def _conv_fn(hidden_states, weight, bias=None, activation=None, _fb=raw_fn, **kwargs):
             return nvrtc_causal_conv1d_fn(hidden_states, weight, bias=bias, activation=activation, _fallback=_fb, **kwargs)
 
+        _conv_fn._quintessentia_nvrtc_patch = True
+        _conv_fn.__wrapped__ = raw_fn
         mod.causal_conv1d_fn = _conv_fn
         patched = True
 
@@ -1221,6 +1236,8 @@ def patch_modeling_module(mod: Any) -> bool:
                 hidden_states, conv_state, weight, bias=bias, activation=activation, _fallback=_fb, **kwargs
             )
 
+        _conv_upd._quintessentia_nvrtc_patch = True
+        _conv_upd.__wrapped__ = raw_upd
         mod.causal_conv1d_update = _conv_upd
         patched = True
 
@@ -1252,6 +1269,8 @@ def patch_modeling_module(mod: Any) -> bool:
                 **kwargs,
             )
 
+        _rec_fn._quintessentia_nvrtc_patch = True
+        _rec_fn.__wrapped__ = raw_rec
         mod.torch_recurrent_gated_delta_rule = _rec_fn
         patched = True
 
@@ -1285,6 +1304,8 @@ def patch_modeling_module(mod: Any) -> bool:
                 **kwargs,
             )
 
+        _chk_fn._quintessentia_nvrtc_patch = True
+        _chk_fn.__wrapped__ = raw_chk
         mod.torch_chunk_gated_delta_rule = _chk_fn
         patched = True
 
@@ -1366,5 +1387,80 @@ def install_deltanet_nvrtc_kernels(
                         submod.forward = types.MethodType(_make_zc_fwd(orig_f, eps_v), submod)
                         submod._quintessentia_nvrtc_norm = True
                         counts["rmsnorm_zero_centered"] += 1
+
+    return counts
+
+
+_CPU_GUARD_KERNELS = (
+    "torch_chunk_gated_delta_rule",
+    "torch_recurrent_gated_delta_rule",
+    "causal_conv1d_fn",
+    "causal_conv1d_update",
+)
+
+
+def _guard_modeling_module_for_cpu(mod: Any) -> int:
+    """Wrap @use_kernel_func_from_hub functions on `mod` to unwrap pure PyTorch for CPU tensors."""
+    if mod is None:
+        return 0
+    wrapped = 0
+    for fn_name in _CPU_GUARD_KERNELS:
+        fn = getattr(mod, fn_name, None)
+        if not callable(fn):
+            continue
+        if getattr(fn, "_quintessentia_cpu_guard", False) or getattr(fn, "_quintessentia_nvrtc_patch", False):
+            continue
+        raw_fn = inspect.unwrap(fn)
+        if raw_fn is fn:
+            continue
+
+        def _make_cpu_guard(orig_fn: Callable, unwrapped_fn: Callable) -> Callable:
+            def _guard(*args: Any, **kwargs: Any) -> Any:
+                first_t = next((a for a in args if isinstance(a, torch.Tensor)), None)
+                if first_t is None:
+                    first_t = next((v for v in kwargs.values() if isinstance(v, torch.Tensor)), None)
+                if first_t is not None and not first_t.is_cuda:
+                    return unwrapped_fn(*args, **kwargs)
+                return orig_fn(*args, **kwargs)
+
+            _guard._quintessentia_cpu_guard = True
+            _guard.__wrapped__ = unwrapped_fn
+            return _guard
+
+        setattr(mod, fn_name, _make_cpu_guard(fn, raw_fn))
+        wrapped += 1
+    return wrapped
+
+
+def install_cpu_safe_kernel_guards(model: Any = None) -> dict[str, int]:
+    """Ensure `@use_kernel_func_from_hub` functions unwrap to pure PyTorch on CPU tensors."""
+    counts = {"guarded_modules": 0, "guarded_functions": 0}
+    seen_mods: set[int] = set()
+
+    def _visit(mod: Any) -> None:
+        if mod is None or id(mod) in seen_mods:
+            return
+        seen_mods.add(id(mod))
+        n = _guard_modeling_module_for_cpu(mod)
+        if n > 0:
+            counts["guarded_modules"] += 1
+            counts["guarded_functions"] += n
+
+    for mod_name in _TARGET_MODELING_MODULES + (
+        "transformers.models.mamba.modeling_mamba",
+        "transformers.models.mamba2.modeling_mamba2",
+    ):
+        loaded = sys.modules.get(mod_name)
+        if loaded is not None:
+            _visit(loaded)
+
+    if model is not None:
+        _visit(inspect.getmodule(type(model)))
+        inner = getattr(model, "model", None)
+        if inner is not None:
+            _visit(inspect.getmodule(type(inner)))
+            lm = getattr(inner, "language_model", None)
+            if lm is not None:
+                _visit(inspect.getmodule(type(lm)))
 
     return counts

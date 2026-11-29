@@ -4,12 +4,27 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VRAM_MODES = ("normal", "turbo")
 _MIB = 1024 ** 2
 _GIB = 1024 ** 3
+
+_RC_WARN_LOCK = threading.Lock()
+_RC_WARNED: set[str] = set()
+
+
+def _warn_runtime_config_once(key: str, message: str) -> None:
+    with _RC_WARN_LOCK:
+        if key in _RC_WARNED or len(_RC_WARNED) >= 32:
+            return
+        _RC_WARNED.add(key)
+    try:
+        print(f"[quintessentia_runtime_config] WARNING: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
 
 
 def find_quintessentia_root(explicit_root=None):
@@ -236,8 +251,8 @@ def _query_physical_avail_vram(device: Any, plan: Any) -> tuple[int | None, int]
                 free_b = min(free_b, p_free)
             if p_tot > 0:
                 tot_b = min(tot_b, p_tot)
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_runtime_config_once("nvml_probe", f"Physical VRAM NVML probe fallback to CUDA counter: {exc}")
         reserved_b = int(torch.cuda.memory_reserved(device))
         allocated_b = int(torch.cuda.memory_allocated(device))
         planned_weights = int(getattr(plan, "weights_bytes", 0) or 0) if plan is not None else 0
@@ -249,7 +264,8 @@ def _query_physical_avail_vram(device: Any, plan: Any) -> tuple[int | None, int]
             max(0, free_b + max(0, reserved_b - allocated_b) - pending_weights),
         )
         return avail_vram, tot_b
-    except Exception:
+    except Exception as exc:
+        _warn_runtime_config_once("cuda_avail_vram", f"CUDA physical VRAM query failed: {exc}")
         return None, 0
 
 
@@ -359,6 +375,10 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
                     )
                 n_full = max(1, n_full)
                 avail_ram = _available_host_ram_bytes()
+                from .host_memory_pool import active_pool
+                pool = active_pool()
+                if pool is not None:
+                    avail_ram = pool.available_bytes
                 if n_full > 2 and avail_ram > 0:
                     ram_kv_budget = max(0, int(avail_ram * 0.35))
                     ram_ctx = ram_kv_budget // kv_per_tok

@@ -8,6 +8,8 @@ execution on our Ampere 1-bit Tensor Core (`b1.mma.and.popc`) and FWHT GEMV NVRT
 """
 from __future__ import annotations
 
+from quintessentia_cli.host_memory_pool import pooled_empty, pooled_cpu, PoolExhausted
+
 import math
 import time
 from collections import Counter, OrderedDict
@@ -662,6 +664,38 @@ class BinaryHalvingQ1Linear(nn.Module):
         return F.linear(x, w, b)
 
 
+def _coalesced_router_to_host(
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> Tuple[List[List[int]], List[List[float]]]:
+    """Transfer router (top_k_index, top_k_weights) to host in a single coalesced pass."""
+    if top_k_index.numel() == 0:
+        return [], []
+    if top_k_index.device.type == "cpu" and top_k_weights.device.type == "cpu":
+        return top_k_index.detach().tolist(), top_k_weights.detach().float().tolist()
+    if (
+        top_k_index.device.type == "cuda"
+        and top_k_weights.device == top_k_index.device
+        and top_k_index.ndim == 2
+        and top_k_weights.shape == top_k_index.shape
+    ):
+        k_width = int(top_k_index.shape[-1])
+        packed = torch.cat(
+            [
+                top_k_index.detach().to(torch.int32).view(torch.float32),
+                top_k_weights.detach().to(torch.float32),
+            ],
+            dim=-1,
+        )
+        host_buf = pooled_empty(packed.shape, dtype=torch.float32, pin_memory=True, pool_tag='q1_reader')
+        host_buf.copy_(packed, non_blocking=True)
+        torch.cuda.current_stream(top_k_index.device).synchronize()
+        idx_cpu = host_buf[:, :k_width].contiguous().view(torch.int32).tolist()
+        w_cpu = host_buf[:, k_width:].tolist()
+        return idx_cpu, w_cpu
+    return top_k_index.detach().cpu().tolist(), top_k_weights.detach().float().cpu().tolist()
+
+
 class BinaryHalvingMoEExperts(nn.Module):
     """MoE routed experts sliced into a Binary Halving Q1 Tree (`root_bits` Q1 cubes per expert).
 
@@ -948,8 +982,7 @@ class BinaryHalvingModelSlicer:
             top_k_weights: torch.Tensor,
         ) -> torch.Tensor:
             out_flat = torch.zeros_like(hidden_states)
-            idx_cpu = top_k_index.detach().cpu().tolist()
-            w_cpu = top_k_weights.detach().float().cpu().tolist()
+            idx_cpu, w_cpu = _coalesced_router_to_host(top_k_index, top_k_weights)
             by_exp: Dict[int, Tuple[List[int], List[int], List[float]]] = {}
             for tok_i, (row_e, row_w) in enumerate(zip(idx_cpu, w_cpu)):
                 for k_pos, (eid, rw) in enumerate(zip(row_e, row_w)):
@@ -1483,7 +1516,7 @@ def carve_trunk_mirror_q1(
         depth = int(math.log2(int(root_bits)))
         if use_fwht:
             row_scale, col_scale, w_eq = sinkhorn_equilibrate(weight, iters=sinkhorn_iters)
-            u = fwht_block(w_eq, 64).to(torch.float32)
+            u = _fwht_block_inplace_f32(w_eq, 64)
         else:
             row_scale = torch.ones((n,), dtype=torch.bfloat16, device=dev)
             col_scale = torch.ones((k,), dtype=torch.bfloat16, device=dev)
@@ -1604,7 +1637,7 @@ def carve_q1_mirror_crystal(
         target_min = max(1, min(target_max, int(min_cubes)))
         if use_fwht:
             row_scale, col_scale, w_eq = sinkhorn_equilibrate(weight, iters=sinkhorn_iters)
-            u = fwht_block(w_eq, 64).to(torch.float32)
+            u = _fwht_block_inplace_f32(w_eq, 64)
         else:
             row_scale = torch.ones((n,), dtype=torch.bfloat16, device=dev)
             col_scale = torch.ones((k,), dtype=torch.bfloat16, device=dev)
@@ -1708,21 +1741,52 @@ def carve_q1_cubes_incremental(
         and 1 <= target <= 16
         and int(root_bits) in (2, 4, 8, 16)
     ):
-        from src.pure_mirror_agents_nvrtc import launch_pure_mirror_carve_q1_ballot
+        from src.pure_mirror_agents_nvrtc import (
+            launch_pure_mirror_carve_q1_ballot,
+            launch_pure_mirror_sinkhorn_l2,
+        )
 
         dev = weight.device
         n, k = int(weight.shape[0]), int(weight.shape[1])
         depth = int(math.log2(int(root_bits)))
-        if use_fwht:
-            row_scale, col_scale, w_eq = sinkhorn_equilibrate(weight, iters=sinkhorn_iters)
-            u = fwht_block(w_eq, 64).to(torch.float32)
+        if use_fwht and weight.dtype == torch.bfloat16 and n * k > 12_000_000 and n > 2048:
+            # Row-chunked Sinkhorn(apply=False) + FWHT + ballot keeps peak scratch <=32 MiB
+            # instead of allocating a contiguous 192+ MiB FP32 matrix (prevents WDDM 8 GiB OOM!).
+            row_scale, col_scale, _ = launch_pure_mirror_sinkhorn_l2(weight, iters=sinkhorn_iters, apply=False)
+            ng = k // 64
+            k8 = k // 8
+            pk = torch.empty((target, n, k8), dtype=torch.uint8, device=dev)
+            qs = torch.empty((1, n, ng), dtype=torch.bfloat16, device=dev)
+            qz = torch.empty((n, ng), dtype=torch.bfloat16, device=dev)
+            inv_col = (1.0 / col_scale.float().clamp_min(1e-8)).unsqueeze(0)
+            chunk_rows = 2048
+            for r0 in range(0, n, chunk_rows):
+                r1 = min(n, r0 + chunk_rows)
+                inv_r = (1.0 / row_scale[r0:r1].float().clamp_min(1e-8)).unsqueeze(1)
+                w_eq_c = (weight[r0:r1].float() * inv_r * inv_col).contiguous()
+                u_c = fwht_block(w_eq_c, 64).to(torch.float32)
+                del w_eq_c
+                pk_c, qs_c, qz_c, _, _ = launch_pure_mirror_carve_q1_ballot(
+                    u_c, row_scale[r0:r1], root_bits=int(root_bits), max_cubes=target, x_rot=None
+                )
+                pk[:, r0:r1].copy_(pk_c)
+                qs[:, r0:r1].copy_(qs_c)
+                qz[r0:r1].copy_(qz_c)
+                del u_c, pk_c, qs_c, qz_c
         else:
-            row_scale = torch.ones((n,), dtype=torch.bfloat16, device=dev)
-            col_scale = torch.ones((k,), dtype=torch.bfloat16, device=dev)
-            u = weight.to(torch.float32)
-        pk, qs, qz, _, _ = launch_pure_mirror_carve_q1_ballot(
-            u, row_scale, root_bits=int(root_bits), max_cubes=target, x_rot=None
-        )
+            if use_fwht:
+                row_scale, col_scale, w_eq = sinkhorn_equilibrate(weight, iters=sinkhorn_iters)
+                u = _fwht_block_inplace_f32(w_eq, 64)
+            else:
+                row_scale = torch.ones((n,), dtype=torch.bfloat16, device=dev)
+                col_scale = torch.ones((k,), dtype=torch.bfloat16, device=dev)
+                u = weight.to(torch.float32)
+            pk, qs, qz, _, _ = launch_pure_mirror_carve_q1_ballot(
+                u, row_scale, root_bits=int(root_bits), max_cubes=target, x_rot=None
+            )
+            del u
+            if use_fwht:
+                del w_eq
         tensors = {
             "packed_lo": pk,
             "qscale": qs,
@@ -1756,6 +1820,17 @@ def carve_q1_cubes_incremental(
         compute_diagnostics=False,
     )
     return carver.carve_until(num_cubes)
+
+
+def _fwht_block_inplace_f32(w_eq: torch.Tensor, group_size: int = 64, chunk_rows: int = 2048) -> torch.Tensor:
+    """Apply block FWHT row-by-row in-place on FP32 CUDA weights to avoid a 192+ MiB peak OOM spike."""
+    if w_eq.is_cuda and w_eq.dtype == torch.float32 and w_eq.ndim == 2 and int(w_eq.shape[0]) > chunk_rows:
+        n = int(w_eq.shape[0])
+        for r0 in range(0, n, chunk_rows):
+            r1 = min(n, r0 + chunk_rows)
+            w_eq[r0:r1].copy_(fwht_block(w_eq[r0:r1], group_size))
+        return w_eq
+    return fwht_block(w_eq, group_size).to(torch.float32)
 
 
 def _tensor_dict_bytes(d: Dict[str, torch.Tensor]) -> int:
@@ -1877,18 +1952,20 @@ class LazyMoEBinaryHalvingCache:
         self.routed_slots_executed: int = 0
         self.cold_experts_rested: int = 0
         self.cold_disk_reads_avoided: int = 0
+        self.host_admission_failures: int = 0
         if self.imprint_puzzle_enabled:
             ck, mk, rk, sk = self.imprint_depths
             if self.feedback_mode == "mirror_scales":
                 from src.mirror_scales_v4 import MirrorIsolatedMoEOverlayV4
                 self._imprint_overlay = MirrorIsolatedMoEOverlayV4(
                     self,
+                    enable_relay=self.enable_expert_relay,
                     core_k=ck,
                     mid_k=mk,
                     rim_k=rk,
                     shell_k=sk,
                     min_shed_k=sk,
-                    rest_tol=0.24 if self.expert_rest_tol is None else float(self.expert_rest_tol),
+                    rest_tol=0.0 if self.expert_rest_tol is None else float(self.expert_rest_tol),
                     rest_min=self.expert_rest_min,
                     auto_vram_adapt=self.imprint_auto_vram,
                 )
@@ -1901,7 +1978,7 @@ class LazyMoEBinaryHalvingCache:
                     rim_k=rk,
                     shell_k=sk,
                     min_shed_k=sk,
-                    rest_tol=0.24 if self.expert_rest_tol is None else float(self.expert_rest_tol),
+                    rest_tol=0.0 if self.expert_rest_tol is None else float(self.expert_rest_tol),
                     rest_min=self.expert_rest_min,
                     auto_vram_adapt=self.imprint_auto_vram,
                     fixation_cov_thresh=fixation_cov_thresh,
@@ -1961,8 +2038,14 @@ class LazyMoEBinaryHalvingCache:
                     self._host_eviction_sink(ev_key, ev_gu, ev_dn, old_b)
                 except Exception:
                     pass
-        cpu_gu = {k: (v if v.device.type == "cpu" else v.detach().cpu()) for k, v in gu_t.items()}
-        cpu_dn = {k: (v if v.device.type == "cpu" else v.detach().cpu()) for k, v in dn_t.items()}
+        try:
+            cpu_gu = {k: pooled_cpu(v) for k, v in gu_t.items()}
+            cpu_dn = {k: pooled_cpu(v) for k, v in dn_t.items()}
+        except PoolExhausted:
+            # This copy is optional caching, not required model execution.
+            # Keep computation's original tensors and decline cache admission.
+            self.host_admission_failures += 1
+            return
         self._host_lru[key] = (cpu_gu, cpu_dn, entry_bytes)
         self._host_cached_bytes += entry_bytes
 
@@ -1983,8 +2066,8 @@ class LazyMoEBinaryHalvingCache:
             if self.cache_on_gpu:
                 store_gu, store_dn = gu_t, dn_t
             else:
-                store_gu = {k: v.detach().cpu() for k, v in gu_t.items()}
-                store_dn = {k: v.detach().cpu() for k, v in dn_t.items()}
+                store_gu = {k: pooled_cpu(v) for k, v in gu_t.items()}
+                store_dn = {k: pooled_cpu(v) for k, v in dn_t.items()}
             self._lru[key] = (store_gu, store_dn, entry_bytes)
             self._cached_bytes += entry_bytes
         elif self.host_cache_bytes > 0:
@@ -2248,8 +2331,7 @@ class LazyMoEBinaryHalvingCache:
 
         m_tok, h_dim = int(hidden_states.shape[0]), int(hidden_states.shape[1])
         dev = hidden_states.device
-        idx_cpu = top_k_index.detach().cpu().tolist()
-        w_cpu = top_k_weights.detach().float().cpu().tolist()
+        idx_cpu, w_cpu = _coalesced_router_to_host(top_k_index, top_k_weights)
 
         # Per-token sorted expert plans: descending router weight
         wave0_items: List[Tuple[int, int, int, float]] = []     # (tok_i, eid, k_pos, rw)
@@ -2439,8 +2521,7 @@ class LazyMoEBinaryHalvingCache:
         if self.expert_rest_tol is not None and self.expert_rest_tol > 0.0:
             return self._forward_layer_moe_with_rest(layer_idx, hidden_states, top_k_index, top_k_weights, act_fn)
         out_flat = torch.zeros_like(hidden_states)
-        idx_cpu = top_k_index.detach().cpu().tolist()
-        w_cpu = top_k_weights.detach().float().cpu().tolist()
+        idx_cpu, w_cpu = _coalesced_router_to_host(top_k_index, top_k_weights)
         by_exp: Dict[int, Tuple[List[int], List[int], List[float]]] = {}
         for tok_i, (row_e, row_w) in enumerate(zip(idx_cpu, w_cpu)):
             for k_pos, (eid, rw) in enumerate(zip(row_e, row_w)):
@@ -2571,6 +2652,7 @@ class LazyMoEBinaryHalvingCache:
             "moe_fabric": self.moe_fabric,
             "fabric_calls": self.fabric_calls,
             "expert_rest_tol": self.expert_rest_tol,
+            "host_admission_failures": self.host_admission_failures,
             "expert_rest_min": self.expert_rest_min,
             "routed_slots_total": self.routed_slots_total,
             "routed_slots_executed": self.routed_slots_executed,
@@ -2638,6 +2720,7 @@ class AirLLMLazyBinaryHalvingRunner:
         micro_agent_tol: Optional[float] = None,
         mirror_v4_trunk: bool = False,
         trunk_mirror_tol: float = 0.015,
+        # Intentional V4 M0 trunk early-stop tolerance (entry cone L0..L3 keeps full depth; deeper plateaus cap drop at 1 plane)
         trunk_carve_tol: float = 0.045,
         layer_tensor_keys: Optional[Callable[[int], set[str]]] = None,
     ):
@@ -2672,6 +2755,8 @@ class AirLLMLazyBinaryHalvingRunner:
         self._m0_rssf_info_stops: int = 0
         self._m0_rssf_last: Optional[Dict[str, Any]] = None
         self._trunk_q1_modules: List[BinaryHalvingQ1Linear] = []
+        self._trunk_mirror_anchors: Dict[Tuple[int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._retired_trunk_diff_calls: int = 0
         self._relay = None
         self._relay_pool = None
         self._relay_future = None
@@ -2987,6 +3072,41 @@ class AirLLMLazyBinaryHalvingRunner:
             self._relay_staged = False
             self.relay_disk_prepares += 1
 
+    @staticmethod
+    def _load_linear_weight_and_bias(
+        raw_tensors: Dict[str, torch.Tensor],
+        sub_name: str,
+        transposed_set: Any,
+        device: torch.device,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        w_raw = raw_tensors[f"{sub_name}.weight"].to(device=device, dtype=torch.bfloat16)
+        if sub_name in transposed_set:
+            w_raw = w_raw.t().contiguous()
+        b_raw = raw_tensors.get(f"{sub_name}.bias")
+        b_gpu = None if b_raw is None else b_raw.to(device=device, dtype=torch.bfloat16).contiguous()
+        return w_raw, b_gpu
+
+    def _restore_trunk_anchor_if_any(self, q1_mod: BinaryHalvingQ1Linear, layer_idx: int, sub_name: str) -> None:
+        if not self.mirror_v4_trunk:
+            return
+        anc = self._trunk_mirror_anchors.get((layer_idx, sub_name))
+        if anc is not None:
+            q1_mod.seed_mirror_anchor(anc[0], anc[1])
+
+    def _save_and_retire_submodule(self, module: nn.Module, layer_idx: int, sub_name: str, shell: nn.Module) -> None:
+        try:
+            old_mod = module.get_submodule(sub_name)
+        except AttributeError:
+            old_mod = None
+        if isinstance(old_mod, BinaryHalvingQ1Linear):
+            self._retired_trunk_diff_calls += int(old_mod.mirror_diff_calls)
+            if self.mirror_v4_trunk and old_mod._mirror_x_last is not None and old_mod._mirror_y_last is not None:
+                self._trunk_mirror_anchors[(layer_idx, sub_name)] = (
+                    old_mod._mirror_x_last.detach(),
+                    old_mod._mirror_y_last.detach(),
+                )
+        _set_submodule(module, sub_name, shell)
+
     @torch.no_grad()
     def _prepare_layer_on_B(self, layer_idx: int) -> None:
         raw = self.layer_reader(layer_idx)
@@ -2994,28 +3114,32 @@ class AirLLMLazyBinaryHalvingRunner:
             self._relay.publish_prepared(("raw", raw))
             return
         spec = self._layer_specs[layer_idx]
+        transposed_set = spec.get("transposed_linears", ())
         with torch.cuda.device(self.device), torch.cuda.stream(self._relay_prepare_stream):
-            pkg = {"q1": {}, "other": {}}
+            pkg = {"q1": {}, "other": {}, "buffers": {}}
             for name, (in_f, out_f, bias, depth) in spec['linear_map'].items():
-                w = raw[name+'.weight'].to(device=self.device, dtype=torch.bfloat16)
-                b = raw.get(name+'.bias')
-                b = None if b is None else b.to(device=self.device, dtype=torch.bfloat16)
+                w, b = self._load_linear_weight_and_bias(raw, name, transposed_set, self.device)
                 tree, meta = carve_q1_cubes_incremental(w, depth, root_bits=self.root_bits,
                     group_size=self.group_size, use_fwht=self.use_fwht, sinkhorn_iters=self.sinkhorn_iters)
-                pkg['q1'][name] = dict(tensors=tree, bias=b, meta=meta)
+                pkg['q1'][name] = dict(tensors=tree, bias=b, meta=meta, k_used=int(depth))
                 del w
             for name, dtype in spec['other_params']:
                 if name in raw:
                     pkg['other'][name] = raw[name].to(device=self.device, dtype=dtype)
+            for bname, bdt in spec['other_buffers']:
+                if bname in raw:
+                    pkg['buffers'][bname] = raw[bname].to(device=self.device, dtype=bdt)
             nbytes = sum(_tensor_dict_bytes(v['tensors']) +
                          (0 if v['bias'] is None else v['bias'].numel()*v['bias'].element_size())
                          for v in pkg['q1'].values()) + _tensor_dict_bytes(pkg['other'])
             host = None
             if nbytes <= self.host_cache_bytes:
-                host = {'q1': {name: dict(tensors={k:v.detach().cpu() for k,v in ent['tensors'].items()},
-                         bias=None if ent['bias'] is None else ent['bias'].detach().cpu(), meta=ent['meta'])
+                host = {'q1': {name: dict(tensors={k:pooled_cpu(v) for k,v in ent['tensors'].items()},
+                         bias=None if ent['bias'] is None else pooled_cpu(ent['bias']), meta=ent['meta'],
+                         k_used=int(ent.get('k_used', ent['meta'].root_bits)))
                          for name,ent in pkg['q1'].items()},
-                        'other': {k:v.detach().cpu() for k,v in pkg['other'].items()}}
+                        'other': {k:pooled_cpu(v) for k,v in pkg['other'].items()},
+                        'buffers': {k:pooled_cpu(v) for k,v in pkg['buffers'].items()}}
             ready = torch.cuda.Event(enable_timing=False)
             ready.record(self._relay_prepare_stream)
         self.relay_gpu_prepares += 1
@@ -3083,11 +3207,7 @@ class AirLLMLazyBinaryHalvingRunner:
             carved_cubes = 0
             transposed_set = spec.get("transposed_linears", ())
             for sub_name, (in_f, out_f, has_bias, n_cubes) in spec["linear_map"].items():
-                w_raw = raw_tensors[f"{sub_name}.weight"].to(device=self.device, dtype=torch.bfloat16)
-                if sub_name in transposed_set:
-                    w_raw = w_raw.t().contiguous()
-                b_raw = raw_tensors.get(f"{sub_name}.bias")
-                b_gpu = None if b_raw is None else b_raw.to(device=self.device, dtype=torch.bfloat16).contiguous()
+                w_raw, b_gpu = self._load_linear_weight_and_bias(raw_tensors, sub_name, transposed_set, self.device)
                 eff_max = max(2, n_cubes - int(plane_shed)) if not in_cone else n_cubes
                 min_k = eff_max if in_cone else max(3, eff_max - 1)
                 _m0_b: Dict[str, Any] = {}
@@ -3130,15 +3250,15 @@ class AirLLMLazyBinaryHalvingRunner:
                 host_pkg = {
                     "q1": {
                         sn: {
-                            "tensors": {k: v.detach().cpu() for k, v in ent["tensors"].items()},
-                            "bias": None if ent["bias"] is None else ent["bias"].detach().cpu(),
+                            "tensors": {k: pooled_cpu(v) for k, v in ent["tensors"].items()},
+                            "bias": None if ent["bias"] is None else pooled_cpu(ent["bias"]),
                             "meta": ent["meta"],
                             "k_used": ent["k_used"],
                         }
                         for sn, ent in pkg["q1"].items()
                     },
-                    "other": {k: v.detach().cpu() for k, v in pkg["other"].items()},
-                    "buffers": {k: v.detach().cpu() for k, v in pkg["buffers"].items()},
+                    "other": {k: pooled_cpu(v) for k, v in pkg["other"].items()},
+                    "buffers": {k: pooled_cpu(v) for k, v in pkg["buffers"].items()},
                 }
         return pkg, host_pkg, nbytes, ready, (time.perf_counter() - t0) * 1000.0, False, carved_cubes
 
@@ -3264,6 +3384,7 @@ class AirLLMLazyBinaryHalvingRunner:
                     q1_mod.active_cubes = min(n_cubes, k_used)
                     q1_mod.micro_agent_tol = self.micro_agent_tol
                     q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol
+                    self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
                     _set_submodule(module, sub_name, q1_mod)
                 for pname, dt in other_params:
                     if pname in pkg["other"]:
@@ -3311,6 +3432,7 @@ class AirLLMLazyBinaryHalvingRunner:
                 pkg, _ = cached
                 q1_host = pkg["q1"]
                 other_host = pkg["other"]
+                buffers_host = pkg.get("buffers", {})
                 for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
                     h_entry = q1_host[sub_name]
                     t_gpu = {k: v.to(self.device, non_blocking=True) for k, v in h_entry["tensors"].items()}
@@ -3320,31 +3442,34 @@ class AirLLMLazyBinaryHalvingRunner:
                         in_f, out_f, t_gpu, h_entry["meta"],
                         bias=b_gpu, layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
                     )
-                    q1_mod.active_cubes = min(n_cubes, int(h_entry["meta"].root_bits))
+                    k_used = int(h_entry.get("k_used", h_entry["meta"].root_bits))
+                    q1_mod.active_cubes = min(n_cubes, k_used)
                     q1_mod.micro_agent_tol = self.micro_agent_tol
                     if self.mirror_v4_trunk:
                         in_cone_c = (self.num_layers >= 8 and layer_idx < 4)
                         q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone_c else self.trunk_mirror_tol
+                        self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
                     _set_submodule(module, sub_name, q1_mod)
                 for pname, dt in other_params:
                     if pname in other_host:
                         t_g = other_host[pname].to(self.device, dtype=dt, non_blocking=True)
                         active_bytes += t_g.numel() * t_g.element_size()
                         set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
+                for bname, bdt in other_buffers:
+                    if bname in buffers_host:
+                        b_g = buffers_host[bname].to(self.device, dtype=bdt, non_blocking=True)
+                        set_module_tensor_to_device(module, bname, self.device, value=b_g, dtype=bdt, clear_cache=False)
             else:
                 self.disk_layer_reads += 1
                 raw_tensors = prepared[1] if prepared is not None else self.layer_reader(layer_idx)
                 q1_for_host: Dict[str, Any] = {}
                 other_for_host: Dict[str, torch.Tensor] = {}
+                buffers_for_host: Dict[str, torch.Tensor] = {}
                 keep_in_host = (not is_resident_target) and (self.host_cache_bytes > 0)
 
                 transposed_set = spec.get("transposed_linears", ())
                 for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
-                    w_raw = raw_tensors[f"{sub_name}.weight"].to(device=self.device, dtype=torch.bfloat16)
-                    if sub_name in transposed_set:
-                        w_raw = w_raw.t().contiguous()
-                    b_raw = raw_tensors.get(f"{sub_name}.bias")
-                    b_gpu = None if b_raw is None else b_raw.to(device=self.device, dtype=torch.bfloat16).contiguous()
+                    w_raw, b_gpu = self._load_linear_weight_and_bias(raw_tensors, sub_name, transposed_set, self.device)
                     in_cone = (self.num_layers >= 8 and layer_idx < 4)
                     if self.mirror_v4_trunk:
                         min_k = n_cubes if in_cone else max(3, n_cubes - 1)
@@ -3388,12 +3513,15 @@ class AirLLMLazyBinaryHalvingRunner:
                         q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol
                         if is_resident_target:
                             self._trunk_q1_modules.append(q1_mod)
+                        else:
+                            self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
                     _set_submodule(module, sub_name, q1_mod)
                     if keep_in_host:
                         q1_for_host[sub_name] = {
-                            "tensors": {k: v.detach().cpu() for k, v in t_gpu.items()},
-                            "bias": None if b_gpu is None else b_gpu.detach().cpu(),
+                            "tensors": {k: pooled_cpu(v) for k, v in t_gpu.items()},
+                            "bias": None if b_gpu is None else pooled_cpu(b_gpu),
                             "meta": meta,
+                            "k_used": int(k_used),
                         }
 
                 for pname, dt in other_params:
@@ -3403,13 +3531,15 @@ class AirLLMLazyBinaryHalvingRunner:
                         active_bytes += t_g.numel() * t_g.element_size()
                         set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
                         if keep_in_host:
-                            other_for_host[pname] = t_raw.detach().cpu()
+                            other_for_host[pname] = pooled_cpu(t_raw)
 
                 for bname, bdt in other_buffers:
                     if bname in raw_tensors:
                         b_raw = raw_tensors[bname]
                         b_g = b_raw.to(device=self.device, dtype=bdt)
                         set_module_tensor_to_device(module, bname, self.device, value=b_g, dtype=bdt, clear_cache=False)
+                        if keep_in_host:
+                            buffers_for_host[bname] = pooled_cpu(b_raw)
 
                 del raw_tensors
                 if keep_in_host:
@@ -3422,7 +3552,10 @@ class AirLLMLazyBinaryHalvingRunner:
                             _, (_, old_b) = self._host_cache.popitem(last=False)
                             self._host_cached_bytes -= old_b
                             self.host_cache_evictions += 1
-                        self._host_cache[layer_idx] = ({"q1": q1_for_host, "other": other_for_host}, entry_b)
+                        self._host_cache[layer_idx] = (
+                            {"q1": q1_for_host, "other": other_for_host, "buffers": buffers_for_host},
+                            entry_b,
+                        )
                         self._host_cached_bytes += entry_b
 
             if is_resident_target:
@@ -3483,7 +3616,7 @@ class AirLLMLazyBinaryHalvingRunner:
                     if pinned_tied_pfxs and sub_name.startswith(pinned_tied_pfxs):
                         continue
                     shell = nn.Linear(in_f, out_f, bias=has_bias, device="meta", dtype=torch.bfloat16)
-                    _set_submodule(module, sub_name, shell)
+                    self._save_and_retire_submodule(module, layer_idx, sub_name, shell)
                 for pname, _ in other_params:
                     if pinned_tied_pfxs and pname.startswith(pinned_tied_pfxs):
                         continue
@@ -3507,7 +3640,7 @@ class AirLLMLazyBinaryHalvingRunner:
                     continue
                 # Replace active BinaryHalvingQ1Linear with zero-byte meta nn.Linear shell
                 shell = nn.Linear(in_f, out_f, bias=has_bias, device="meta", dtype=torch.bfloat16)
-                _set_submodule(module, sub_name, shell)
+                self._save_and_retire_submodule(module, layer_idx, sub_name, shell)
             for pname, _ in other_params:
                 if pinned_tied_pfxs and pname.startswith(pinned_tied_pfxs):
                     continue
@@ -3543,11 +3676,7 @@ class AirLLMLazyBinaryHalvingRunner:
         in_cone = (self.num_layers >= 8 and li < 4)
         transposed_set = spec.get("transposed_linears", ())
         for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
-            w_raw = raw_tensors[f"{sub_name}.weight"].to(device=self.device, dtype=torch.bfloat16)
-            if sub_name in transposed_set:
-                w_raw = w_raw.t().contiguous()
-            b_raw = raw_tensors.get(f"{sub_name}.bias")
-            b_gpu = None if b_raw is None else b_raw.to(device=self.device, dtype=torch.bfloat16).contiguous()
+            w_raw, b_gpu = self._load_linear_weight_and_bias(raw_tensors, sub_name, transposed_set, self.device)
             if self.mirror_v4_trunk:
                 min_k = n_cubes if in_cone else max(3, n_cubes - 1)
                 _m0_b: Dict[str, Any] = {}
@@ -3652,8 +3781,11 @@ class AirLLMLazyBinaryHalvingRunner:
                 "enabled": self.mirror_v4_trunk,
                 "projections_carved": self.trunk_projections_carved,
                 "early_stops": self.trunk_early_stops,
-                "diff_q1_calls": sum(int(m.mirror_diff_calls) for m in self._trunk_q1_modules),
-                "anchored_projections": sum(1 for m in self._trunk_q1_modules if m._mirror_x_last is not None),
+                "diff_q1_calls": self._retired_trunk_diff_calls + sum(int(m.mirror_diff_calls) for m in self._trunk_q1_modules),
+                "anchored_projections": (
+                    sum(1 for m in self._trunk_q1_modules if m._mirror_x_last is not None)
+                    + len(self._trunk_mirror_anchors)
+                ),
                 "rssf_balance": (
                     {
                         "projections_observed": self._m0_rssf_obs,
@@ -3691,6 +3823,7 @@ class AirLLMLazyBinaryHalvingRunner:
     def clear_mirror_anchors(self) -> None:
         for mod in self._trunk_q1_modules:
             mod.clear_mirror_anchor()
+        self._trunk_mirror_anchors.clear()
         clear_q1_prefill_scratch()
 
     def close(self) -> None:
@@ -3744,6 +3877,9 @@ def _install_q1_cubes_lm_head(
     group_size: int = 64,
     min_bf16_bytes: int = 256 * 1024**2,
     lm_head_cubes: Optional[int] = None,
+    weight_slice: Any = None,
+    bias_tensor: Optional[torch.Tensor] = None,
+    chunk_rows: int = 2048,
 ) -> bool:
     """Carve a large BF16 `lm_head` (>= 256 MiB) into chunked pure-Q1 cubes (`BinaryHalvingQ1Linear`).
 
@@ -3763,7 +3899,9 @@ def _install_q1_cubes_lm_head(
     if head_mod is None or head_attr is None:
         return False
     w_param = getattr(head_mod, "weight", None)
-    if not isinstance(w_param, torch.Tensor) or w_param.is_meta or not w_param.is_cuda or w_param.ndim != 2:
+    if not isinstance(w_param, torch.Tensor) or w_param.ndim != 2:
+        return False
+    if weight_slice is None and (w_param.is_meta or not w_param.is_cuda):
         return False
     V, K = int(w_param.shape[0]), int(w_param.shape[1])
     if K % 64 != 0 or (V * K * int(w_param.element_size())) < int(min_bf16_bytes):
@@ -3778,9 +3916,18 @@ def _install_q1_cubes_lm_head(
         lm_cubes = max(1, min(int(root_bits), int(lm_head_cubes)))
     else:
         lm_cubes = max(1, min(int(root_bits), max(5, int(cubes_per_proj))))
-    w_bf16 = w_param.detach().to(device=device, dtype=torch.bfloat16).contiguous()
-    lm_bias = None if head_mod.bias is None else head_mod.bias.detach().to(device=device, dtype=torch.bfloat16).contiguous()
-    row_scale, col_scale, _ = launch_pure_mirror_sinkhorn_l2(w_bf16, iters=3, apply=False)
+    w_bf16 = None
+    if weight_slice is None:
+        w_bf16 = w_param.detach().to(device=device, dtype=torch.bfloat16).contiguous()
+        row_scale, col_scale, _ = launch_pure_mirror_sinkhorn_l2(w_bf16, iters=3, apply=False)
+    else:
+        from src.pure_mirror_agents_nvrtc import launch_pure_mirror_sinkhorn_l2_rows
+        if tuple(weight_slice.get_shape()) != (V,K):
+            raise ValueError('Deferred Q1 output head shape does not match the checkpoint')
+        row_scale,col_scale=launch_pure_mirror_sinkhorn_l2_rows(
+            (V,K),lambda start,end:weight_slice[start:end],device,chunk_rows=chunk_rows)
+    bias_source = bias_tensor if bias_tensor is not None else head_mod.bias
+    lm_bias = None if bias_source is None else bias_source.detach().to(device=device,dtype=torch.bfloat16).contiguous()
     ng = K // 64
     k8 = K // 8
     packed_lo = torch.empty((lm_cubes, V, k8), dtype=torch.uint8, device=device)
@@ -3788,11 +3935,13 @@ def _install_q1_cubes_lm_head(
     qzero = torch.empty((V, ng), dtype=torch.bfloat16, device=device)
     inv_col = (1.0 / col_scale.float().clamp_min(1e-8)).unsqueeze(0)
 
-    chunk_rows = 16384
     for r0 in range(0, V, chunk_rows):
         r1 = min(V, r0 + chunk_rows)
         inv_r = (1.0 / row_scale[r0:r1].float().clamp_min(1e-8)).unsqueeze(1)
-        w_eq_c = (w_bf16[r0:r1].float() * inv_r * inv_col).contiguous()
+        weight_tile = (weight_slice[r0:r1].to(device=device,dtype=torch.bfloat16)
+                       if weight_slice is not None else w_bf16[r0:r1])
+        w_eq_c = (weight_tile.float() * inv_r * inv_col).contiguous()
+        del weight_tile
         u_c = fwht_block(w_eq_c, 64).to(torch.float32)
         del w_eq_c
         pk_c, qs_c, qz_c, _, _ = launch_pure_mirror_carve_q1_ballot(
@@ -3901,14 +4050,24 @@ def attach_q1_cubes_to_engine(
             except Exception:
                 pass
     eng.vram_resident_layers = 0
-    _install_q1_cubes_lm_head(
+    deferred = bool(getattr(eng,'_deferred_q1_cube_head',False))
+    head_slice = wm.globals.get_tensor_slice('lm_head.weight') if deferred else None
+    head_bias = wm.globals['lm_head.bias'] if deferred and 'lm_head.bias' in wm.globals else None
+    installed = _install_q1_cubes_lm_head(
         eng.model,
         device=device,
         cubes_per_proj=cubes_per_proj,
         root_bits=root_bits,
         group_size=group_size,
         lm_head_cubes=lm_head_cubes,
+        weight_slice=head_slice,
+        bias_tensor=head_bias,
     )
+    if deferred:
+        if not installed:raise RuntimeError('Deferred output head could not be converted to Q1 cubes')
+        for name in ('lm_head.weight','lm_head.bias'):
+            if name in wm.globals:del wm.globals[name]
+        eng._deferred_q1_cube_head=False
 
     src = getattr(wm, "model_source", None) if wm is not None else None
     moe_cache: Optional[LazyMoEBinaryHalvingCache] = None
@@ -3962,12 +4121,30 @@ def attach_q1_cubes_to_engine(
 
             def _batch_expert_reader(l_idx: int, eids: List[int]):
                 out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-                for i in range(0, len(eids), 8):
-                    chunk = eids[i : i + 8]
+                exp_b = int(getattr(base_loader, "max_expert_bytes", 0) or 0)
+                if exp_b > 0:
+                    # Adaptive byte-budgeted chunk size (up to 32 experts for compact MoE like Huihui-80B / Qwen3.6-35B)
+                    # bounded by both raw 64 MiB read window and ~192 MiB BF16 dequant temporary footprint.
+                    by_raw = (64 * 1024 * 1024) // max(1, exp_b)
+                    bf16_est = max(1, exp_b * 4)
+                    by_bf16 = (192 * 1024 * 1024) // bf16_est
+                    chunk_bs = max(8, min(32, by_raw, max(8, by_bf16)))
+                else:
+                    chunk_bs = 8
+                for i in range(0, len(eids), chunk_bs):
+                    chunk = eids[i : i + chunk_bs]
                     g, up, dn = base_loader.load_batch(l_idx, chunk, device, torch.bfloat16, allow_evict=False)
-                    for j, eid in enumerate(chunk):
-                        out[eid] = (torch.cat([g[j], up[j]], dim=0).contiguous(), dn[j].contiguous())
-                    del g, up, dn
+                    if len(chunk) > 1:
+                        gu_all = torch.cat([g, up], dim=1).contiguous()
+                        del g, up
+                        dn_c = dn.contiguous()
+                        del dn
+                        for j, eid in enumerate(chunk):
+                            out[eid] = (gu_all[j], dn_c[j])
+                        del gu_all, dn_c
+                    else:
+                        out[chunk[0]] = (torch.cat([g[0], up[0]], dim=0).contiguous(), dn[0].contiguous())
+                        del g, up, dn
                 return out
 
             moe_cache = LazyMoEBinaryHalvingCache(
@@ -3998,9 +4175,12 @@ def attach_q1_cubes_to_engine(
             )
             moe_cache.micro_agent_tol = micro_agent_tol
             moe_cache.moe_fabric = bool(moe_fabric)
+            if hasattr(base_loader, 'bind_external_expert_cache'):
+                base_loader.bind_external_expert_cache(moe_cache)
             if hasattr(base_loader, "fetch_raw_u8") and hasattr(base_loader, "dequant_raw_u8"):
                 moe_cache.raw_u8_fetcher = base_loader.fetch_raw_u8
                 moe_cache.raw_u8_dequantizer = base_loader.dequant_raw_u8
+                moe_cache.raw_region_prefetcher = getattr(base_loader, 'prefetch_expert_regions', None)
         elif (
             device.type == "cuda"
             and moe_gpu_cache_bytes > 0
@@ -4009,7 +4189,7 @@ def attach_q1_cubes_to_engine(
             and getattr(base_loader, "inter_dim", 0) > 0
             and getattr(base_loader, "hidden_dim", 0) > 0
         ):
-            # Biased / non-Q1-routed MoE (e.g. GptOss-20B-MXFP4): allocate bounded VRAM arena on base_loader!
+            # Biased / non-Q1-routed HF MoE (e.g. GptOss-20B-MXFP4): allocate bounded VRAM arena on base_loader!
             n_p = int(getattr(base_loader, "n_proj", 3))
             i_d, h_d = int(base_loader.inter_dim), int(base_loader.hidden_dim)
             e_b = n_p * i_d * h_d * int(getattr(base_loader, "elem_size", 2))
@@ -4019,6 +4199,20 @@ def attach_q1_cubes_to_engine(
                 if n_sl >= 4:
                     base_loader.num_slots = n_sl
                     base_loader.arena = torch.empty((n_sl, n_p, i_d, h_d), dtype=base_loader.dtype, device=device)
+        elif (
+            device.type == "cuda"
+            and moe_gpu_cache_bytes > 0
+            and getattr(base_loader, "arena", None) is None
+            and getattr(base_loader, "max_expert_bytes", 0) > 0
+            and hasattr(base_loader, "_layer_meta")
+        ):
+            # Biased / non-Q1-routed GGUF MoE (e.g. GptOss-120B-MXFP4 GGUF): allocate compact raw-quant uint8 L1 VRAM + L2 RAM arenas!
+            e_b = int(base_loader.max_expert_bytes)
+            tot_e = sum(int(m.get("num_experts", 0)) for m in base_loader._layer_meta.values())
+            if e_b > 0 and tot_e > 0:
+                base_loader.configure_gpu_cache(int(moe_gpu_cache_bytes))
+            if moe_host_cache_bytes > 0 and hasattr(base_loader, "configure_host_cache"):
+                base_loader.configure_host_cache(int(moe_host_cache_bytes))
 
     def _disk_layer_reader(l_idx: int) -> Dict[str, torch.Tensor]:
         return wm.read_layer_tensors(l_idx, target_device=torch.device("cpu"))

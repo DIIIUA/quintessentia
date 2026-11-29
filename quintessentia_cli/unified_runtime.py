@@ -14,7 +14,10 @@
 """
 from __future__ import annotations
 
+from .host_memory_pool import with_host_pool, close_engine_pool, engine_pool_stats, active_pool, optional_cache_bytes, pooled_cpu, PoolExhausted
+
 import copy
+import functools
 import ctypes
 from dataclasses import asdict, dataclass
 import gc
@@ -22,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 import traceback
 import types
@@ -32,6 +36,35 @@ import torch
 
 from .runtime_config import (compute_runtime_limits, model_context_limit, PROJECT_ROOT, VRAM_MODES, ContextBudgetExceeded, GenerationCancelled,
                              find_quintessentia_root, checkpoint_manifest_path)
+
+_RUNTIME_WARN_LOCK = threading.Lock()
+_RUNTIME_WARNED: set[str] = set()
+
+
+def _warn_runtime_once(key: str, message: str) -> None:
+    with _RUNTIME_WARN_LOCK:
+        if key in _RUNTIME_WARNED or len(_RUNTIME_WARNED) >= 32:
+            return
+        _RUNTIME_WARNED.add(key)
+    try:
+        print(f"[Quintessentia] WARNING: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def _safe_cuda_device_name(device: Any) -> str:
+    try:
+        dev_cnt = int(torch.cuda.device_count() or 0)
+    except (AssertionError, RuntimeError, AttributeError):
+        dev_cnt = 0
+    if isinstance(device, torch.device) and device.type == "cuda" and dev_cnt > 0:
+        idx = 0 if device.index is None else int(device.index)
+        if idx < 0 or idx >= dev_cnt:
+            return "NONE"
+    try:
+        return str(torch.cuda.get_device_name(device))
+    except (AssertionError, RuntimeError, OSError):
+        return "NONE"
 
 
 DEFAULT_DRAFT_SEED_CORPUS = (
@@ -377,6 +410,21 @@ class HybridSpecSnapshotManager:
         for l_idx in self.full_layers:
             if l_idx < len(past_key_values.layers):
                 past_key_values.layers[l_idx].crop(-rejected)
+        self.rollbacks += 1
+        return True
+
+    def rollback_linear_only(self, static_cache: Any, accepted_drafts: int) -> bool:
+        """Graph-safe rollback of the 24 linear-attention states into StaticHybridKVCache (~0.15 ms)."""
+        if accepted_drafts < 0 or accepted_drafts >= self.max_slots:
+            return False
+        for l_idx in self.linear_layers:
+            lin_i = self.layer_to_lin_slot[l_idx]
+            cs = static_cache.get_conv_state(l_idx, state_idx=0)
+            rs = static_cache.get_recurrent_state(l_idx, state_idx=0)
+            if cs is not None and rs is not None:
+                c_len = cs.shape[-1]
+                cs.copy_(self.snap_conv[lin_i, accepted_drafts, :, :, :c_len])
+                rs.copy_(self.snap_rec[lin_i, accepted_drafts])
         self.rollbacks += 1
         return True
 
@@ -925,8 +973,8 @@ def install_q1_qwen35_fast_decode_unifications(
     if full_residency and max_drafts > 0:
         try:
             free_b, _ = torch.cuda.mem_get_info(dev)
-            slots = min(3, max(1, int(max_drafts)))
-            # 24 layers * (64 KiB + 2 MiB) * slots ~= 50 MiB * slots
+            slots = min(2, max(1, int(max_drafts)))
+            # 24 layers * (64 KiB + 2 MiB) * slots ~= 50 MiB * slots (2 slots saves 54 MiB VRAM for long-context KV!)
             need_b = slots * 54 * MiB
             if free_b >= need_b + 384 * MiB:
                 snap_mgr = HybridSpecSnapshotManager(cfg, torch.device(dev), max_drafts=slots)
@@ -1402,6 +1450,8 @@ def install_quintessentia_anchor_ring_schedule(engine: Any, resident_set: set[in
 
 
 def _detach_park_cpu(tensor: torch.Tensor, allow_pin: bool) -> torch.Tensor:
+    if active_pool() is not None:
+        return pooled_cpu(tensor, tag='session_park', reuse=True)
     cpu_t = tensor.detach().to("cpu", non_blocking=False)
     if allow_pin:
         try:
@@ -1409,6 +1459,23 @@ def _detach_park_cpu(tensor: torch.Tensor, allow_pin: bool) -> torch.Tensor:
         except RuntimeError:
             return cpu_t
     return cpu_t
+
+
+def _optional_session_parking(fn):
+    @functools.wraps(fn)
+    def park(self, *args, **kwargs):
+        self.last_park_error = None
+        try:
+            return fn(self, *args, **kwargs)
+        except PoolExhausted as exc:
+            # The response is complete. A full optional prefix cache must not
+            # turn that successful response into an HTTP error or retain a
+            # partially copied recurrent state for the next turn.
+            self.reset()
+            self.tainted = True
+            self.last_park_error = str(exc)
+            return 0.0
+    return park
 
 
 class QuintessentiaKVPrefixSession:
@@ -1438,6 +1505,7 @@ class QuintessentiaKVPrefixSession:
         self.parked_bytes = 0
         self._pending_bridge_h = None
 
+    @_optional_session_parking
     def record_turn_end(
         self,
         config: Any,
@@ -1748,6 +1816,12 @@ class QuintessentiaKVPrefixSession:
             torch.cuda.synchronize(device)
             from .kv_offload import empty_host_pinned_cache
             empty_host_pinned_cache()
+        # H2D and the MTP bridge have finished using parked sources. Holding
+        # the previous MTP allocation into the next parking pass fragments the
+        # fixed arena and can require two copies of the same long-context KV.
+        self.parked_mtp = None
+        self.parked_mtp_committed_len = 0
+        self._pending_bridge_h = None
         return past, (time.perf_counter() - t0) * 1000.0
 
 
@@ -2397,6 +2471,16 @@ def plan_for_checkpoint(
         mtp_bytes = 0
         has_mtp = "mtp.fc.weight" in mtp_sh
     eff_allow_cube_sub = bool(allow_cube_subdivision and not prefill_wavefront and selected_format != "q1_cubes")
+    eff_prefill_chunk = prefill_chunk_tokens
+    if (
+        eff_prefill_chunk is None
+        and total_bytes > 5 * GiB
+        and int(profile.get("num_experts") or 0) > 1
+    ):
+        # Disk-streamed MoE (e.g. Huihui-80B 512e, Qwen3.6-35B, GPTOSS-120B): every prefill chunk reads all active
+        # experts from SSD. Using 2048-token chunks (when activation workspace stays <=192 MiB) cuts SSD prefill I/O 4x!
+        est_2048 = int(2048 * (4 * hidden_size + 3 * intermediate) * 2 * 1.5)
+        eff_prefill_chunk = 2048 if est_2048 <= 192 * MiB else 1024
     try:
         plan = plan_vram(
             mode,
@@ -2410,7 +2494,7 @@ def plan_for_checkpoint(
             hidden_size=hidden_size,
             intermediate_size=intermediate,
             max_context_tokens=max_context_tokens,
-            prefill_chunk_tokens=prefill_chunk_tokens,
+            prefill_chunk_tokens=eff_prefill_chunk,
             ring_slots=1 if selected_format == "q1_cubes" else 3,
             prefill_wavefront=prefill_wavefront,
             allow_cube_subdivision=eff_allow_cube_sub,
@@ -2484,6 +2568,8 @@ def choose_resident_layers(count: int, num_layers: int, priority_summary: dict[s
 
 def _streaming_ram_budget_bytes() -> int | None:
     """Bounds host-RAM layer caching to 35% of currently free RAM so streaming never swaps."""
+    if active_pool() is not None:
+        return optional_cache_bytes(lambda: 0)
     try:
         if os.name == "nt":
             class _MEMORYSTATUSEX(ctypes.Structure):
@@ -2606,6 +2692,71 @@ class SamplingConfig:
 
 
 @torch.no_grad()
+def sampling_probs_from_logits(
+    logits_row: torch.Tensor,
+    gen_history: list[int] | None,
+    cfg: SamplingConfig | None,
+) -> torch.Tensor:
+    """Compute exact normalized float32 target token probabilities `[V]` matching `sample_next_token`."""
+    row = logits_row.reshape(-1)
+    scores = torch.nan_to_num(row.float(), nan=-1e4, posinf=1e4, neginf=-1e4).clone()
+    vocab = int(scores.numel())
+
+    if cfg is not None:
+        rp = float(cfg.repetition_penalty)
+        pp = float(cfg.presence_penalty)
+        if (rp != 1.0 or pp != 0.0) and gen_history:
+            win = int(cfg.penalty_window)
+            tail = gen_history[-win:] if win > 0 else gen_history
+            uniq = sorted({int(t) for t in tail if 0 <= int(t) < vocab})
+            if uniq:
+                idx = torch.tensor(uniq, dtype=torch.long, device=scores.device)
+                vals = scores.index_select(0, idx)
+                if rp != 1.0:
+                    vals = torch.where(vals < 0.0, vals * rp, vals / rp)
+                if pp != 0.0:
+                    vals = vals - pp
+                scores.index_copy_(0, idx, vals)
+
+        temp = float(cfg.temperature)
+        if temp <= 0.0:
+            probs = torch.zeros_like(scores)
+            probs[int(scores.argmax(dim=-1).item())] = 1.0
+            return probs
+
+        scores = scores / temp
+        top_k = int(cfg.top_k)
+        top_p = float(cfg.top_p)
+
+        if 0 < top_k < vocab:
+            top_v, top_i = torch.topk(scores, k=top_k)
+            sub_p = torch.softmax(top_v, dim=-1)
+            if 0.0 < top_p < 1.0:
+                cdf = torch.cumsum(sub_p, dim=-1)
+                keep = (cdf - sub_p) <= top_p
+                keep[0] = True
+                sub_p = torch.where(keep, sub_p, torch.zeros_like(sub_p))
+                sub_p = sub_p / sub_p.sum().clamp_min(1e-12)
+            probs = torch.zeros_like(scores)
+            probs.scatter_(0, top_i, sub_p)
+            return probs
+
+        if 0.0 < top_p < 1.0:
+            sorted_v, sorted_i = torch.sort(scores, descending=True)
+            sub_p = torch.softmax(sorted_v, dim=-1)
+            cdf = torch.cumsum(sub_p, dim=-1)
+            keep = (cdf - sub_p) <= top_p
+            keep[0] = True
+            sub_p = torch.where(keep, sub_p, torch.zeros_like(sub_p))
+            sub_p = sub_p / sub_p.sum().clamp_min(1e-12)
+            probs = torch.zeros_like(scores)
+            probs.scatter_(0, sorted_i, sub_p)
+            return probs
+
+    return torch.softmax(scores, dim=-1)
+
+
+@torch.no_grad()
 def sample_next_token(
     logits_row: torch.Tensor,
     gen_history: list[int] | None,
@@ -2683,6 +2834,7 @@ def sample_next_token(
 class QuintessentiaUnifiedEngine:
     """High-level self-contained unified engine for CLI `ask`, `chat`, and LAN `serve`."""
 
+    @with_host_pool
     def __init__(
         self,
         model_dir: str | Path | None = None,
@@ -2732,6 +2884,7 @@ class QuintessentiaUnifiedEngine:
         enable_token_ledger: bool = True,
         token_ledger_dir: str | Path | None = None,
         session_id: str = "default",
+        ram_pool: str = "off",
     ):
         if device not in ("auto", "cpu"):
             raise ValueError("device must be auto or cpu")
@@ -2790,10 +2943,15 @@ class QuintessentiaUnifiedEngine:
             resolved_slot_bytes = None
         if resolved_slot_bytes is not None and resolved_slot_bytes <= 0:
             raise ValueError("max_slot_mib / max_slot_bytes must be positive")
+        if speculation == "native" and not enable_mtp:
+            raise ValueError("Conflicting options: speculation='native' cannot be combined with enable_mtp=False")
         if speculation == "auto" and not enable_mtp:
             speculation = "off"
         if speculation == "off":
             enable_mtp = False
+        self._lifecycle_lock = threading.RLock()
+        self._closed = False
+        self._diagnostics: dict[str, Any] = {}
         self.speculator = self._region_controller = None
         self.survivor_tracker = None
         self.stanok_contour = None
@@ -2815,6 +2973,15 @@ class QuintessentiaUnifiedEngine:
         }
         from src.rssf_dynamic_operators import GenerationBalanceTracker
         self.generation_balance = GenerationBalanceTracker() if self.enable_rssf_balance else None
+        self.q1_prefill_verify = (os.environ.get("QUINTESSENTIA_PREFILL_VERIFY") == "1")
+        self._prefill_verified = False
+        self.last_layer_verification_report: Any = None
+        self.enable_fds_monitor = (os.environ.get("QUINTESSENTIA_FDS_MONITOR") == "1")
+        self.last_fds_monitor: Any = None
+        self.moe_fast_draft = (os.environ.get("QUINTESSENTIA_MOE_FAST_DRAFT") == "1")
+        self.moe_split_mass_threshold = float(os.environ.get("QUINTESSENTIA_MOE_SPLIT_MASS", "0.72"))
+        self.last_moe_draft_stats: dict[str, Any] | None = None
+        self.mtp_diagnosis: Any = None
         self._active_sampling: SamplingConfig | None = None
         self._sampling_rng: torch.Generator | None = None
         self.max_slot_bytes = resolved_slot_bytes
@@ -2833,6 +3000,10 @@ class QuintessentiaUnifiedEngine:
         if bp_max_depth > 0:
             self.q1_planes = max(self.q1_planes, bp_max_depth)
             self.q1_planes_loaded = self.q1_planes
+        if self.q1_lm_head_planes is not None and not (1 <= self.q1_lm_head_planes <= 16):
+            raise ValueError("lm_head_planes must be between 1 and 16")
+        if int(min_q1_planes) > int(max_q1_planes):
+            raise ValueError(f"Conflicting options: min_q1_planes ({min_q1_planes}) exceeds max_q1_planes ({max_q1_planes})")
         self.min_q1_planes = max(1, int(min_q1_planes))
         self.max_q1_planes = max(self.min_q1_planes, min(16, int(max_q1_planes)))
         self.q1_kl_target: float | None = (
@@ -2893,7 +3064,7 @@ class QuintessentiaUnifiedEngine:
         self.pread_reader = None
         self.native_policy = None
         self.device = torch.device("cuda:0")
-        self.gpu_name = torch.cuda.get_device_name(self.device)
+        self.gpu_name = _safe_cuda_device_name(self.device)
         self.model_dir = resolve_model_dir(model_dir, self.root, allow_download=allow_download)
         self.model_id = self.model_dir.name
         self.model_source = open_model_source(self.model_dir)
@@ -3072,43 +3243,37 @@ class QuintessentiaUnifiedEngine:
                 model_source=self.model_source,
                 weight_reader=self.pread_reader,
                 expert_cache_bytes=0,
+                defer_q1_cube_head=True,
             )
             has_moe = bool(
                 self.model_source is not None and getattr(self.model_source, "_expert_loader", None) is not None
             )
             layer_b_list = list(self.profile.get("q1_cubes_layer_bytes") or [])
             lm_head_b = int(self.profile.get("q1_cubes_lm_head_bytes", 0))
-            avail_after_head = max(0, int(self.plan.budget_bytes) - lm_head_b)
             if has_moe:
-                if avail_after_head >= 512 * MiB:
-                    moe_gpu_bytes = min(1536 * MiB, max(256 * MiB, int(avail_after_head * 0.45)))
-                else:
-                    moe_gpu_bytes = max(0, int(avail_after_head * 0.35))
-                trunk_room = max(0, avail_after_head - moe_gpu_bytes - 256 * MiB)
-                if layer_b_list and sum(layer_b_list) <= trunk_room:
-                    resident = num_layers
-                elif layer_b_list:
-                    max_l = max(layer_b_list)
-                    res_room = max(0, trunk_room - max_l)
-                    resident = 0
-                    used_res = 0
-                    for lb in layer_b_list:
-                        if used_res + lb > res_room:
-                            break
-                        used_res += lb
-                        resident += 1
-                    resident = min(resident, max(0, num_layers - 1))
-                else:
-                    resident = 0
+                from .cache_budget import plan_moe_cache_budget, read_host_cache_memory
+                host_memory = read_host_cache_memory()
+                cache_budget = plan_moe_cache_budget(
+                    weight_budget_bytes=int(self.plan.budget_bytes),
+                    lm_head_bytes=lm_head_b,
+                    layer_bytes=layer_b_list,
+                    host_budget_bytes=optional_cache_bytes(host_memory.optional_cache_bytes),
+                    # Retain the existing additional expert/prefill safety reserve.
+                    # This is a workspace reserve, not a ceiling on cache capacity.
+                    extra_workspace_bytes=768 * MiB,
+                )
+                moe_gpu_bytes = cache_budget.gpu_expert_bytes
+                moe_host_bytes = cache_budget.host_expert_bytes
+                layer_host_bytes = cache_budget.host_layer_bytes
+                resident = cache_budget.resident_layers
+                self._moe_cache_budget = cache_budget.as_dict()
+                self._host_cache_memory_probe = host_memory.as_dict()
             else:
                 moe_gpu_bytes = 0
                 resident = num_layers if self.plan.full_residency else int(self.plan.resident_layers)
-
-            ram_budget = _streaming_ram_budget_bytes() or (2048 * MiB)
-            if has_moe:
-                layer_host_bytes = min(1024 * MiB, ram_budget // 3)
-                moe_host_bytes = min(8192 * MiB, max(0, ram_budget - layer_host_bytes))
-            else:
+                ram_budget = _streaming_ram_budget_bytes()
+                if ram_budget is None:
+                    ram_budget = 2048 * MiB
                 layer_host_bytes = min(8192 * MiB, ram_budget)
                 moe_host_bytes = 0
             is_v4_isolated = (self.q1_graphify_feedback == "mirror_scales")
@@ -3129,7 +3294,7 @@ class QuintessentiaUnifiedEngine:
                 enable_relay=False if is_v4_isolated else self.cube_relay,
                 micro_agent_tol=self.q1_micro_agent_tol,
                 moe_fabric=self.q1_moe_fabric,
-                enable_expert_relay=False if is_v4_isolated else self.q1_expert_relay,
+                enable_expert_relay=self.q1_expert_relay,
                 expert_rest_tol=self.q1_expert_rest_tol,
                 expert_rest_min=self.q1_expert_rest_min,
                 imprint_puzzle=self.q1_imprint_puzzle,
@@ -3236,8 +3401,10 @@ class QuintessentiaUnifiedEngine:
                         f"actual KL={self.q1_kl_calibration['chosen_kl']})",
                         flush=True,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                self.q1_kl_calibration = {"ok": False, "error": str(exc)}
+                self._diagnostics["kl_calibration_error"] = str(exc)
+                _warn_runtime_once("kl_calibration", f"Q1 KL calibration failed: {exc}")
 
         if not self.fast_qwen:
             self._configure_general_stream(
@@ -3254,8 +3421,9 @@ class QuintessentiaUnifiedEngine:
                 self._idle_free_vram_bytes = max(
                     0, int(_fb) + max(0, int(torch.cuda.memory_reserved(self.device)) - _alloc) - _pending
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self._diagnostics["idle_vram_probe_error"] = str(exc)
+                _warn_runtime_once("idle_vram_probe", f"Idle VRAM probe failed: {exc}")
         if verbose:
             ec = self.expert_cache_stats()
             if ec is not None and ec.get("slots", 0) > 0:
@@ -3268,7 +3436,8 @@ class QuintessentiaUnifiedEngine:
             if self.mtp_enabled:
                 nat = getattr(self.speculator, "native", None) if self.speculator is not None else None
                 if nat is not None:
-                    mtp_str = f"on ({nat.device.type}, {nat.weight_bytes / MiB:.0f} MiB)"
+                    qtag = f" Q1-k{nat.q1_planes}" if getattr(nat, "q1_compressed", False) else ""
+                    mtp_str = f"on ({nat.device.type}, {nat.weight_bytes / MiB:.0f} MiB{qtag})"
                 else:
                     mtp_str = "on"
             print(
@@ -3277,6 +3446,8 @@ class QuintessentiaUnifiedEngine:
                 f"FastVocab: {self.enable_vocab_pruner}{ec_str})",
                 flush=True,
             )
+            if self.mtp_diagnosis is not None:
+                print(self.mtp_diagnosis.summary_line(), flush=True)
 
         if getattr(self, "_hud_beacon", None) is not None:
             self._hud_beacon.publish_engine_ready(self)
@@ -3347,7 +3518,36 @@ class QuintessentiaUnifiedEngine:
                 self.engine.route_exclusion = self._region_controller
                 if self.probability_bus is not None:
                     self.probability_bus.bind(route_exclusion=self._region_controller)
-            if mode != "off" and self.max_drafts:
+            from src.mtp_diagnostics import diagnose_checkpoint_mtp
+            ec_now = self.expert_cache_stats()
+            alloc_vram_now = (
+                int(torch.cuda.memory_allocated(self.device))
+                if (self.device.type == "cuda" and torch.cuda.is_available())
+                else 0
+            )
+            self.mtp_diagnosis = diagnose_checkpoint_mtp(
+                self.model_source or self.model_dir,
+                config=getattr(self.engine, "config", None),
+                device_type=self.device.type,
+                weight_format=str(self.profile.get("weight_format") or "bf16"),
+                q1_planes=int(self.q1_planes or 5),
+                trunk_vram_bytes=int(getattr(self.plan, "weights_bytes", 0) or 0),
+                already_allocated_vram_bytes=alloc_vram_now,
+                vram_reserve_bytes=int(getattr(self.plan, "reserve_bytes", 1024 * MiB) or (1024 * MiB)),
+                full_residency=bool(getattr(self.plan, "full_residency", False)),
+                is_moe=(ec_now is not None),
+                external_head_path=head_path,
+                head_budget_bytes=int(head_budget_mib) * MiB,
+                user_enable_mtp=bool(getattr(self, "_requested_native_mtp", True)),
+                user_speculation=str(mode),
+            )
+            explicit_non_mtp = mode in ("lookup", "q1")
+            want_speculator = bool(
+                mode != "off"
+                and self.max_drafts
+                and (self.mtp_diagnosis.auto_enable_mtp or explicit_non_mtp or mode == "native")
+            )
+            if want_speculator:
                 from src.general_speculation import GeneralSpeculation
                 self.speculator = GeneralSpeculation(
                     self,
@@ -3357,6 +3557,9 @@ class QuintessentiaUnifiedEngine:
                     mirror_mode=(self.q1_graphify_feedback == "mirror_scales"),
                 )
                 self.mtp_enabled = self.speculator.native is not None
+            else:
+                self.speculator = None
+                self.mtp_enabled = False
             if (
                 self.profile.get("weight_format") == "q1_cubes"
                 and self.device.type == "cuda"
@@ -3455,7 +3658,7 @@ class QuintessentiaUnifiedEngine:
                 projection_metadata=initializing_engine.weight_manager.quantized_projections,
                 **extra_plan_kw)
             self.plan = plan
-            self.gpu_name = torch.cuda.get_device_name(gpu)
+            self.gpu_name = _safe_cuda_device_name(gpu)
             self.total_vram_gib = round(total / GiB, 2)
             self.anchor_schedule = {"resident_layers": list(range(plan.resident_layers)),
                                     "streamed_layers": list(range(plan.resident_layers, layers))}
@@ -3484,7 +3687,9 @@ class QuintessentiaUnifiedEngine:
                     expert_cache_bytes=0,
                     progressive_gpu=False,
                 )
-                ram_b = _streaming_ram_budget_bytes() or (512 * MiB)
+                ram_b = _streaming_ram_budget_bytes()
+                if ram_b is None:
+                    ram_b = 512 * MiB
                 is_v4_isolated = (self.q1_graphify_feedback == "mirror_scales")
                 if not is_v4_isolated:
                     from src.stanok_contour import StanokContainmentContour, UnifiedProbabilityBus
@@ -3501,7 +3706,7 @@ class QuintessentiaUnifiedEngine:
                     enable_relay=False if is_v4_isolated else self.cube_relay,
                     micro_agent_tol=self.q1_micro_agent_tol,
                     moe_fabric=self.q1_moe_fabric,
-                    enable_expert_relay=False if is_v4_isolated else self.q1_expert_relay,
+                    enable_expert_relay=self.q1_expert_relay,
                     expert_rest_tol=self.q1_expert_rest_tol,
                     expert_rest_min=self.q1_expert_rest_min,
                     imprint_puzzle=self.q1_imprint_puzzle,
@@ -3510,6 +3715,7 @@ class QuintessentiaUnifiedEngine:
                     stanok_contour=None if is_v4_isolated else self.stanok_contour,
                     graphify_feedback=self.q1_graphify_feedback,
                     mirror_v4_trunk=is_v4_isolated,
+                    lm_head_cubes=self.q1_lm_head_planes,
                     resident_layers=0,
                     host_cache_bytes=min(512 * MiB, ram_b // 3),
                     moe_gpu_cache_bytes=0,
@@ -3537,6 +3743,23 @@ class QuintessentiaUnifiedEngine:
             self.close()
             raise
         self._init_token_ledger()
+        if self.q1_kl_target is not None and self.profile.get("weight_format") == "q1_cubes":
+            try:
+                self.q1_kl_calibration = self.calibrate_q1_planes_by_kl(
+                    kl_target=self.q1_kl_target,
+                    min_k=self.min_q1_planes,
+                )
+                if verbose and self.q1_kl_calibration.get("ok"):
+                    print(
+                        f"[Quintessentia] KL-calibrated Q1 depth: k={self.q1_kl_calibration['chosen_k']}/"
+                        f"{self.q1_kl_calibration['reference_k']} (target KL<={self.q1_kl_target}, "
+                        f"actual KL={self.q1_kl_calibration['chosen_kl']})",
+                        flush=True,
+                    )
+            except Exception as exc:
+                self.q1_kl_calibration = {"ok": False, "error": str(exc)}
+                self._diagnostics["kl_calibration_error"] = str(exc)
+                _warn_runtime_once("kl_calibration_prog", f"Q1 KL calibration failed: {exc}")
         self.boot_seconds = round(time.perf_counter() - boot, 2)
         metric_device = self._gpu_metric_device()
         self.resident_vram_mib = round(torch.cuda.memory_allocated(metric_device)/MiB, 2) if metric_device is not None else 0.0
@@ -3546,8 +3769,9 @@ class QuintessentiaUnifiedEngine:
                 q_avail, _ = _query_physical_avail_vram(metric_device, self.plan)
                 if q_avail is not None:
                     self._idle_free_vram_bytes = q_avail
-            except Exception:
-                pass
+            except Exception as exc:
+                self._diagnostics["idle_vram_probe_error"] = str(exc)
+                _warn_runtime_once("idle_vram_probe_prog", f"Idle VRAM probe failed: {exc}")
         if verbose:
             policy = "Common CPU/GPU start" if getattr(self.engine.progressive, "gpu_enabled", False) else "CPU streaming"
             print(f"[Quintessentia] {policy} | {self.model_id} ({fmt}); work follows device readiness", flush=True)
@@ -3709,10 +3933,11 @@ class QuintessentiaUnifiedEngine:
             return
         from .token_ledger import DiskTokenLedger, compute_tokenizer_fingerprint
 
+        env_ledger_dir = (os.environ.get("QUINTESSENTIA_TOKEN_LEDGER_DIR") or "").strip()
         base_dir = (
             Path(self._token_ledger_dir)
             if getattr(self, "_token_ledger_dir", None) is not None
-            else (self.root / "sessions")
+            else (Path(env_ledger_dir) if env_ledger_dir else (self.root / "sessions"))
         )
         max_ctx = int(getattr(getattr(self, "plan", None), "max_context_tokens", 0) or 0) or None
         self.token_ledger = DiskTokenLedger(
@@ -4133,100 +4358,131 @@ class QuintessentiaUnifiedEngine:
             return dict(self.calibration)
 
     def status_snapshot(self) -> dict[str, Any]:
-        self.device = self.engine.device
-        metric_device = self._gpu_metric_device()
-        alloc_mib = round(torch.cuda.memory_allocated(metric_device) / MiB, 2) if metric_device is not None else 0.0
-        snap = {
-            "model_id": self.model_id,
-            "model_dir": str(self.model_dir),
-            "model_format": self.model_format,
-            "backend": self.profile.get("backend"),
-            "weight_format": self.profile.get("weight_format"),
-            "execution_device": str(self.device),
-            "fast_qwen": self.fast_qwen,
-            "gpu_name": self.gpu_name,
-            "total_vram_gib": self.total_vram_gib,
-            "vram_mode": self.vram_mode,
-            "vram_plan": self.plan.as_dict(),
-            "allocated_vram_mib": alloc_mib,
-            "startup_memory_probe": getattr(self, "memory_probe", None),
-            "mtp_enabled": self.mtp_enabled,
-            "mtp_vram_mib": self.mtp_vram_mib,
-            "vocab_pruner_enabled": self.enable_vocab_pruner,
-            "prefill_wavefront_enabled": self.prefill_wavefront,
-            "parked_session_tokens": len(self.session.fed),
-            "parked_session_ram_mib": round(self.session.parked_bytes / MiB, 2),
-            "generations_started": self.generations_started,
-            "generations_cancelled": self.generations_cancelled,
-            "last_metrics": self.last_metrics,
-        }
-        ec = self.expert_cache_stats()
-        if ec is not None:
-            snap["expert_cache"] = ec
-        snap["unified_primary_engine"] = True
-        snap["thought_anchor_enabled"] = bool(
-            self.thought_anchor_enabled or getattr(self, "_active_thought_anchor", None) is not None
-        )
-        progressive = getattr(self.engine, "progressive", None)
-        if progressive is not None:
-            snap["progressive_execution"] = progressive.stats()
-            spec_src = self.speculator.stats().get("source") if self.speculator is not None else None
-            snap["mtp_status"] = (
-                "native head on CPU; shared streamed verification" if self.mtp_enabled
-                else "q1 self-speculation" if spec_src == "q1_skeleton"
-                else "prompt lookup" if self.speculator is not None else "disabled"
+        lock = getattr(self, "_lifecycle_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            eng = getattr(self, "engine", None)
+            if getattr(self, "_closed", False) or eng is None:
+                return {
+                    "closed": True,
+                    "model_id": getattr(self, "model_id", ""),
+                    "model_dir": str(getattr(self, "model_dir", "")),
+                    "execution_device": "cpu",
+                    "last_metrics": getattr(self, "last_metrics", {}),
+                    "diagnostics": dict(getattr(self, "_diagnostics", {})),
+                    "ram_pool": engine_pool_stats(self),
+                }
+            self.device = eng.device
+            metric_device = self._gpu_metric_device()
+            alloc_mib = round(torch.cuda.memory_allocated(metric_device) / MiB, 2) if metric_device is not None else 0.0
+            plan_obj = getattr(self, "plan", None)
+            snap = {
+                "closed": False,
+                "model_id": self.model_id,
+                "model_dir": str(self.model_dir),
+                "model_format": self.model_format,
+                "backend": self.profile.get("backend"),
+                "weight_format": self.profile.get("weight_format"),
+                "execution_device": str(self.device),
+                "fast_qwen": self.fast_qwen,
+                "gpu_name": self.gpu_name,
+                "total_vram_gib": self.total_vram_gib,
+                "vram_mode": self.vram_mode,
+                "vram_plan": plan_obj.as_dict() if plan_obj is not None and hasattr(plan_obj, "as_dict") else None,
+                "allocated_vram_mib": alloc_mib,
+                "startup_memory_probe": getattr(self, "memory_probe", None),
+                "moe_cache_budget": getattr(self, "_moe_cache_budget", None),
+                "host_cache_memory_probe": getattr(self, "_host_cache_memory_probe", None),
+                "ram_pool": engine_pool_stats(self),
+                "mtp_enabled": self.mtp_enabled,
+                "mtp_vram_mib": self.mtp_vram_mib,
+                "vocab_pruner_enabled": self.enable_vocab_pruner,
+                "prefill_wavefront_enabled": self.prefill_wavefront,
+                "parked_session_tokens": len(self.session.fed),
+                "parked_session_ram_mib": round(self.session.parked_bytes / MiB, 2),
+                "session_park_error": getattr(self.session, 'last_park_error', None),
+                "generations_started": self.generations_started,
+                "generations_cancelled": self.generations_cancelled,
+                "last_metrics": self.last_metrics,
+            }
+            ec = self.expert_cache_stats()
+            if ec is not None:
+                snap["expert_cache"] = ec
+            snap["unified_primary_engine"] = True
+            snap["thought_anchor_enabled"] = bool(
+                self.thought_anchor_enabled or getattr(self, "_active_thought_anchor", None) is not None
             )
-        if self.speculator is not None:
-            snap["speculation"] = self.speculator.stats()
-        if self._region_controller is not None:
-            snap["route_exclusion"] = self._region_controller.stats()
-        if getattr(self, "survivor_tracker", None) is not None:
-            snap["survivor_probability_path"] = self.survivor_tracker.stats()
-        if getattr(self, "stanok_contour", None) is not None:
-            snap["stanok_contour"] = self.stanok_contour.stats()
-        if getattr(self, "probability_bus", None) is not None:
-            snap["probability_bus"] = self.probability_bus.stats()
-        if getattr(self, "cold_warmup_scale", None) is not None:
-            snap["cold_warmup_v4"] = self.cold_warmup_scale.stats()
-        q1_arena = getattr(self.engine, "q1_arena", None)
-        if q1_arena is not None:
-            snap["q1_role_arena"] = q1_arena.stats()
-        q1_lh = _q1_lm_head_telemetry(self.engine.model)
-        if q1_lh is not None:
-            snap["q1_lm_head"] = q1_lh
-        puz_ctrl = getattr(self.engine, "puzzle_controller", None)
-        if puz_ctrl is not None:
-            snap["q1_puzzle_overlay"] = puz_ctrl.stats()
-        q1_cubes_runner = getattr(self, "_q1_cubes_runner", None)
-        if q1_cubes_runner is not None:
-            snap["q1_cubes"] = q1_cubes_runner.stats()
-            snap["q1_planes"] = getattr(self, "q1_planes", 4)
-        if self.profile.get("weight_format") == "q1_cubes":
-            snap["q1_planes"] = int(getattr(self, "q1_planes", 5))
-            snap["q1_planes_loaded"] = int(getattr(self, "q1_planes_loaded", snap["q1_planes"]))
-            snap["cube_root_bits"] = int(getattr(self, "cube_root_bits", 8))
-            snap["q1_lm_head_planes"] = getattr(self, "q1_lm_head_planes", None)
-            snap["auto_fit_q1_planes"] = bool(getattr(self, "auto_fit_q1_planes", False))
-            if getattr(self, "q1_kl_calibration", None) is not None:
-                snap["q1_kl_calibration"] = self.q1_kl_calibration
-        if self.profile.get("weight_format") == "q1":
-            snap["q1_planes"] = getattr(self, "q1_planes", 4)
-            snap["q1_early_stop_enabled"] = getattr(self, "q1_early_stop", True)
-        from src.quantized_projection import projection_stats
-        snap["packed_projections"] = projection_stats(self.engine.model)
-        projection_io = getattr(self.model_source, "projection_io_stats", None)
-        if callable(projection_io):
-            snap["projection_io"] = projection_io()
-        warmup = getattr(self.engine, "probability_warmup", None)
-        if warmup is not None:
-            snap["probability_warmup"] = warmup.stats()
-        if getattr(self, "calibration", None) is not None:
-            snap["calibration"] = self.calibration
-        if getattr(self, "token_ledger", None) is not None:
-            snap["token_ledger"] = self.token_ledger.stats()
-        snap["rssf_balance_enabled"] = bool(getattr(self, "enable_rssf_balance", True))
-        snap["limits"] = self.runtime_limits()
-        return snap
+            progressive = getattr(eng, "progressive", None)
+            if progressive is not None:
+                snap["progressive_execution"] = progressive.stats()
+                spec_src = self.speculator.stats().get("source") if self.speculator is not None else None
+                snap["mtp_status"] = (
+                    "native head on CPU; shared streamed verification" if self.mtp_enabled
+                    else "q1 self-speculation" if spec_src == "q1_skeleton"
+                    else "prompt lookup" if self.speculator is not None else "disabled"
+                )
+            if self.speculator is not None:
+                snap["speculation"] = self.speculator.stats()
+            if self._region_controller is not None:
+                snap["route_exclusion"] = self._region_controller.stats()
+            if getattr(self, "survivor_tracker", None) is not None:
+                snap["survivor_probability_path"] = self.survivor_tracker.stats()
+            if getattr(self, "stanok_contour", None) is not None:
+                snap["stanok_contour"] = self.stanok_contour.stats()
+            if getattr(self, "probability_bus", None) is not None:
+                snap["probability_bus"] = self.probability_bus.stats()
+            if getattr(self, "cold_warmup_scale", None) is not None:
+                snap["cold_warmup_v4"] = self.cold_warmup_scale.stats()
+            q1_arena = getattr(eng, "q1_arena", None)
+            if q1_arena is not None:
+                snap["q1_role_arena"] = q1_arena.stats()
+            q1_lh = _q1_lm_head_telemetry(eng.model)
+            if q1_lh is not None:
+                snap["q1_lm_head"] = q1_lh
+            puz_ctrl = getattr(eng, "puzzle_controller", None)
+            if puz_ctrl is not None:
+                snap["q1_puzzle_overlay"] = puz_ctrl.stats()
+            q1_cubes_runner = getattr(self, "_q1_cubes_runner", None)
+            if q1_cubes_runner is not None:
+                snap["q1_cubes"] = q1_cubes_runner.stats()
+                snap["q1_planes"] = getattr(self, "q1_planes", 4)
+            if self.profile.get("weight_format") == "q1_cubes":
+                snap["q1_planes"] = int(getattr(self, "q1_planes", 5))
+                snap["q1_planes_loaded"] = int(getattr(self, "q1_planes_loaded", snap["q1_planes"]))
+                snap["cube_root_bits"] = int(getattr(self, "cube_root_bits", 8))
+                snap["q1_lm_head_planes"] = getattr(self, "q1_lm_head_planes", None)
+                snap["auto_fit_q1_planes"] = bool(getattr(self, "auto_fit_q1_planes", False))
+                if getattr(self, "q1_kl_calibration", None) is not None:
+                    snap["q1_kl_calibration"] = self.q1_kl_calibration
+            if self.profile.get("weight_format") == "q1":
+                snap["q1_planes"] = getattr(self, "q1_planes", 4)
+                snap["q1_early_stop_enabled"] = getattr(self, "q1_early_stop", True)
+            from src.quantized_projection import projection_stats
+            snap["packed_projections"] = projection_stats(eng.model)
+            projection_io = getattr(self.model_source, "projection_io_stats", None)
+            if callable(projection_io):
+                snap["projection_io"] = projection_io()
+            warmup = getattr(eng, "probability_warmup", None)
+            if warmup is not None:
+                snap["probability_warmup"] = warmup.stats()
+            if getattr(self, "calibration", None) is not None:
+                snap["calibration"] = self.calibration
+            if getattr(self, "token_ledger", None) is not None:
+                snap["token_ledger"] = self.token_ledger.stats()
+            snap["rssf_balance_enabled"] = bool(getattr(self, "enable_rssf_balance", True))
+            diag_map = dict(getattr(self, "_diagnostics", {}))
+            if diag_map:
+                snap["diagnostics"] = diag_map
+                if "cudagraph_fallback_reason" in diag_map:
+                    snap["cudagraph_fallback_reason"] = diag_map["cudagraph_fallback_reason"]
+                if "moe_cudagraph_fallback_reason" in diag_map:
+                    snap["moe_cudagraph_fallback_reason"] = diag_map["moe_cudagraph_fallback_reason"]
+            snap["limits"] = self.runtime_limits()
+            return snap
+        finally:
+            if lock is not None:
+                lock.release()
 
     # ------------------------------------------------------------------ prompt preparation
 
@@ -4648,30 +4904,125 @@ class QuintessentiaUnifiedEngine:
                     extra_decode_tokens=min(2048, max(256, max_new_tokens)),
                 )
                 self._sync_compute()
+                # Optional Stage-1 prefill layer-by-layer activation verification (assigns mixed-k before graph capture!)
+                if (
+                    (self.q1_prefill_verify or os.environ.get("QUINTESSENTIA_PREFILL_VERIFY") == "1")
+                    and not self._prefill_verified
+                    and not has_moe_loader
+                ):
+                    try:
+                        from src.prefill_layer_verifier import PrefillActivationLayerVerifier
+                        k_max_v = int(getattr(self, "q1_planes", 5) or 5)
+                        k_calm_v = max(2, k_max_v - 1)
+                        verifier = PrefillActivationLayerVerifier(k_max=k_max_v, k_calm=k_calm_v)
+                        sample_ids = prompt_ids[max(0, n - 64) : n]
+                        def _run_probe():
+                            self.engine._forward_step(
+                                torch.tensor([sample_ids], dtype=torch.long),
+                                past_key_values=None,
+                                prefetch_next=False,
+                                cache_position=torch.arange(0, len(sample_ids), dtype=torch.long),
+                                prefill=True,
+                                prefill_end=True,
+                            )
+                        self.last_layer_verification_report = verifier.calibrate_from_projections(
+                            self.engine.model, _run_probe
+                        )
+                        self._prefill_verified = True
+                    except Exception as exc:
+                        self.last_layer_verification_report = {"ok": False, "error": str(exc)}
+                        self._diagnostics["prefill_verifier_error"] = str(exc)
+                        _warn_runtime_once("prefill_verifier", f"Prefill verifier calibration failed: {exc}")
+                fds_mon = None
+                if self.enable_fds_monitor or os.environ.get("QUINTESSENTIA_FDS_MONITOR") == "1":
+                    from src.fds_generation_monitor import FDSLoopAndEndMonitor
+                    fds_mon = FDSLoopAndEndMonitor()
+                    self.last_fds_monitor = fds_mon
+                graph_runner = None
+                moe_graph_runner = None
+                from collections import Counter
+                from src.dense_cudagraph_runner import RollingDenseGraphs, StaticDenseGraphRunner
+                graph_counts = Counter()
+                graph_session = RollingDenseGraphs(self,graph_counts)
+                self._diagnostics.pop("cudagraph_fallback_reason", None)
+                self._diagnostics.pop("moe_cudagraph_fallback_reason", None)
+                # Fit decode CUDAGraph inside existing PreallocatedGPUDynamicLayer `_cap` (0 MiB KV realloc!)
+                # so unlimited/65536-token server requests stay inside physical VRAM even at 13K-32K context.
+                target_graph_seq = cursor + min(max(64, int(max_new_tokens)), 1024) + 32
+                target_graph_seq = StaticDenseGraphRunner.safe_target_seq(past,cursor,max_new_tokens)
+                _,graph_runner = graph_session.ensure(past,cursor,picked,max_new_tokens,False)
+                if graph_runner is None and (
+                    self.moe_fast_draft or os.environ.get("QUINTESSENTIA_MOE_FAST_DRAFT") == "1"
+                ):
+                    try:
+                        from src.moe_cudagraph_runner import MoEStaticGraphRunner
+                        if MoEStaticGraphRunner.can_use(self, past, target_graph_seq):
+                            moe_graph_runner = MoEStaticGraphRunner(self, past, max_seq=target_graph_seq)
+                            moe_graph_runner.capture(picked, cursor)
+                    except Exception as exc:
+                        self._diagnostics["moe_cudagraph_fallback_reason"] = str(exc)
+                        _warn_runtime_once("cudagraph_moe", f"MoE CUDAGraph capture fallback: {exc}")
+                        if moe_graph_runner is not None:
+                            moe_graph_runner.close(sync_back=False)
+                            moe_graph_runner = None
+                self._sync_compute()
                 t_dec0 = time.perf_counter()
-                while generated < max_new_tokens:
-                    if stop_on_eos and picked in eos_ids:
-                        break
-                    check("decode")
-                    logits, past = self.engine._forward_step(
-                        torch.tensor([[picked]], dtype=torch.long),
-                        past_key_values=past,
-                        prefetch_next=(generated + 1 < max_new_tokens),
-                        cache_position=torch.tensor([cursor], dtype=torch.long),
-                        prefill=False,
-                    )
-                    cursor += 1
-                    t_anchor = getattr(self, "_active_thought_anchor", None)
-                    if t_anchor is not None:
-                        logits = t_anchor.transform_logits(logits, past, generated)
-                        t_anchor.on_step_committed(past, 1)
-                    picked = self._sample_next_token(logits[0], gen_history)
-                    del logits
-                    all_ids.append(picked)
-                    gen_history.append(picked)
-                    generated += 1
-                    passes += 1
-                    yield {"kind": "tokens", "new_ids": [picked]}
+                moe_split_thr = float(os.environ.get("QUINTESSENTIA_MOE_SPLIT_MASS", str(self.moe_split_mass_threshold)))
+                try:
+                    while generated < max_new_tokens:
+                        if stop_on_eos and picked in eos_ids:
+                            break
+                        check("decode")
+                        if moe_graph_runner is None:
+                            _,graph_runner = graph_session.ensure(past,cursor,picked,max_new_tokens-generated,False)
+                        if graph_runner is not None and cursor < graph_runner.max_seq:
+                            logits = graph_runner.step(picked, cursor)
+                        elif moe_graph_runner is not None and cursor < moe_graph_runner.max_seq:
+                            mres = moe_graph_runner.fast_draft_step(
+                                picked, cursor, miss_mass_threshold=moe_split_thr
+                            )
+                            logits = mres.logits
+                        else:
+                            if moe_graph_runner is not None:
+                                moe_graph_runner.close(sync_back=True)
+                                moe_graph_runner = None
+                            logits, past = self.engine._forward_step(
+                                torch.tensor([[picked]], dtype=torch.long),
+                                past_key_values=past,
+                                prefetch_next=(generated + 1 < max_new_tokens),
+                                cache_position=torch.tensor([cursor], dtype=torch.long),
+                                prefill=False,
+                            )
+                        cursor += 1
+                        t_anchor = getattr(self, "_active_thought_anchor", None)
+                        if t_anchor is not None:
+                            logits = t_anchor.transform_logits(logits, past, generated)
+                            t_anchor.on_step_committed(past, 1)
+                        fds_prep = fds_mon.prepare_logits(logits[0]) if fds_mon is not None else None
+                        picked = self._sample_next_token(logits[0], gen_history)
+                        if fds_mon is not None and fds_prep is not None:
+                            fds_mon.commit_token(fds_prep, picked)
+                        if graph_runner is None and moe_graph_runner is None:
+                            del logits
+                        all_ids.append(picked)
+                        gen_history.append(picked)
+                        generated += 1
+                        passes += 1
+                        yield {"kind": "tokens", "new_ids": [picked]}
+                finally:
+                    graph_session.close()
+                    self._diagnostics['cudagraph_windows'] = {
+                        'events':list(graph_session.events),'counters':dict(graph_counts)}
+                    if moe_graph_runner is not None:
+                        self.last_moe_draft_stats = {
+                            "mode": "fast_draft",
+                            "num_layers": moe_graph_runner.num_layers,
+                            "draft_equal_steps": moe_graph_runner.draft_equal_steps,
+                            "draft_split_exact_steps": moe_graph_runner.draft_split_exact_steps,
+                            "miss_mass_threshold": moe_split_thr,
+                        }
+                        moe_graph_runner.close(sync_back=True)
+                        moe_graph_runner = None
                 self._sync_compute()
                 dec_s = time.perf_counter() - t_dec0
         finally:
@@ -4704,10 +5055,31 @@ class QuintessentiaUnifiedEngine:
         cancel_check: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
         if not self.fast_qwen:
-            if self.speculator is not None:
+            sampling = getattr(self, "_active_sampling", None)
+            is_stochastic = bool(sampling is not None and float(sampling.temperature) > 0.0)
+            diag = getattr(self, "mtp_diagnosis", None)
+            # On stochastic chat turns (temp > 0), NativeMTPHead runs exact Leviathan/Chen stochastic
+            # speculative decoding inside GeneralSpeculation (with StaticDenseMTPGraphRunner CUDAGraph!).
+            # Only bypass GeneralSpeculation on temp > 0 when there is NO native MTP head.
+            has_native_mtp = bool(self.speculator is not None and getattr(self.speculator, "native", None) is not None)
+            use_cudagraph_for_chat = bool(
+                is_stochastic
+                and not has_native_mtp
+                and diag is not None
+                and diag.supports_dense_cudagraph
+            )
+            if self.speculator is not None and not use_cudagraph_for_chat:
                 yield from self.speculator.stream(prompt_ids, max_new_tokens, stop_on_eos,
                     cached_prefix_len, past_kv, cancel_check)
                 return
+            if self.speculator is not None and getattr(self.speculator, "native", None) is not None:
+                try:
+                    self.speculator.native.reset()
+                except Exception as exc:
+                    if not hasattr(self, "_diagnostics") or self._diagnostics is None:
+                        self._diagnostics = {}
+                    self._diagnostics["native_mtp_reset_error"] = str(exc)
+                    _warn_runtime_once("native_mtp_reset", f"Native MTP reset failed: {exc}")
             yield from self._stream_bf16(
                 prompt_ids,
                 max_new_tokens=max_new_tokens,
@@ -5047,7 +5419,13 @@ class QuintessentiaUnifiedEngine:
                 self.probability_bus.bind(initial_anchor=active_anchor_ref)
 
             started_in_think = bool(getattr(self, "_last_prompt_opened_think", enable_thinking))
-            splitter = _IncrementalThinkSplitter(start_in_thinking=started_in_think)
+            template = str(getattr(self.tokenizer, "chat_template", ""))
+            if (getattr(self.engine.config, "model_type", "") == "gpt_oss"
+                    or "<|channel|>" in template or "<|meta_sep|>" in template):
+                from .stream_channels import HarmonyStreamSplitter
+                splitter = HarmonyStreamSplitter(self.tokenizer.decode(prompt_ids[-256:], skip_special_tokens=False))
+            else:
+                splitter = _IncrementalThinkSplitter(start_in_thinking=started_in_think)
             clean_gen_ids: list[int] = []
             raw_gen_ids: list[int] = []
             committed_tok_idx = 0
@@ -5070,6 +5448,7 @@ class QuintessentiaUnifiedEngine:
                 if ev["kind"] == "tokens":
                     new_ids = ev["new_ids"]
                     raw_gen_ids.extend(new_ids)
+                    emitted_delta = False
                     for tid in new_ids:
                         if tid not in eos_ids:
                             clean_gen_ids.append(tid)
@@ -5103,7 +5482,10 @@ class QuintessentiaUnifiedEngine:
                                         "".join(thinking_acc),
                                         phase=phase,
                                     )
-                                yield {"type": "delta", "phase": phase, "text": chunk}
+                                emitted_delta = True
+                                yield {"type": "delta", "phase": phase, "text": chunk, "tokens": len(raw_gen_ids)}
+                    if not emitted_delta:
+                        yield {"type": "progress", "phase": splitter.phase, "tokens": len(raw_gen_ids)}
                 elif ev["kind"] == "final_state":
                     final_info = ev
             inner = None
@@ -5119,7 +5501,7 @@ class QuintessentiaUnifiedEngine:
                     thinking_acc.append(chunk)
                 else:
                     answer_acc.append(chunk)
-                yield {"type": "delta", "phase": phase, "text": chunk}
+                yield {"type": "delta", "phase": phase, "text": chunk, "tokens": len(raw_gen_ids)}
 
             metric_device = self._gpu_metric_device()
             peak_vram_mib = round(torch.cuda.max_memory_allocated(metric_device) / MiB, 2) if metric_device is not None else 0.0
@@ -5181,8 +5563,9 @@ class QuintessentiaUnifiedEngine:
                         q_avail, _ = _query_physical_avail_vram(self.engine.device, getattr(self, "plan", None))
                         if q_avail is not None:
                             self._idle_free_vram_bytes = q_avail
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._diagnostics["idle_vram_probe_error"] = str(exc)
+                        _warn_runtime_once("idle_vram_turn", f"Post-turn idle VRAM probe failed: {exc}")
 
             stopped_by_eos = bool(raw_gen_ids and raw_gen_ids[-1] in eos_ids)
             metrics = {
@@ -5199,6 +5582,7 @@ class QuintessentiaUnifiedEngine:
                 "avg_tokens_per_backbone_pass": round(dec_tokens / passes, 3) if dec_tokens > 0 else 1.0,
                 "peak_vram_mib": peak_vram_mib,
                 "park_to_ram_ms": round(park_ms, 2),
+                "session_park_error": getattr(self.session, 'last_park_error', None),
                 "parked_session_ram_mib": round(self.session.parked_bytes / MiB, 2),
                 "spec_gate": final_info.get("spec_gate", {}),
                 "sampling": sampling_cfg.as_dict(),
@@ -5208,6 +5592,10 @@ class QuintessentiaUnifiedEngine:
                 "kv_offloaded_layers": int(final_info.get("kv_offloaded_layers", 0)),
                 "kv_promoted_layers": int(final_info.get("kv_promoted_layers", 0)),
             }
+            if "cudagraph_fallback_reason" in self._diagnostics:
+                metrics["cudagraph_fallback_reason"] = self._diagnostics["cudagraph_fallback_reason"]
+            if "moe_cudagraph_fallback_reason" in self._diagnostics:
+                metrics["moe_cudagraph_fallback_reason"] = self._diagnostics["moe_cudagraph_fallback_reason"]
             progressive = getattr(self.engine, "progressive", None)
             if progressive is not None:
                 metrics["progressive_execution"] = progressive.stats()
@@ -5226,6 +5614,8 @@ class QuintessentiaUnifiedEngine:
                 metrics["cold_warmup_v4"] = self.cold_warmup_scale.stats()
             if getattr(self.engine, "q1_arena", None) is not None:
                 metrics["q1_role_arena"] = self.engine.q1_arena.stats()
+            if getattr(self, "mtp_diagnosis", None) is not None:
+                metrics["mtp_diagnostics"] = self.mtp_diagnosis.to_dict()
             q1_lh = _q1_lm_head_telemetry(self.engine.model)
             if q1_lh is not None:
                 metrics["q1_lm_head"] = q1_lh
@@ -5301,18 +5691,24 @@ class QuintessentiaUnifiedEngine:
                             sub = imp.get(k_src)
                             if isinstance(sub, dict) and sub.get("rssf_balance") is not None:
                                 scales_bal[k_dst] = sub["rssf_balance"]
-                    if isinstance(metrics.get("speculative_decoding"), dict):
+                    ms7 = (metrics.get("spec_gate") or {}).get("mirror_spec")
+                    if ms7 is None and isinstance(metrics.get("speculative_decoding"), dict):
                         ms7 = metrics["speculative_decoding"].get("mirror_speculation")
-                        if isinstance(ms7, dict) and ms7.get("rssf_balance") is not None:
-                            scales_bal["m7_speculation"] = ms7["rssf_balance"]
+                    if isinstance(ms7, dict) and ms7.get("rssf_balance") is not None:
+                        scales_bal["m7_speculation"] = ms7["rssf_balance"]
                     gb_summary["active_scales"] = scales_bal
                     metrics["rssf_generation_balance"] = gb_summary
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._diagnostics["rssf_summary_error"] = str(exc)
+                    _warn_runtime_once("rssf_summary", f"RSSF balance summary failed: {exc}")
             if self.prefill_wavefront:
                 metrics["prefill_wavefront"] = {"enabled": True, "windows": list(self._wavefront_windows)}
             if auto_anchor_installed and use_session_cache:
                 self._session_thought_anchor = active_anchor_ref
+            pool = getattr(self, '_host_memory_pool', None)
+            if pool is not None:
+                pool.reclaim()
+            metrics['ram_pool'] = engine_pool_stats(self)
             self.last_metrics = metrics
             completed = True
             if hud_beacon is not None:
@@ -5350,61 +5746,76 @@ class QuintessentiaUnifiedEngine:
                 self._abort_cleanup()
 
     def close(self) -> None:
-        if getattr(self, "_hud_beacon", None) is not None:
-            try:
-                self._hud_beacon.close()
-            except Exception:
-                pass
-            self._hud_beacon = None
-        # Optional ThoughtBuffer baselines belong to this engine's device lifetime.
-        self._neutral_logprob_cache = None
-        self._session_thought_anchor = None
-        if getattr(self, "session", None) is not None:
-            # Preserve disk Token Ledger across clean engine shutdown / server restart!
-            self.reset_session(clear_ledger=False)
-        if getattr(self, "survivor_tracker", None) is not None:
-            self.survivor_tracker.close()
-            self.survivor_tracker = None
-        if getattr(self, "stanok_contour", None) is not None:
-            try:
-                self.stanok_contour.close()
-            except Exception:
-                pass
-            self.stanok_contour = None
-        self.probability_bus = None
-        if getattr(self, "speculator", None) is not None:
-            self.speculator.close()
-            self.speculator = None
-        if getattr(self, "_region_controller", None) is not None:
-            self._region_controller.close()
-            self._region_controller = None
-        if getattr(self, "_q1_cubes_runner", None) is not None:
-            try:
-                self._q1_cubes_runner.close()
-            except Exception:
-                pass
-            self._q1_cubes_runner = None
-        if self.pread_reader is not None:
-            try:
-                self.pread_reader.close()
-            except Exception:
-                pass
-            self.pread_reader = None
-        if getattr(self, "engine", None) is not None:
-            try:
-                self.engine.close()
-            except Exception:
-                pass
-            self.engine = None
-        if getattr(self, "model_source", None) is not None and hasattr(self.model_source, "close"):
-            try:
-                self.model_source.close()
-            except Exception:
-                pass
-            self.model_source = None
-        gc.collect()
-        if torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+        lock = getattr(self, "_lifecycle_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            self._closed = True
+            if getattr(self, "_hud_beacon", None) is not None:
+                try:
+                    self._hud_beacon.close()
+                except Exception:
+                    pass
+                self._hud_beacon = None
+            # Optional ThoughtBuffer baselines belong to this engine's device lifetime.
+            self._neutral_logprob_cache = None
+            self._session_thought_anchor = None
+            if getattr(self, "session", None) is not None:
+                # Preserve disk Token Ledger across clean engine shutdown / server restart!
+                self.reset_session(clear_ledger=False)
+            if getattr(self, "survivor_tracker", None) is not None:
+                self.survivor_tracker.close()
+                self.survivor_tracker = None
+            if getattr(self, "stanok_contour", None) is not None:
+                try:
+                    self.stanok_contour.close()
+                except Exception:
+                    pass
+                self.stanok_contour = None
+            self.probability_bus = None
+            if getattr(self, "speculator", None) is not None:
+                self.speculator.close()
+                self.speculator = None
+            if getattr(self, "_region_controller", None) is not None:
+                self._region_controller.close()
+                self._region_controller = None
+            if getattr(self, "_q1_cubes_runner", None) is not None:
+                try:
+                    self._q1_cubes_runner.close()
+                except Exception:
+                    pass
+                self._q1_cubes_runner = None
+            if getattr(self, "pread_reader", None) is not None:
+                try:
+                    self.pread_reader.close()
+                except Exception:
+                    pass
+                self.pread_reader = None
+            if getattr(self, "snap_mgr", None) is not None:
+                self.snap_mgr = None
+            self.mtp_diagnosis = None
+            if getattr(self, "engine", None) is not None:
+                try:
+                    self.engine._q1_snap_mgr = None
+                    self.engine._q1_gk = None
+                    self.engine._q1_qwen35_fast_installed = False
+                    self.engine.close()
+                except Exception:
+                    pass
+                self.engine = None
+            if getattr(self, "model_source", None) is not None and hasattr(self.model_source, "close"):
+                try:
+                    self.model_source.close()
+                except Exception:
+                    pass
+                self.model_source = None
+            gc.collect()
+            if torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+            close_engine_pool(self)
+        finally:
+            if lock is not None:
+                lock.release()
 
     def __enter__(self) -> "QuintessentiaUnifiedEngine":
         return self

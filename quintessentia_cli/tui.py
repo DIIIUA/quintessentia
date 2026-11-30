@@ -395,7 +395,8 @@ def _cycle(seq: tuple[Any, ...], current: Any, step: int) -> Any:
 # ---------------------------------------------------------------------------
 
 def _discover_models(root: Path) -> list[dict[str, Any]]:
-    models_dir = root / "models"
+    from .runtime_config import model_storage_dir
+    models_dir = model_storage_dir(root)
     items: list[dict[str, Any]] = []
     if not models_dir.is_dir():
         return items

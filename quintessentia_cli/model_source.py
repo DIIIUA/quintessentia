@@ -659,7 +659,8 @@ _PREFERRED_NAMES = ("Qwen3.5-9B", "qwen3.5-9b", "deepseek-v4-9b-colibri", "deeps
 
 
 def local_model_candidates(root):
-    directory = Path(root)/"models"
+    from .runtime_config import model_storage_dir
+    directory = model_storage_dir(root)
     folders = list(directory.iterdir()) if directory.is_dir() else []
     registry = Path(root)/"data"/"model-paths.json"
     if registry.is_file():
@@ -692,7 +693,8 @@ def find_local_models(root: str | Path) -> list[Path]:
     Qwen3.5 names stay first, so a neighbouring OLMoE or Qwen3.6 GGUF folder is never
     the default while a Qwen3.5-9B checkpoint is present. Broken folders are skipped.
     """
-    models_dir = Path(root) / "models"
+    from .runtime_config import model_storage_dir
+    models_dir = model_storage_dir(root)
     found = []
     for folder in local_model_candidates(root):
         try:
@@ -833,7 +835,8 @@ def resolve_model_dir(model: str | Path | None, root: str | Path, allow_download
             p = runtime_model_dir(p)
             check_supported(p)
             return p.resolve()
-        candidate = Path(root)/"models"/value
+        from .runtime_config import model_storage_dir
+        candidate = model_storage_dir(root)/value
         if candidate.is_dir():
             candidate = runtime_model_dir(candidate)
             check_supported(candidate)
@@ -869,7 +872,7 @@ def resolve_model_dir(model: str | Path | None, root: str | Path, allow_download
     except Exception:
         pass
     raise ModelNotFoundError(
-        f"No supported model found in {Path(root) / 'models'}. Pass `--model <folder>` or "
+        f"No supported model found in the configured model library. Pass `--model <folder>` or "
         f"`--model {DEFAULT_MODEL_ID}` to download the recommended model from Hugging Face."
     )
 

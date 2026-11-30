@@ -18,6 +18,7 @@ from .host_memory_pool import with_host_pool, close_engine_pool, engine_pool_sta
 
 import copy
 import functools
+import inspect
 import ctypes
 from dataclasses import asdict, dataclass
 import gc
@@ -2406,7 +2407,8 @@ def plan_for_checkpoint(
                 # Auto depth refinement (step-up): when a compact dense checkpoint fits
                 # comfortably inside <= 35% of the available VRAM budget even at higher bit-plane
                 # depth (up to `max_q1_planes`, default 8), step up automatically so outlier-heavy
-                # small models keep BF16-level fidelity while leaving >= 65% VRAM free.
+                # small models retain more source detail while leaving >= 65% VRAM free.
+                # This is a capacity heuristic, not an original-model quality measurement.
                 refine_cap = int(target_budget * 0.35)
                 for k_cand in range(k_ceil, q1_p_req, -1):
                     c_layers, c_packed, c_lm_b, c_lm_k = _q1_cubes_storage_bytes(
@@ -2831,9 +2833,28 @@ def sample_next_token(
     return _multinomial_pick(probs)
 
 
+def _validate_model_before_pool(init):
+    """Reject missing/unsupported checkpoints before reserving host RAM or CUDA."""
+    signature = inspect.signature(init)
+
+    @functools.wraps(init)
+    def wrapped(self, *args, **kwargs):
+        from .model_source import resolve_model_dir
+        bound = signature.bind(self, *args, **kwargs)
+        def argument(name):
+            return bound.arguments.get(name, signature.parameters[name].default)
+        root = find_quintessentia_root(argument("quintessentia_root"))
+        bound.arguments["model_dir"] = resolve_model_dir(
+            argument("model_dir"), root, allow_download=bool(argument("allow_download")))
+        return init(*bound.args, **bound.kwargs)
+
+    return wrapped
+
+
 class QuintessentiaUnifiedEngine:
     """High-level self-contained unified engine for CLI `ask`, `chat`, and LAN `serve`."""
 
+    @_validate_model_before_pool
     @with_host_pool
     def __init__(
         self,
@@ -4082,13 +4103,14 @@ class QuintessentiaUnifiedEngine:
         return report
 
     def set_active_q1_planes(self, k: int, *, lm_head_k: int | None = None) -> dict[str, Any]:
-        """Instant 0-ms live switching of active Q1 bit-plane depth (`1 <= k <= q1_planes_loaded`) without reloading."""
+        """Switch active Q1 depth (`1 <= k <= q1_planes_loaded`) without weight reload; invalidate numerical session state when the operator changes."""
         if self.profile.get("weight_format") != "q1_cubes":
             raise ValueError(
                 f"Live Q1 plane switching requires weight_format='q1_cubes' (current: {self.profile.get('weight_format')!r})"
             )
         loaded = max(1, int(getattr(self, "q1_planes_loaded", getattr(self, "q1_planes", 5))))
         target_k = int(k)
+        previous_precision = (int(self.q1_planes), self.q1_lm_head_planes)
         if not 1 <= target_k <= loaded:
             raise ValueError(f"k must be between 1 and {loaded} (loaded planes), got {target_k}")
 
@@ -4137,6 +4159,10 @@ class QuintessentiaUnifiedEngine:
 
         self.q1_planes = target_k
         self.profile["q1_planes"] = target_k
+        if previous_precision != (target_k, self.q1_lm_head_planes) and getattr(self, "session", None) is not None:
+            # Parked KV/recurrent state was computed under a different operator.
+            # Preserve the disk token history, but rebuild its numerical state.
+            self.reset_session(clear_ledger=False)
         return {
             "q1_planes": target_k,
             "q1_planes_loaded": loaded,
@@ -4160,10 +4186,12 @@ class QuintessentiaUnifiedEngine:
         """
         if self.profile.get("weight_format") != "q1_cubes":
             return {"ok": False, "reason": "not_q1_cubes"}
+        if not math.isfinite(float(kl_target)) or float(kl_target) <= 0:
+            raise ValueError("KL target must be finite and positive")
         k_ref = max(1, int(getattr(self, "q1_planes_loaded", getattr(self, "q1_planes", 5))))
         k_lo = max(1, min(k_ref, int(min_k if min_k is not None else getattr(self, "min_q1_planes", 3))))
         if k_lo >= k_ref:
-            return {"ok": True, "reference_k": k_ref, "chosen_k": k_ref, "chosen_kl": 0.0, "kl_target": kl_target, "curve": {}}
+            return {"ok": True, "reference_k": k_ref, "reference_kind": "loaded_q1_depth_not_original_weights", "chosen_k": k_ref, "chosen_kl": 0.0, "kl_target": kl_target, "curve": {}}
 
         text = probe_text or (
             "The capital of France is Paris, renowned for the Eiffel Tower and the Louvre Museum. "
@@ -4182,33 +4210,40 @@ class QuintessentiaUnifiedEngine:
 
         import torch.nn.functional as F
 
-        self.set_active_q1_planes(k_ref)
-        with torch.no_grad():
-            out_ref = self.engine.model(input_ids=ids, use_cache=False)
-            lg_ref = out_ref.logits[0, :-1].float()
-            lp_ref = F.log_softmax(lg_ref, dim=-1)
-            p_ref = lp_ref.exp()
-            top1_ref = lg_ref.argmax(dim=-1)
-            del out_ref, lg_ref
-
         curve: dict[str, dict[str, float]] = {}
         chosen_k = k_ref
         chosen_kl = 0.0
-        for k_cand in range(k_lo, k_ref):
-            self.set_active_q1_planes(k_cand)
-            with torch.no_grad():
-                out_c = self.engine.model(input_ids=ids, use_cache=False)
-                lg_c = out_c.logits[0, :-1].float()
+        previous_k, previous_head = self.q1_planes, self.q1_lm_head_planes
+        def probe_logits():
+            # Use the same bounded layer-delivery path as inference. Calling the
+            # raw HF model bypasses the scheduler when some layers live on disk.
+            with torch.inference_mode():
+                logits, cache = self.engine._forward_step(
+                    ids, prefill=True, prefill_end=True, return_all_logits=True, prefetch_next=False)
+                result = logits[0, :-1].float()
+                if not bool(torch.isfinite(result).all()):
+                    raise RuntimeError("Nonfinite logits during Q1 calibration")
+                return result
+        try:
+            self.set_active_q1_planes(k_ref)
+            lg_ref = probe_logits()
+            lp_ref = F.log_softmax(lg_ref, dim=-1)
+            p_ref = lp_ref.exp()
+            top1_ref = lg_ref.argmax(dim=-1)
+            del lg_ref
+            for k_cand in range(k_lo, k_ref):
+                self.set_active_q1_planes(k_cand)
+                lg_c = probe_logits()
                 lp_c = F.log_softmax(lg_c, dim=-1)
                 mean_kl = float((p_ref * (lp_ref - lp_c)).sum(dim=-1).mean().item())
                 top1_pct = float((lg_c.argmax(dim=-1) == top1_ref).float().mean().item()) * 100.0
-                del out_c, lg_c, lp_c
-            curve[f"k={k_cand}"] = {"mean_kl": round(mean_kl, 5), "top1_match_pct": round(top1_pct, 2)}
-            if mean_kl <= float(kl_target):
-                chosen_k = k_cand
-                chosen_kl = mean_kl
-                break
-
+                del lg_c, lp_c
+                curve[f"k={k_cand}"] = {"mean_kl": round(mean_kl, 5), "top1_match_pct": round(top1_pct, 2)}
+                if mean_kl <= float(kl_target):
+                    chosen_k, chosen_kl = k_cand, mean_kl
+                    break
+        finally:
+            cleanup_resources([('restore calibration precision', lambda: self.set_active_q1_planes(previous_k, lm_head_k=previous_head))], primary=sys.exc_info()[1])
         self.set_active_q1_planes(chosen_k)
         del lp_ref, p_ref, top1_ref, ids
         if dev.type == "cuda":
@@ -4217,6 +4252,7 @@ class QuintessentiaUnifiedEngine:
             "ok": True,
             "kl_target": float(kl_target),
             "reference_k": k_ref,
+            "reference_kind": "loaded_q1_depth_not_original_weights",
             "chosen_k": chosen_k,
             "chosen_kl": round(chosen_kl, 5),
             "curve": curve,

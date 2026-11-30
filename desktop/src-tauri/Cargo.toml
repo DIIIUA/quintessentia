@@ -1,6 +1,6 @@
 [package]
 name = "quintessentia-desktop"
-version = "2.3.0"
+version = "2.4.0"
 description = "Quintessentia desktop app"
 authors = ["SilentFish"]
 edition = "2024"
@@ -30,6 +30,7 @@ if-addrs = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
+sha2 = "0.10"
 tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
 
 

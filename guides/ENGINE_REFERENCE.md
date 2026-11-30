@@ -2,30 +2,30 @@
 
 [Project overview](../README.md) · [Русская главная](../README_RU.md) · [Desktop](../desktop/README.md) · [Model support](../MODEL_SUPPORT.md)
 
-CLI, input formats and memory controls, reorganized on **30 November 2026** from the previous README and checked against the current command surface. Start in a cloned repository directory. Desktop is a separate client; its installers do not bundle Python dependencies or checkpoints.
+CLI, input formats and memory controls, reorganized on **30 November 2026** from the previous README and checked against the current command surface. Source commands below run from a cloned repository. For the new Desktop assistant, see [installation](INSTALLATION.md) / [установка](INSTALLATION_RU.md). Version 2.4.0 bundles the engine source and a managed Python bootstrap; see the dated [validation record](../benchmarks/RELEASE_2_4_0.md) for the installation paths actually tested.
 
 The default CUDA path uses V4 Q1 cubes and a shared memory budget. Legacy rotating-slot modes are separate paths. Mathematical operator names below describe runtime controls; they do not certify that every later formula is implemented inside CUDA kernels.
 
 ## Requirements
 
 - Optional NVIDIA GPU with CUDA (tested: RTX 3060 Ti 8 GB; smaller budgets use adaptive streaming while still requiring room for individual operators). CPU-only execution is available with `--device cpu`.
-- Python 3.12 (`3.12.11` verified on Windows x64), PyTorch `2.6.0` with CUDA 12.4 (`cu124` pinned in `requirements.txt` and verified on Windows; compatible with CUDA 12.4 / 12.6 drivers) or CPU wheel for CPU-only CI.
+- Python 3.12 and PyTorch `2.14.1`. The `cu126` runtime is tested on Linux / WSL; fresh CPU installations are tested on Windows and Linux / WSL. Fresh native Windows CUDA installation, NVRTC compilation and generation were also checked on the RTX 3060 Ti. CPU users install the CPU wheel and `installer/runtime-requirements.txt` instead of the CUDA development requirements.
 - Linux / WSL 2 (recommended for native `ext4` fast I/O, `os.pread()`, `O_DIRECT`, and bundled `nvidia-cuda-nvrtc` discovery) or Windows x64.
 
 **Windows (PowerShell):**
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pip install -r installer/runtime-requirements.txt
 ```
 
 **Linux / WSL 2 (bash):**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+.venv/bin/python -m pip install -r installer/runtime-requirements.txt
 ```
 
 ## Model
@@ -181,7 +181,7 @@ CUDA_VISIBLE_DEVICES="" PYTORCH_NVML_BASED_CUDA_CHECK=1 PYTHONDONTWRITEBYTECODE=
   python -B -m pytest tests -p no:cacheprovider -q
 ```
 
-**Windows PowerShell (CPU-safe when `torch==2.6.0+cu124` is installed, zero repo cache/session writes):**
+**Windows PowerShell (CPU-safe when `torch==2.14.1+cu126` is installed, zero repo cache/session writes):**
 
 ```powershell
 $env:CUDA_VISIBLE_DEVICES = ""
@@ -191,4 +191,4 @@ $env:QUINTESSENTIA_TOKEN_LEDGER_DIR = "$env:TEMP\quintessentia-sessions"
 .\.venv\Scripts\python.exe -B -m pytest tests -p no:cacheprovider -q
 ```
 
-Setting `PYTORCH_NVML_BASED_CUDA_CHECK=1` alongside `CUDA_VISIBLE_DEVICES=""` is required on Windows with `torch 2.6.0+cu124` so `torch.cuda.is_available()` accurately reports `False`. CUDA/NVRTC, LAN server, and local-checkpoint tests skip or require CUDA/GPU and local fixtures.
+Setting `PYTORCH_NVML_BASED_CUDA_CHECK=1` alongside `CUDA_VISIBLE_DEVICES=""` is required on Windows with `torch 2.14.1+cu126` so `torch.cuda.is_available()` accurately reports `False`. CUDA/NVRTC, LAN server, and local-checkpoint tests skip or require CUDA/GPU and local fixtures.

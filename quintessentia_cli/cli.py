@@ -15,7 +15,7 @@ Exit codes: 0 OK, 1 runtime error, 2 usage error, 3 model not found / unsupporte
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -499,10 +499,7 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
     )
     resolved_dir: Path | None = None
     if needs_local_probe:
-        try:
-            resolved_dir = resolve_model_dir(model, root, allow_download=False)
-        except (ModelNotFoundError, UnsupportedModelError, OSError, ValueError):
-            resolved_dir = None
+        resolved_dir = resolve_model_dir(model, root, allow_download=False)
 
     v4_plan = resolve_auto_v4_plan(
         model_dir=resolved_dir,
@@ -819,7 +816,8 @@ def cmd_models(args):
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     else:
-        print(f"Models: {root/'models'}")
+        from .runtime_config import model_storage_dir
+        print(f"Models: {model_storage_dir(root)}")
         for row in rows:
             checked = f" | metadata {'OK' if row['metadata_supported'] else 'needs adapter'}" if "metadata_supported" in row else ""
             print(f"{row['index']:>3}  {row['name']}  [{row.get('format','?')}, {row.get('weight_bytes',0)/2**30:.2f} GiB]{checked}")
@@ -828,8 +826,17 @@ def cmd_models(args):
     return EXIT_OK
 
 
+def _verification_token_count(value):
+    count = int(value)
+    if not 0 <= count <= 256:
+        raise argparse.ArgumentTypeError("verification token count must be 0..256")
+    return count
+
+
 def _verify_preparation(folder, *, root, device="auto", weight_format="auto", vram_mode="normal",
-                        feedback_mode="auto", q1_planes=None, q1_early_stop=True):
+                        feedback_mode="auto", q1_planes=None, q1_early_stop=True, generation_tokens=0):
+    if not 0 <= int(generation_tokens) <= 256:
+        raise ValueError("Verification generation must be between 0 and 256 tokens")
     import torch
     from .unified_runtime import QuintessentiaUnifiedEngine
     v4_plan = resolve_auto_v4_plan(
@@ -855,24 +862,50 @@ def _verify_preparation(folder, *, root, device="auto", weight_format="auto", vr
             raise RuntimeError("Preparation produced nonfinite logits")
         del logits, cache
         snapshot = engine.status_snapshot()
-        return dict(status="ready", model_dir=str(folder), source_format=engine.model_format,
+        report = dict(status="ready", model_dir=str(folder), source_format=engine.model_format,
+                    architecture=engine.profile.get("model_type"),
                     weight_format=engine.profile["weight_format"], adaptation="on_demand",
                     finite_first_forward=True, packed_projections=snapshot["packed_projections"],
-                    execution_device=snapshot["execution_device"], startup_memory_probe=snapshot.get("startup_memory_probe"))
+                    execution_device=snapshot["execution_device"], startup_memory_probe=snapshot.get("startup_memory_probe"),
+                    quality_against_source="not_measured", larger_checkpoints_verified=False)
+        if generation_tokens:
+            engine.reset_session()
+            done = {}
+            for event in engine.stream_chat(
+                [{"role": "user", "content": "Explain in one sentence why the sky is blue."}],
+                max_new_tokens=int(generation_tokens), enable_thinking=False,
+                use_session_cache=False, stop_on_eos=True, temperature=0.0,
+            ):
+                if event.get("type") == "done":
+                    done = event
+            metrics = done.get("metrics") or {}
+            tokens = int(metrics.get("generated_tokens") or 0)
+            answer = str(done.get("answer_text") or "").strip()
+            if tokens <= 0 or not answer:
+                raise RuntimeError("Verification generated no visible answer")
+            report.update(status="generated", generation=dict(
+                requested_tokens=int(generation_tokens), generated_tokens=tokens,
+                decode_tok_per_s=metrics.get("decode_tok_per_s"), answer_preview=answer[:512]))
+        return report
 
 
 def cmd_prepare(args):
     root = find_quintessentia_root(args.quintessentia_root)
     folder = resolve_model_dir(args.model, root, allow_download=bool(args.model) and not Path(args.model).exists())
-    report = _verify_preparation(folder, root=root, device=args.device, weight_format=args.weight_format,
-                                 vram_mode=args.vram_mode, feedback_mode=getattr(args, "feedback_mode", "auto"),
-                                 q1_planes=getattr(args, "q1_planes", None),
-                                 q1_early_stop=getattr(args, "q1_early_stop", True))
+    with redirect_stdout(sys.stderr) if getattr(args, "json", False) else nullcontext():
+        report = _verify_preparation(folder, root=root, device=args.device, weight_format=args.weight_format,
+                                     vram_mode=args.vram_mode, feedback_mode=getattr(args, "feedback_mode", "auto"),
+                                     q1_planes=getattr(args, "q1_planes", None),
+                                     q1_early_stop=getattr(args, "q1_early_stop", True),
+                                     generation_tokens=getattr(args, "generation_tokens", 0))
     from .model_hub import register_model, save_json
     register_model(root, folder)
     if args.json_out:
         save_json(args.json_out, report)
-    print(f"Ready: {folder} | {report['weight_format']} | first forward OK")
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Ready: {folder} | {report['weight_format']} | first forward OK")
     return EXIT_OK
 
 
@@ -1740,6 +1773,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         history: list[dict[str, str]] = []
         for idx in range(runs):
             use_cache = (idx == 1)
+            # The first turn must capture the state which turn two will reuse.
+            # Previously only turn two enabled the cache, so every measured hit was zero.
+            capture_cache = idx in (0, 1)
             if not use_cache:
                 eng.reset_session()
                 history = []
@@ -1750,13 +1786,14 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 history,
                 max_new_tokens=max_toks,
                 enable_thinking=thinking,
-                use_session_cache=use_cache,
+                use_session_cache=capture_cache,
                 stop_on_eos=True,
                 temperature=0.0,
             ):
                 if ev.get("type") == "done":
                     done_pkt = ev
             ans = (done_pkt.get("answer_text") or "").strip()
+            thinking_text = (done_pkt.get("thinking_text") or "").strip()
             history.append({"role": "assistant", "content": ans})
             m = done_pkt.get("metrics") or {}
             rb = m.get("rssf_generation_balance") or {}
@@ -1764,6 +1801,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
             row = {
                 "run": idx + 1,
                 "kv_reuse": use_cache,
+                "session_cache_enabled": capture_cache,
                 "prompt_tokens": int(m.get("prompt_tokens", 0) or 0),
                 "cached_prefix_tokens": int(m.get("cached_prefix_tokens", 0) or 0),
                 "generated_tokens": int(m.get("generated_tokens", 0) or 0),
@@ -1776,6 +1814,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 "rssf_regime": tb.get("regime"),
                 "active_scales": sorted((rb.get("active_scales") or {}).keys()),
                 "preview": ans[:120],
+                "visible_answer_chars": len(ans),
+                "thinking_chars": len(thinking_text),
+                "thinking_preview": thinking_text[:120],
+                "output_status": "answer" if ans else "thinking_only" if thinking_text else "no_visible_text",
             }
             results.append(row)
             print(
@@ -1947,6 +1989,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
             )
         else:
             p_model.add_argument("--model", default=None)
+            p_model.add_argument("--generation-tokens", type=_verification_token_count, default=0,
+                                 help=tr("Optional short generation check (1..256 tokens; 0 = first forward only)",
+                                         "Короткая проверка генерации (1..256 токенов; 0 = только первый проход)", lang=L))
+            p_model.add_argument("--json", action="store_true", help=tr("Print verification JSON", "Вывести JSON проверки", lang=L))
         p_model.set_defaults(func=callback)
 
     p_doc = sub.add_parser(

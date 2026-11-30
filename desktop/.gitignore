@@ -27,3 +27,4 @@ dist-ssr
 build_log*.txt
 /.playwright-cli/
 /output/
+/src-tauri/bootstrap/

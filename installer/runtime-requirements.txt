@@ -1,0 +1,11 @@
+# Runtime only; PyTorch is installed separately from its official CPU/CUDA index.
+accelerate==1.16.0
+huggingface-hub==2.4.0
+numpy==2.5.5
+psutil==7.2.2
+safetensors==0.8.0
+tokenizers==0.23.3
+tqdm==4.70.1
+transformers==5.24.0
+sentencepiece>=0.2,<0.3
+protobuf>=5,<8

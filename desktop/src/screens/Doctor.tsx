@@ -26,7 +26,7 @@ export function Doctor({ engine, cfg }: { engine: EngineState; cfg: EngineConfig
       // The report is "  Key : value" lines (JSON to /dev/stdout is refused through the WSL pipe).
       const argv = buildArgv(cfg, "doctor");
       const r = await engineRunOnce(
-        { argv, mode, wslDistro: cfg.wsl_distro, wslRepo: cfg.wsl_repo, root: cfg.quintessentia_root, python: cfg.python_path },
+        { argv, mode, wslDistro: cfg.wsl_distro, wslRepo: cfg.wsl_repo, root: cfg.quintessentia_root, python: mode === "wsl" ? cfg.wsl_python : cfg.python_path },
         240,
       );
       const out = r.stdout || "";

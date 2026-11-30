@@ -5,6 +5,7 @@ from quintessentia_cli import commit_monitor as module
 
 
 def test_cache_retention_tracks_commit_without_changing_model_work(monkeypatch):
+    monkeypatch.setattr(module.time, 'monotonic', lambda: 200.0)
     monitor = module.HostCommitMonitor()
     monkeypatch.setattr(module, '_ACTIVE', monitor)
     monitor._accept({'commit_available': 128*module.MiB, 'available': 1})

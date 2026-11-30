@@ -3024,6 +3024,12 @@ def launch_pure_mirror_line_step(
     return torch.stack([np_v, no_v, nres, tie], dim=-1), False
 
 
+class _MoeBatchDescriptor(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64 * 16) for name in
+                ('x_last', 'y_last', 'packed_lo', 'qscale', 'qzero', 'row_scale', 'col_scale')] + [
+                ('p_max', ctypes.c_int * 16), ('shared_scale', ctypes.c_int * 16)]
+
+
 @torch.no_grad()
 def launch_pure_mirror_diff_q1_moe_batch(
     x: torch.Tensor,
@@ -3036,14 +3042,13 @@ def launch_pure_mirror_diff_q1_moe_batch(
 ) -> Optional[torch.Tensor]:
     """Single-launch constant-memory batched Kernel #6c for up to 16 MoE experts on CUDA.
 
-    Returns `y_out [H, N]` matching `x.dtype`, or `None` if native C fast launcher is unavailable.
+    Returns `y_out [H, N]` matching `x.dtype`. Without the optional C launcher,
+    launches the same batched NVRTC kernel through the driver (including Windows).
     """
     H = len(experts)
     if H == 0 or H > 16 or x.device.type != "cuda" or not torch.cuda.is_available():
         return None
     fast_ext = _get_fast_ext()
-    if fast_ext is None:
-        return None
 
     dev = x.device
     t0 = experts[0][0]
@@ -3094,19 +3099,29 @@ def launch_pure_mirror_diff_q1_moe_batch(
     smem_bytes = (chunk_cap + (chunk_cap // int(group_size)) + 40) * 4
     if int(group_size) == 64 and in_features <= 32768:
         smem_bytes = max(smem_bytes, (23 * (in_features >> 6) + 40) * 4)
-    fn_ptrs = _get_pm_fn_ptrs(dev)
-    rc = fast_ext.launch_diff_q1_moe_batch(
-        fn_ptrs[b"pure_mirror_diff_q1_moe_batch_f32"],
-        int(torch.cuda.current_stream(dev).cuda_stream),
-        tiles_per_row,
-        smem_bytes,
-        x_bf16.data_ptr(),
-        y_out.data_ptr(),
-        1 if shared_x else 0,
-        H, out_features, in_features, int(group_size),
-        float(mirror_tol), int(min_planes), out_is_bf16,
-        entries,
-    )
+    if fast_ext is not None:
+        fn_ptrs = _get_pm_fn_ptrs(dev)
+        rc = fast_ext.launch_diff_q1_moe_batch(
+            fn_ptrs[b"pure_mirror_diff_q1_moe_batch_f32"],
+            int(torch.cuda.current_stream(dev).cuda_stream),
+            tiles_per_row, smem_bytes, x_bf16.data_ptr(), y_out.data_ptr(),
+            1 if shared_x else 0, H, out_features, in_features, int(group_size),
+            float(mirror_tol), int(min_planes), out_is_bf16, entries,
+        )
+    else:
+        driver, fns = get_pure_mirror_kernels(dev)
+        desc = _MoeBatchDescriptor()
+        for i, entry in enumerate(entries):
+            for (name, _), value in zip(desc._fields_, entry):
+                getattr(desc, name)[i] = value
+        params = [ctypes.c_void_p(x_bf16.data_ptr()), ctypes.c_void_p(y_out.data_ptr()), desc,
+                  ctypes.c_int(bool(shared_x)), ctypes.c_int(H), ctypes.c_int(out_features),
+                  ctypes.c_int(in_features), ctypes.c_int(group_size), ctypes.c_int(min_planes),
+                  ctypes.c_float(mirror_tol), ctypes.c_int(out_is_bf16)]
+        args = (ctypes.c_void_p * len(params))(*(ctypes.addressof(p) for p in params))
+        rc = driver.cuLaunchKernel(fns[b"pure_mirror_diff_q1_moe_batch_f32"],
+            tiles_per_row, 1, H, 256, 1, 1, smem_bytes,
+            ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream), args, None)
     if rc != 0:
         raise RuntimeError(f"cuLaunchKernel(pure_mirror_diff_q1_moe_batch_f32) failed: {rc}")
     return y_out if y_out.dtype == x.dtype else y_out.to(dtype=x.dtype)

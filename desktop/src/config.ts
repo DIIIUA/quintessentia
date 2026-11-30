@@ -51,6 +51,9 @@ export interface EngineConfig {
   theme: "dark" | "light" | "auto";
   wsl_distro: string;
   wsl_repo: string;
+  wsl_python: string;
+  wsl_models_dir: string;
+  native_models_dir: string;
 }
 
 export const DEFAULT_CONFIG: EngineConfig = {
@@ -87,6 +90,9 @@ export const DEFAULT_CONFIG: EngineConfig = {
   theme: "dark",
   wsl_distro: "", // "" = the default WSL distro
   wsl_repo: "~/quintessentia",
+  wsl_python: "",
+  wsl_models_dir: "",
+  native_models_dir: "",
 };
 
 /** 128-bit random key from the OS cryptographic generator, in the engine's own key format. */

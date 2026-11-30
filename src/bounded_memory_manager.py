@@ -317,6 +317,7 @@ class SlotArenaLayout:
             overlay_prefixes=active_prefixes,
         )
 
+    @torch.inference_mode(False)
     def bind_slot_views(
         self,
         arena: torch.Tensor,

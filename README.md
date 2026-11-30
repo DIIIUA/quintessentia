@@ -46,12 +46,21 @@ The native desktop includes scoped tool approvals and a request journal. Externa
 
 ## Download Desktop
 
-| Platform | Installers for v2.3.0 |
+| Platform | Installers for v2.4.0 |
 |:--|:--|
-| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia-2.3.0-1.x86_64.rpm) |
+| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia-2.4.0-1.x86_64.rpm) |
 
-**The installer contains the client.** Install the Python engine and obtain models separately, or connect to an existing server. On Windows, Desktop defaults to launching the engine in **WSL 2**; native Windows is selectable. [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.3.0)
+**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.4.0)
+
+<details>
+<summary><strong>See first launch</strong></summary>
+
+![First-launch assistant: engine setup and generation check](assets/github/desktop-setup.png)
+
+<sub>Actual release-source interface with a mocked native bridge; installation and inference are verified separately. No model/server is exercised by this screenshot.</sub>
+
+</details>
 
 ## A model can be larger than its working memory
 
@@ -69,7 +78,7 @@ This is an experimental runtime with per-checkpoint results. Individual operator
 
 ## Run the engine
 
-Use **Python 3.12**. Linux / WSL 2 is the recommended CUDA environment; native Windows and CPU modes are available. The pinned CUDA setup uses PyTorch 2.6.0 + CUDA 12.4 wheels.
+Use **Python 3.12**. Linux / WSL 2 is the recommended CUDA environment; native Windows and CPU modes are available. The pinned CUDA setup uses PyTorch 2.14.1 + CUDA 12.6 wheels.
 
 <details>
 <summary><strong>Linux / WSL 2 — install from source</strong></summary>
@@ -78,8 +87,8 @@ Use **Python 3.12**. Linux / WSL 2 is the recommended CUDA environment; native W
 git clone https://github.com/DIIIUA/quintessentia.git
 cd quintessentia
 python3 -m venv .venv
-.venv/bin/python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+.venv/bin/python -m pip install -r installer/runtime-requirements.txt
 ./quint
 ```
 
@@ -92,8 +101,8 @@ python3 -m venv .venv
 git clone https://github.com/DIIIUA/quintessentia.git
 cd quintessentia
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pip install -r installer/runtime-requirements.txt
 .\quint.cmd
 ```
 
@@ -121,7 +130,7 @@ Adapters cover dense Transformers, selected MoE, MLA, SSM and hybrid architectur
 | [Original-reference evidence](benchmarks/quality_reference_20261129.json) | Quality against an independent BF16 reference, with provenance and limits. |
 | [Release history](CHANGELOG.md) | Which behavior changed, and when a result was measured. |
 
-Multimodal checkpoints expose only supported language paths in the engine. Legacy pickle `.bin` and `trust_remote_code` checkpoints are outside the validated scope. Older model-census results are dated evidence, not a fresh certification of every release.
+Multimodal checkpoints expose only supported language paths in the engine. Legacy pickle `.bin` and `trust_remote_code` checkpoints are outside the validated scope. The new [45-checkpoint census](MODEL_SUPPORT.md) records 39 token-generating checkpoints, including one without a final answer in the short budget, and six explicit rejections. It separates generation from quality.
 
 ## Fidelity is measured against the original
 
@@ -134,7 +143,7 @@ One bounded example: **Qwythos-9B-v2**, independent BF16 reference, teacher forc
 | `k=5` | 0.013603 | 88.98% | 17.6178 | 17.3501 |
 | `k=8` | 0.004366 | 96.06% | 17.2965 | 17.3501 |
 
-<sub>¹ `root_bits=8`; head planes match `k`. Short sequences do not establish a universal quality threshold; a lower sample perplexity is not proof of a better model. Author provenance was checked on 28 matrix slices, not every weight byte. Full-model original-reference checks for GPT-OSS and Huihui remain pending.</sub>
+<sub>¹ `root_bits=8`; head planes match `k`. Short sequences do not establish a universal quality threshold; a lower sample perplexity is not proof of a better model. Author provenance was checked on 28 matrix slices, not every weight byte. Independent source-GGUF checks for GPT-OSS and Huihui, and new small-checkpoint results, are [reported separately](benchmarks/RELEASE_2_4_0.md); source GGUF is not author BF16.</sub>
 
 The [same evidence file](benchmarks/quality_reference_20261129.json) records a **separate short HTTP run**: 55.34 decode tok/s and 22.37 tok/s over the whole request on the test machine. That is not a long-context result or a `k=8` speed measurement. Older peak-speed tables remain in dated [benchmark reports](benchmarks/).
 
@@ -142,7 +151,7 @@ The [same evidence file](benchmarks/quality_reference_20261129.json) records a *
 
 | Use it | Understand it | Build it |
 |:--|:--|:--|
-| [Desktop](desktop/README.md) | [Engine reference](guides/ENGINE_REFERENCE.md) | [Desktop release scope](desktop/docs/RELEASE_2_3_0_RU.md) |
+| [Desktop](desktop/README.md) | [Engine reference](guides/ENGINE_REFERENCE.md) | [Desktop release scope](benchmarks/RELEASE_2_4_0.md) |
 | [Model matrix](MODEL_SUPPORT.md) | [Host RAM pool](HOST_RAM_POOL_RU.md) | [CPU contract checks](.github/workflows/cpu-contract.yml) |
 | [Downloads](https://github.com/DIIIUA/quintessentia/releases) | [Knowledge graph · dated 28 Nov](GRAPHIFY_CURRENT_RU.md) | [Report a reproducible issue](https://github.com/DIIIUA/quintessentia/issues) |
 

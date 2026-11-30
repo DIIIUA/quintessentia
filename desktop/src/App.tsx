@@ -20,10 +20,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { Workbench } from "./screens/Workbench";
 import { portableOptions, useOptions } from "./options";
 import { PALETTE_KEYS } from "./themes";
+import { Setup } from "./screens/Setup";
 
-type Tab = "chat" | "models" | "settings" | "monitor" | "server" | "doctor" | "workbench";
+type Tab = "chat" | "models" | "settings" | "monitor" | "server" | "doctor" | "workbench" | "setup";
 
 const NAV: { id: Tab; label: string; icon: ReactNode }[] = [
+  { id: "setup", label: "First launch", icon: <IconServer /> },
   { id: "chat", label: "Chat", icon: <IconChat /> },
   { id: "models", label: "Models", icon: <IconModels /> },
   { id: "settings", label: "Settings", icon: <IconSettings /> },
@@ -37,9 +39,9 @@ export default function App() {
   const [options] = useOptions();
   const [tab, setTab] = useState<Tab>(() => {
     try {
-      return (localStorage.getItem("q.tab") as Tab) || "chat";
+      return (localStorage.getItem("q.tab") as Tab) || "setup";
     } catch {
-      return "chat";
+      return "setup";
     }
   });
   const [cfg, setCfg] = useState<EngineConfig>(loadConfig);
@@ -175,6 +177,7 @@ export default function App() {
             {/* Chat stays mounted so a running answer and the scroll position survive tab switches. */}
             <div className="keep" hidden={tab !== "chat"}>
               <ChatWorkspace
+                catalogActive={tab === "chat"}
                 engine={state}
                 gpu={gpu}
                 cfg={cfg}
@@ -188,13 +191,14 @@ export default function App() {
             {tab === "settings" && <Settings cfg={cfg} onChange={updateCfg} />}
             {tab === "monitor" && <Monitor engine={state} history={history} gpu={gpu} />}
             {tab === "server" && <Server engine={state} cfg={cfg} onChange={updateCfg} />}
+            <div className="keep" hidden={tab !== "setup"}><Setup cfg={cfg} onChange={updateCfg} onServer={() => setTab("server")} /></div>
             {tab === "doctor" && <Doctor engine={state} cfg={cfg} />}
             <div className="keep" hidden={tab !== "workbench"}><Workbench cfg={cfg} onCfg={updateCfg} busy={busy} /></div>
           </div>
           <footer className="statusbar">
             <span className="sb-model" title={state.info?.model_id || ""}>{state.info?.model_id || t("no model loaded")}</span>
             {/* The chat (always mounted) puts its generation + GPU stats here; shown on every tab. */}
-            <span id="statusbar-live" className="sb-live" />
+            <span id="statusbar-live" className="sb-live" hidden={tab === "setup" && state.status !== "online"} />
             {cfg.require_auth && <span>🔒</span>}
             <span className="grow" />
             <span>

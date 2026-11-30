@@ -12,6 +12,7 @@ export function ChatWorkspace(props: {
   engine: EngineState;
   gpu: GpuState;
   cfg: EngineConfig;
+  catalogActive?: boolean;
   onCfg: (c: EngineConfig) => void;
   onBusy: (b: boolean) => void;
   gpuRefresh: number;
@@ -282,6 +283,7 @@ export function ChatWorkspace(props: {
   return (
     <>
       <Chat
+        catalogActive={props.catalogActive}
         cfg={props.cfg}
         onCfg={props.onCfg}
         engine={props.engine}

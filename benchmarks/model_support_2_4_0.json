@@ -1,0 +1,2951 @@
+{
+  "date": "2026-11-30",
+  "engine_commit": "0e075f84e4a9eb6fb7e4ff9ecc1a8bd6559c4954",
+  "hardware": "RTX3060Ti8GiB /16GiB host RAM /WSL2 Ubuntu ext4",
+  "method": "Serial fresh CLI process per checkpoint, automatic device/precision/RAM pool selection,3 greedy turns up to64 tokens; source45folders fully SHA256 verified against removable source",
+  "transfer": {
+    "models": 45,
+    "files": 327,
+    "bytes": 68073860384,
+    "full_sha256_match": true
+  },
+  "generated": 39,
+  "rejected": 6,
+  "cache_validation": "Not established by this series: original bench did not capture first turn. Fixed command verified separately, see validation notes. kv_reuse field records requested continuation only.",
+  "quality_validation": "Generation success and nonempty text only. No semantic correctness score or guarantee for all variants/larger scales. Multimodal checkpoints tested text path only.",
+  "cases": [
+    {
+      "checkpoint": "01_gguf_Llama-3.2-1B-Instruct-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 44.468,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 62,
+          "prefill_ms": 780.0,
+          "decode_tok_per_s": 107.91,
+          "peak_vram_mib": 1221.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0201,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enables language models to process and retrieve information quickly, allowing them to generate mor"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 138,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 76.3,
+          "decode_tok_per_s": 134.16,
+          "peak_vram_mib": 1228.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0177,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The time it takes for a language model to process and generate a response is typically measured in milliseconds (ms). A "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 80.3,
+          "decode_tok_per_s": 133.36,
+          "peak_vram_mib": 1221.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0177,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Memory Check**: \n   - Check if the GP"
+        }
+      ],
+      "median_decode_tok_per_s": 133.36,
+      "peak_vram_mib": 1228.5,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "02_gguf_SmolLM3-3B-IQ3_XXS",
+      "source_format": "gguf",
+      "architecture": "smollm3",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 54.403,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 83,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 36,
+          "prefill_ms": 18107.4,
+          "decode_tok_per_s": 60.23,
+          "peak_vram_mib": 2299.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1196,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enables faster data transfer between the memory and the processor, allowing the processor to acces"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 148,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 269.5,
+          "decode_tok_per_s": 78.74,
+          "peak_vram_mib": 2109.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.09,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The memory transfer time can be calculated using the formula: Transfer Time (seconds) = (Distance in nanoseconds * Bandw"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 83,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 183.7,
+          "decode_tok_per_s": 78.38,
+          "peak_vram_mib": 2098.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0868,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Monitor GPU Temperature:** Use tools "
+        }
+      ],
+      "median_decode_tok_per_s": 78.38,
+      "peak_vram_mib": 2299.4,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "03_gguf_Phi-4-mini-instruct-IQ3_XXS",
+      "source_format": "gguf",
+      "architecture": "phi3",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 82.387,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 17,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 28895.3,
+          "decode_tok_per_s": 11.15,
+          "peak_vram_mib": 2855.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1292,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by allowing rapid data access and processing, which is crucial f"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 100,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 371.2,
+          "decode_tok_per_s": 14.85,
+          "peak_vram_mib": 2599.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1324,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Continuing from the explanation, a Python formula to calculate the time taken to transfer data can be derived using the "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 18,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 248.2,
+          "decode_tok_per_s": 13.82,
+          "peak_vram_mib": 2586.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1292,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Thermal Performance Check**: Monitor the GPU's temperature during model training to ensure it remains within safe o"
+        }
+      ],
+      "median_decode_tok_per_s": 13.82,
+      "peak_vram_mib": 2855.6,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "04_gguf_granite-3.3-2b-instruct-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "granite",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 39.568,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 72,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 8574.5,
+          "decode_tok_per_s": 87.83,
+          "peak_vram_mib": 2018.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0679,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "FastFastFast0FastFastFast FastFastFast FastFastFastFast\nFast\n\nFastFast\n\n\n\n\n\n\n\n\nFast\n\n\n\n\n\n\n\nFast\n\nFast\n\nDEFast\n\n\nFast\n\n\n\n"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 137,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 273.3,
+          "decode_tok_per_s": 87.78,
+          "peak_vram_mib": 1910.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0718,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1ust\n\nFast\n\nFastFast\n\nFastFast\n\n\nFastFast\n\nFastFast"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 75,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 201.1,
+          "decode_tok_per_s": 88.44,
+          "peak_vram_mib": 1907.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0693,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1ert { {{:\n: {::\n:\n::\n::\n1ure:\n\n1:A:\n:\n1Check\n1:\n1:\n:\n1::S:\n\n\n:\n:пјљ\n:\n:::\n\n:"
+        }
+      ],
+      "median_decode_tok_per_s": 87.83,
+      "peak_vram_mib": 2018.1,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "05_gguf_gemma-3-1b-it-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "gemma3_text",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 38.925,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 24,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 50,
+          "prefill_ms": 532.9,
+          "decode_tok_per_s": 14.37,
+          "peak_vram_mib": 992.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0129,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth significantly improves language model inference by allowing the model to quickly access and proces"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 99,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 114.8,
+          "decode_tok_per_s": 12.0,
+          "peak_vram_mib": 998.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9965,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Okay, letвЂ™s continue with the explanation and then provide a Python formula for memory transfer time.\n\n**Continuing from"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 25,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 120.0,
+          "decode_tok_per_s": 12.16,
+          "peak_vram_mib": 992.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0237,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Okay, here are three numbered checks for verifying model stability on an 8GB GPU, focusing on practical methods and cons"
+        }
+      ],
+      "median_decode_tok_per_s": 12.16,
+      "peak_vram_mib": 998.5,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "06_gguf_gemma-2-2b-it-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "gemma2",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 57.8,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 24,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 50,
+          "prefill_ms": 1841.5,
+          "decode_tok_per_s": 10.95,
+          "peak_vram_mib": 1957.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0772,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows language models to access and process data much quicker, reducing the time needed to retrie"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 97,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 224.4,
+          "decode_tok_per_s": 11.13,
+          "peak_vram_mib": 1793.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0634,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here's a short formula for memory transfer time:\n\n**T_transfer = (Bandwidth * Size) / (Latency)**\n\nWhere:\n\n* **T_transfe"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 25,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 213.9,
+          "decode_tok_per_s": 11.43,
+          "peak_vram_mib": 1784.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0812,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three checks to verify model stability on an 8GB GPU, along with explanations and considerations:\n\n**1. Memory "
+        }
+      ],
+      "median_decode_tok_per_s": 11.13,
+      "peak_vram_mib": 1957.4,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "07_gguf_OLMo-2-0425-1B-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "olmo2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 42.97,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 26,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 27,
+          "prefill_ms": 2477.7,
+          "decode_tok_per_s": 65.51,
+          "peak_vram_mib": 1428.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0651,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enhances language model inference by allowing for quicker access to large datasets, which are cruc"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 80,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 86.9,
+          "decode_tok_per_s": 121.51,
+          "peak_vram_mib": 1290.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0217,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The memory transfer time can be calculated using the formula: `time = (total_bytes_transferred / transfer_bandwidth) * s"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 26,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 73.9,
+          "decode_tok_per_s": 122.12,
+          "peak_vram_mib": 1276.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0217,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Memory Usage Analysis**: Check the memory usage of your model after training. An 8 GB GPU should be sufficient for "
+        }
+      ],
+      "median_decode_tok_per_s": 121.51,
+      "peak_vram_mib": 1428.4,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "08_gguf_command-r7b-12-2024-IQ3_XS",
+      "source_format": "gguf",
+      "architecture": "cohere2",
+      "k": null,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 139.087,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 24,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 44,
+          "prefill_ms": 70582.2,
+          "decode_tok_per_s": 11.45,
+          "peak_vram_mib": 4937.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.3214,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth in language models enhances inference speed by enabling rapid data transfer between the CPU and GP"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 91,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 409.1,
+          "decode_tok_per_s": 12.29,
+          "peak_vram_mib": 4541.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.3014,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The memory transfer time can be approximated by the formula:\n\n$$\n\\begin{equation*}\n    \\text{Transfer Time} = \\frac{\\tex"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 25,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 269.0,
+          "decode_tok_per_s": 12.16,
+          "peak_vram_mib": 4530.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.2979,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks to verify model stability on an 8 GB GPU:\n\n1. **Resource Management:** Ensure that the GP"
+        }
+      ],
+      "median_decode_tok_per_s": 12.16,
+      "peak_vram_mib": 4937.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "09_gguf_gemma-3n-E2B-it-Q2_K_L",
+      "source_format": "gguf",
+      "architecture": null,
+      "k": null,
+      "status": "failed",
+      "exit_code": 3,
+      "wall_s": 25.005,
+      "runs": [],
+      "median_decode_tok_per_s": null,
+      "peak_vram_mib": null,
+      "reason": "GGUF gemma3n is not mapped",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    },
+    {
+      "checkpoint": "10_gguf_MiniCPM3-4B-MLA-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "minicpm3",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 37.88,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 29,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 57,
+          "prefill_ms": 7531.3,
+          "decode_tok_per_s": 36.09,
+          "peak_vram_mib": 2897.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.165,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. Fast memory bandwidth enables swift data transfer between the CPU and RAM, reducing latency and improving the efficie"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 122,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 317.2,
+          "decode_tok_per_s": 36.36,
+          "peak_vram_mib": 2805.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1585,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "To calculate the memory transfer time, you can use the following Python formula:\n\nmemory\\_transfer\\_time = (data\\_size /"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 29,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 391.4,
+          "decode_tok_per_s": 39.25,
+          "peak_vram_mib": 2803.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1786,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Model Size**: Check the size of the model in terms of parameters or floating point operations (FLOPS). If the model"
+        }
+      ],
+      "median_decode_tok_per_s": 36.36,
+      "peak_vram_mib": 2897.0,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "11_gguf_Nemotron-Mini-4B-IQ3_M",
+      "source_format": "gguf",
+      "architecture": "nemotron",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 76.668,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 26,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 40,
+          "prefill_ms": 14508.0,
+          "decode_tok_per_s": 59.82,
+          "peak_vram_mib": 2516.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1412,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by enabling faster data transfer between the model and the memor"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 89,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 145.6,
+          "decode_tok_per_s": 68.69,
+          "peak_vram_mib": 2342.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1154,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Sure, the transfer time between the model and memory can be approximated by the formula `transfer_time = memory_bandwidt"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 26,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 157.5,
+          "decode_tok_per_s": 67.8,
+          "peak_vram_mib": 2324.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1059,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Sure, I'd be happy to help! Here are three checks for verifying model stability on an 8 GB GPU:\n\n1. **Memory Usage:** Mo"
+        }
+      ],
+      "median_decode_tok_per_s": 67.8,
+      "peak_vram_mib": 2516.4,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "12_gguf_Qwen3.5-0.8B-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "qwen3_5_text",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 37.107,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 59,
+          "prefill_ms": 2275.8,
+          "decode_tok_per_s": 107.29,
+          "peak_vram_mib": 818.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.981,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows the model to process and store more data simultaneously, enabling it to handle larger input"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 111,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 340.0,
+          "decode_tok_per_s": 116.31,
+          "peak_vram_mib": 821.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9766,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth significantly reduces inference latency by allowing the model to process and store larger input se"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 150.3,
+          "decode_tok_per_s": 133.93,
+          "peak_vram_mib": 818.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9753,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks to verify model stability on an 8 GB GPU:\n\n1.  **Verify GPU Memory Capacity and Bottlenec"
+        }
+      ],
+      "median_decode_tok_per_s": 116.31,
+      "peak_vram_mib": 821.5,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "13_gguf_Falcon-H1-0.5B-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "falcon_h1",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 39.822,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 42,
+          "prefill_ms": 936.9,
+          "decode_tok_per_s": 9.64,
+          "peak_vram_mib": 617.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9799,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows for quicker data access, reducing latency and enabling parallel processing of model computa"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 95,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 37,
+          "prefill_ms": 411.7,
+          "decode_tok_per_s": 8.41,
+          "peak_vram_mib": 620.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9877,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The memory transfer time (T) can be approximated by the formula: T = D / B, where D is the data size and B is the bandwi"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 25,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 282.4,
+          "decode_tok_per_s": 10.08,
+          "peak_vram_mib": 617.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9541,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Kernel Profiling and Memory Usage**: "
+        }
+      ],
+      "median_decode_tok_per_s": 9.64,
+      "peak_vram_mib": 620.0,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "14_gguf_granite-4.0-tiny-hybrid-IQ3_XXS",
+      "source_format": "gguf",
+      "architecture": "granitemoehybrid",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 105.135,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 73,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 38,
+          "prefill_ms": 6537.1,
+          "decode_tok_per_s": 2.68,
+          "peak_vram_mib": 3437.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1902,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enables quicker data transfer between the CPU and GPU, reducing latency in language model inferenc"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 136,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 61,
+          "prefill_ms": 2806.6,
+          "decode_tok_per_s": 2.73,
+          "peak_vram_mib": 3381.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1682,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Assuming a simple model where memory bandwidth (B) is constant and the data size (D) is transferred, the memory transfer"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 76,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 2564.5,
+          "decode_tok_per_s": 2.86,
+          "peak_vram_mib": 3381.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1597,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Gradient Check**: This involves calculating the gradient of the model's loss function with respect to its parameter"
+        }
+      ],
+      "median_decode_tok_per_s": 2.73,
+      "peak_vram_mib": 3437.0,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "15_gguf_LFM2-350M-Q4_K_M",
+      "source_format": "gguf",
+      "architecture": "lfm2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 32.109,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 25,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 28,
+          "prefill_ms": 1575.1,
+          "decode_tok_per_s": 25.21,
+          "peak_vram_mib": 450.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9869,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enables rapid access to large datasets, reducing the time required for language model inference an"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 78,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 51.9,
+          "decode_tok_per_s": 36.45,
+          "peak_vram_mib": 451.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9462,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The memory transfer time \\( T \\) can be approximated using the formula \\( T \\approx \\frac{C \\cdot V \\cdot H}{M} \\), wher"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 26,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 107.5,
+          "decode_tok_per_s": 33.42,
+          "peak_vram_mib": 450.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9447,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks to verify model stability on an 8 GB GPU, focusing on common issues and diagnostics:\n\n**1"
+        }
+      ],
+      "median_decode_tok_per_s": 33.42,
+      "peak_vram_mib": 451.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "16_gguf_Quant_SmolLM2-135M-Q2_K",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 21.176,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 30,
+          "prefill_ms": 1299.3,
+          "decode_tok_per_s": 81.08,
+          "peak_vram_mib": 213.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9757,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by allowing the model to leverage the vast amounts of data and c"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 100,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 139.3,
+          "decode_tok_per_s": 196.64,
+          "peak_vram_mib": 225.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9366,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Memory transfer time is the time it takes for the model to transfer the data from the input to the output, which is the "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 45,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 108.7,
+          "decode_tok_per_s": 192.95,
+          "peak_vram_mib": 230.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9346,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Check for Non-Zero Residuals**: Verif"
+        }
+      ],
+      "median_decode_tok_per_s": 192.95,
+      "peak_vram_mib": 230.8,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "17_gguf_Quant_Qwen2.5-0.5B-Q3_K_M",
+      "source_format": "gguf",
+      "architecture": "qwen2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 33.494,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 54,
+          "prefill_ms": 1526.5,
+          "decode_tok_per_s": 86.38,
+          "peak_vram_mib": 511.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9819,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows language models to process large amounts of text quickly, enabling faster inference and mor"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 123,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 74.1,
+          "decode_tok_per_s": 130.08,
+          "peak_vram_mib": 516.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9533,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "In Python, you can use the `time` module to measure the time it takes to transfer data between two memory buffers. For e"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 87.9,
+          "decode_tok_per_s": 132.97,
+          "peak_vram_mib": 511.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9554,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Certainly! Here are three checks to verify the stability of a model on an 8 GB GPU:\n\n1. **Model Size and Complexity**:\n "
+        }
+      ],
+      "median_decode_tok_per_s": 130.08,
+      "peak_vram_mib": 516.5,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "18_gguf_Quant_Qwen2.5-0.5B-Q4_0",
+      "source_format": "gguf",
+      "architecture": "qwen2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 40.18,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 833.4,
+          "decode_tok_per_s": 102.03,
+          "peak_vram_mib": 511.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9851,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth can significantly improve the speed of language model inference. This is because the language mode"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 134,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 127.8,
+          "decode_tok_per_s": 142.19,
+          "peak_vram_mib": 516.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.985,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "In addition to fast memory bandwidth, another important factor for language model inference is the speed of memory trans"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 96.1,
+          "decode_tok_per_s": 146.46,
+          "peak_vram_mib": 511.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9846,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Certainly! Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Model Size and Complexity*"
+        }
+      ],
+      "median_decode_tok_per_s": 142.19,
+      "peak_vram_mib": 516.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "19_gguf_Quant_Llama-3.2-1B-Q4_1",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 31.583,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 530.4,
+          "decode_tok_per_s": 104.19,
+          "peak_vram_mib": 1221.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.022,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enables language models to process and store vast amounts of information in parallel, allowing the"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 140,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 69.5,
+          "decode_tok_per_s": 131.71,
+          "peak_vram_mib": 1228.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0307,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The time it takes for a language model to transfer data from memory to processing can be approximated using the followin"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 72.6,
+          "decode_tok_per_s": 138.88,
+          "peak_vram_mib": 1221.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0314,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Check for GPU Temperature**: Monitor "
+        }
+      ],
+      "median_decode_tok_per_s": 131.71,
+      "peak_vram_mib": 1228.6,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "20_gguf_Quant_SmolLM2-135M-IQ4_XS",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 20.436,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 35,
+          "prefill_ms": 2107.4,
+          "decode_tok_per_s": 176.17,
+          "peak_vram_mib": 213.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9666,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by allowing the model to process and analyze large amounts of da"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 105,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 123.5,
+          "decode_tok_per_s": 193.18,
+          "peak_vram_mib": 225.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9362,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Memory transfer time is the time it takes for a language model to transfer information from one language to another. It "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 45,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 91.8,
+          "decode_tok_per_s": 201.26,
+          "peak_vram_mib": 230.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9392,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Check for Model Overhead**: Verify th"
+        }
+      ],
+      "median_decode_tok_per_s": 193.18,
+      "peak_vram_mib": 230.8,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "21_gguf_Quant_Llama-3.2-1B-IQ4_NL",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 26.303,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 559.4,
+          "decode_tok_per_s": 118.82,
+          "peak_vram_mib": 1221.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0177,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enables language model inference by allowing the model to quickly access and process large amounts"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 141,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 86.4,
+          "decode_tok_per_s": 122.09,
+          "peak_vram_mib": 1228.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0279,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The time it takes for a model to process a sequence of input data is often referred to as the \"memory bandwidth\" or \"mem"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 58.7,
+          "decode_tok_per_s": 129.84,
+          "peak_vram_mib": 1221.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0283,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three checks for verifying model stability on an 8 GB GPU:\n\n1. **Check for GPU Memory Overheating**: \n   - Chec"
+        }
+      ],
+      "median_decode_tok_per_s": 122.09,
+      "peak_vram_mib": 1228.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "22_gguf_Quant_Llama-3.2-1B-IQ2_XXS",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 31.006,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 2043.4,
+          "decode_tok_per_s": 108.73,
+          "peak_vram_mib": 1391.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0177,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory is a key concept in the context of language model inference, which is a type of natural language processing "
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 141,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 88.7,
+          "decode_tok_per_s": 136.23,
+          "peak_vram_mib": 1229.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0177,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory allows the model to process large amounts of data, enabling it to perform complex computations and reduce th"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 42,
+          "prefill_ms": 89.0,
+          "decode_tok_per_s": 129.17,
+          "peak_vram_mib": 1221.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0435,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Here are three numbers to verify model stability on an 8 GB GPU:\n\n1. 0x80000000\n2. 0x10000000\n3. 0x10000000"
+        }
+      ],
+      "median_decode_tok_per_s": 129.17,
+      "peak_vram_mib": 1391.3,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "23_gguf_Quant_Llama-3.2-1B-IQ1_S",
+      "source_format": "gguf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 58.881,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 15,
+          "prefill_ms": 4491.5,
+          "decode_tok_per_s": 56.13,
+          "peak_vram_mib": 1389.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.108,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Reg (+in  #so afast why approximately\nFast how it"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 91,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 58,
+          "prefill_ms": 116.2,
+          "decode_tok_per_s": 119.26,
+          "peak_vram_mib": 1223.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0295,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Wait for gr if you do to the other half bear to know or someone why NA for one\nMore than two minds like you tick\": \n-X()"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 51,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 11,
+          "prefill_ms": 77.5,
+          "decode_tok_per_s": 125.22,
+          "peak_vram_mib": 1219.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0871,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "You can \"s life  the 202\""
+        }
+      ],
+      "median_decode_tok_per_s": 119.26,
+      "peak_vram_mib": 1389.8,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "24_gguf_BitNet-b1.58-2B-TQ2_0",
+      "source_format": "gguf",
+      "architecture": "bitnet",
+      "k": 6,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 74.404,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 21,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 28,
+          "prefill_ms": 8143.2,
+          "decode_tok_per_s": 66.52,
+          "peak_vram_mib": 2075.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.125,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth enhances the speed at which data can be accessed and processed by the language model, allowing for"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 70,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 20,
+          "prefill_ms": 158.0,
+          "decode_tok_per_s": 70.35,
+          "peak_vram_mib": 1952.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1338,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. The formula for memory transfer rate is equal to the amount of data transferred per second."
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 22,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 163.4,
+          "decode_tok_per_s": 72.58,
+          "peak_vram_mib": 1947.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.08,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "To verify the stability of a machine learning model on an 8 GB GPU, you can use the following steps:\n\n1. Install the nec"
+        }
+      ],
+      "median_decode_tok_per_s": 70.35,
+      "peak_vram_mib": 2075.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "25_gguf_BitNet-b1.58-2B-i2_s",
+      "source_format": "gguf",
+      "architecture": "bitnet",
+      "k": 6,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 74.5,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 26,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 7062.5,
+          "decode_tok_per_s": 55.37,
+          "peak_vram_mib": 2076.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0951,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "<|begin_of_text|> User: Write a short story about a young girl named Emily who is a talented artist. She has a unique st"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 117,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 215.6,
+          "decode_tok_per_s": 71.93,
+          "peak_vram_mib": 1963.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0937,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "<|begin_of_text|>Astronomy\n\nA young girl named Emily, who is a talented artist and a young girl who is a young girl who "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 240.5,
+          "decode_tok_per_s": 71.61,
+          "peak_vram_mib": 1948.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0907,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "<|begin_of_text|> \nUser: I have a dataset with 1000 rows and 10 columns. The dataset contains information about the sale"
+        }
+      ],
+      "median_decode_tok_per_s": 71.61,
+      "peak_vram_mib": 2076.2,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "26_hf_Qwen3-0.6B-FP8",
+      "source_format": "hf",
+      "architecture": "qwen3",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 65.538,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 39,
+          "prefill_ms": 1263.8,
+          "decode_tok_per_s": 86.17,
+          "peak_vram_mib": 640.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9913,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. Fast memory bandwidth allows for quicker data transfer, reducing latency and improving model inference speed.  \n2. It"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 91,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 57,
+          "prefill_ms": 176.2,
+          "decode_tok_per_s": 121.55,
+          "peak_vram_mib": 657.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9715,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. Fast memory bandwidth allows for quicker data transfer, reducing latency and improving model inference speed.  \n2. Th"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 152.6,
+          "decode_tok_per_s": 124.12,
+          "peak_vram_mib": 643.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.962,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "To verify model stability on an 8 GB GPU, you can use the following three numbered checks:\n\n1. **Model Size and Precisio"
+        }
+      ],
+      "median_decode_tok_per_s": 121.55,
+      "peak_vram_mib": 657.1,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "27_hf_ERNIE-4.5-0.3B-PT",
+      "source_format": "hf",
+      "architecture": "ernie4_5",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 23.737,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 23,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 909.2,
+          "decode_tok_per_s": 150.5,
+          "peak_vram_mib": 511.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9494,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Increased model efficiency through faster data transfer**: Fast memory bandwidth allows the language model to proce"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 110,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 115.0,
+          "decode_tok_per_s": 217.65,
+          "peak_vram_mib": 523.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.953,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Increased model efficiency through faster data transfer**: The faster memory bandwidth enables the language model t"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 23,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 60.0,
+          "decode_tok_per_s": 212.82,
+          "peak_vram_mib": 527.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9508,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Verifying the stability of a 8 GB GPU model involves checking several key checks to ensure that the GPU remains in good "
+        }
+      ],
+      "median_decode_tok_per_s": 212.82,
+      "peak_vram_mib": 527.4,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "28_hf_granite-3.1-1b-a400m-MoE",
+      "source_format": "hf",
+      "architecture": "granitemoe",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 43.829,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 73,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 62,
+          "prefill_ms": 2696.4,
+          "decode_tok_per_s": 15.69,
+          "peak_vram_mib": 2554.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1253,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. Fast memory bandwidth enables quicker data access, allowing language models to process and generate responses more ra"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 160,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 453.3,
+          "decode_tok_per_s": 17.15,
+          "peak_vram_mib": 2539.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1258,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. Memory transfer time (T_transfer) can be calculated using the formula: T_transfer = (Number of elements) * (Memory ty"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 76,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 257.6,
+          "decode_tok_per_s": 18.45,
+          "peak_vram_mib": 2532.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1229,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Memory Utilization Check**: Monitor the GPU's memory usage in real-time using tools like NVIDIA's Nsight or AMD's R"
+        }
+      ],
+      "median_decode_tok_per_s": 17.15,
+      "peak_vram_mib": 2554.1,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "29_hf_mamba-130m",
+      "source_format": "hf",
+      "architecture": "mamba",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 30.522,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 22,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 868.7,
+          "decode_tok_per_s": 28.51,
+          "peak_vram_mib": 213.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9262,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "m0_trunk_q1"
+          ],
+          "preview": "Explain in two concise sentences why fast memory bandwidth improves language model inference.\n\nAssistant: Explain in two"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 111,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 608.5,
+          "decode_tok_per_s": 29.96,
+          "peak_vram_mib": 241.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9292,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "m0_trunk_q1"
+          ],
+          "preview": "Explain in two concise sentences why fast memory bandwidth improves language model inference.\n\nAssistant: Explain in two"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 21,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 118.1,
+          "decode_tok_per_s": 24.55,
+          "peak_vram_mib": 213.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.926,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "m0_trunk_q1"
+          ],
+          "preview": "The first step is to create a new model.\n\nAssistant: The first step is to create a new model.\n\nAssistant: The second ste"
+        }
+      ],
+      "median_decode_tok_per_s": 28.51,
+      "peak_vram_mib": 241.2,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "30_hf_mamba2-370m",
+      "source_format": "hf",
+      "architecture": "mamba2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 37.077,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 22,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 1158.7,
+          "decode_tok_per_s": 11.63,
+          "peak_vram_mib": 550.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.948,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "m0_trunk_q1"
+          ],
+          "preview": "The main reason for the increase in the number of words in a sentence is the increase in the number of possible words. T"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 111,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 297.5,
+          "decode_tok_per_s": 12.97,
+          "peak_vram_mib": 553.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9512,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "m0_trunk_q1"
+          ],
+          "preview": "The transfer time is the time it takes for the memory to transfer from the input to the output.\n\nUser: How does the incr"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 21,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 208.8,
+          "decode_tok_per_s": 13.87,
+          "peak_vram_mib": 550.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9482,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "m0_trunk_q1"
+          ],
+          "preview": "List three numbered checks for verifying model stability on an 8 GB GPU.\n\nAssistant: List three numbered checks for veri"
+        }
+      ],
+      "median_decode_tok_per_s": 12.97,
+      "peak_vram_mib": 553.3,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "31_hf_Zamba2-1.2B-instruct-v2",
+      "source_format": "hf",
+      "architecture": "zamba2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 36.562,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 29,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 1126.1,
+          "decode_tok_per_s": 11.06,
+          "peak_vram_mib": 1406.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0206,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by reducing the time required to access and process large amount"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 122,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 275.4,
+          "decode_tok_per_s": 11.52,
+          "peak_vram_mib": 1420.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0442,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by reducing the time required to access and process large amount"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 27,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 254.7,
+          "decode_tok_per_s": 12.92,
+          "peak_vram_mib": 1406.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0291,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Monitor GPU Temperatures**: Ensure that the GPU temperatures are within the recommended range. You can use tools li"
+        }
+      ],
+      "median_decode_tok_per_s": 11.52,
+      "peak_vram_mib": 1420.8,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "32_hf_rwkv7-0.1B-g1",
+      "source_format": "hf",
+      "architecture": null,
+      "k": null,
+      "status": "failed",
+      "exit_code": 3,
+      "wall_s": 23.156,
+      "runs": [],
+      "median_decode_tok_per_s": null,
+      "peak_vram_mib": null,
+      "reason": "Requires unverified custom remote code (RWKV7)",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    },
+    {
+      "checkpoint": "33_hf_recurrentgemma-2b-it-8bit",
+      "source_format": "hf",
+      "architecture": "recurrent_gemma",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 53.212,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 24,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 30,
+          "prefill_ms": 4260.9,
+          "decode_tok_per_s": 11.4,
+          "peak_vram_mib": 2016.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1104,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows for faster access to data, reducing the time it takes for the model to process and generate"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 79,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 29,
+          "prefill_ms": 296.3,
+          "decode_tok_per_s": 13.93,
+          "peak_vram_mib": 1866.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.1149,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Sure, here is a short Python formula for memory transfer time:\n\n```python\nMemory transfer time = Data size / Memory band"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 25,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 271.0,
+          "decode_tok_per_s": 13.81,
+          "peak_vram_mib": 1860.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0708,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Model compilation time:** Measure the time it takes to compile the model on the GPU. This will give you an indicati"
+        }
+      ],
+      "median_decode_tok_per_s": 13.81,
+      "peak_vram_mib": 2016.6,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "34_hf_xlstm-german-wikipedia",
+      "source_format": "hf",
+      "architecture": null,
+      "k": null,
+      "status": "failed",
+      "exit_code": 3,
+      "wall_s": 15.817,
+      "runs": [],
+      "median_decode_tok_per_s": null,
+      "peak_vram_mib": null,
+      "reason": "Nonstandard xLSTM configuration / external executor",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    },
+    {
+      "checkpoint": "35_hf_RWKV4-169m-bin",
+      "source_format": "hf",
+      "architecture": null,
+      "k": null,
+      "status": "failed",
+      "exit_code": 3,
+      "wall_s": 12.155,
+      "runs": [],
+      "median_decode_tok_per_s": null,
+      "peak_vram_mib": null,
+      "reason": "Only legacy pickle .bin weights",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    },
+    {
+      "checkpoint": "36_hf_OpenELM-270M-Instruct",
+      "source_format": "hf",
+      "architecture": null,
+      "k": null,
+      "status": "failed",
+      "exit_code": 3,
+      "wall_s": 9.664,
+      "runs": [],
+      "median_decode_tok_per_s": null,
+      "peak_vram_mib": null,
+      "reason": "Nonstandard OpenELM schema / external code",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    },
+    {
+      "checkpoint": "37_hf_gpt2-124m",
+      "source_format": "hf",
+      "architecture": "gpt2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 18.07,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 20,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 726.6,
+          "decode_tok_per_s": 68.06,
+          "peak_vram_mib": 209.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9321,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "I think it's a good idea to have a model that's a little bit more flexible.\n\nAssistant: I think it's a good idea to have"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 108,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 34.6,
+          "decode_tok_per_s": 81.38,
+          "peak_vram_mib": 213.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9368,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "I think it's a good idea to have a model that's a little bit more flexible.\n\nAssistant: I think it's a good idea to have"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 20,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 44.5,
+          "decode_tok_per_s": 80.56,
+          "peak_vram_mib": 209.3,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9448,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Check for model stability on an 8 GB GPU.\n\nAssistant: Check for model stability on an 8 GB GPU.\n\nAssistant: Check for mo"
+        }
+      ],
+      "median_decode_tok_per_s": 80.56,
+      "peak_vram_mib": 213.2,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "38_hf_bloom-560m",
+      "source_format": "hf",
+      "architecture": "bloom",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 31.454,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 20,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 554.5,
+          "decode_tok_per_s": 29.04,
+          "peak_vram_mib": 591.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9614,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Explain in two concise sentences why the use of a single-word language model in a language that is not the target langua"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 106,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 78.5,
+          "decode_tok_per_s": 26.67,
+          "peak_vram_mib": 600.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9628,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Explain in two sentences why the use of a single-word language model in a language that is not the target language (e.g."
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 20,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 51.8,
+          "decode_tok_per_s": 29.45,
+          "peak_vram_mib": 591.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9615,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The following is a function that is called to check the model stability of the model.\n-(void)checkModel:(Uint8*)model\n{\n"
+        }
+      ],
+      "median_decode_tok_per_s": 29.04,
+      "peak_vram_mib": 600.4,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "39_hf_pythia-410m",
+      "source_format": "hf",
+      "architecture": "gpt_neox",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 22.781,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 22,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 717.9,
+          "decode_tok_per_s": 36.63,
+          "peak_vram_mib": 433.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9477,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "What is the best way to implement a language model in a distributed system?\n\nInstructor: What is the best way to impleme"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 111,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 75.9,
+          "decode_tok_per_s": 35.33,
+          "peak_vram_mib": 442.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9487,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "What is the best way to implement a language model in a distributed system?\n\nInstructor: What is the best way to impleme"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 21,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 48.6,
+          "decode_tok_per_s": 36.52,
+          "peak_vram_mib": 433.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9475,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Create a new model and add a new model to the list.\n\nModel: Create a new model and add a new model to the list.\n\nModel: "
+        }
+      ],
+      "median_decode_tok_per_s": 36.52,
+      "peak_vram_mib": 442.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "40_hf_SmolVLM2-256M",
+      "source_format": "hf",
+      "architecture": "llama",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 17.617,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 22,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 1030.3,
+          "decode_tok_per_s": 134.86,
+          "peak_vram_mib": 213.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9272,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth improves language model inference by allowing for more efficient and accurate inference of languag"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 111,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 62,
+          "prefill_ms": 149.7,
+          "decode_tok_per_s": 198.89,
+          "peak_vram_mib": 226.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.933,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "The formula for memory transfer time is:\n\nT = (1/2) \\* (1/2 \\* (1 + 1))\n\nThis formula calculates the time it takes to tr"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 23,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 94.9,
+          "decode_tok_per_s": 209.35,
+          "peak_vram_mib": 229.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9339,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. **Model Stability Check:**\n   - **Verification:** Check the model stability of the GPU using the following steps:\n   "
+        }
+      ],
+      "median_decode_tok_per_s": 198.89,
+      "peak_vram_mib": 229.9,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "41_hf_Qwen2-VL-2B-Instruct-AWQ",
+      "source_format": "hf",
+      "architecture": "qwen2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 39.538,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 34,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 21,
+          "prefill_ms": 8781.0,
+          "decode_tok_per_s": 60.15,
+          "peak_vram_mib": 1631.0,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0999,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows for faster processing of data, which can improve the efficiency of language model inference"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 80,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 201.1,
+          "decode_tok_per_s": 89.05,
+          "peak_vram_mib": 1495.6,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0497,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "One short Python formula for memory transfer time is:\n\n```\ntime = (memory * speed) / (1000 * 60)\n```\n\nWhere:\n\n* time is "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 34,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 160.9,
+          "decode_tok_per_s": 93.91,
+          "peak_vram_mib": 1492.4,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0497,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "1. Check the model's stability on a 8 GB GPU by running it on a 8 GB GPU and observing the model's performance. If the m"
+        }
+      ],
+      "median_decode_tok_per_s": 89.05,
+      "peak_vram_mib": 1631.0,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "42_hf_Qwen2.5-0.5B-AWQ",
+      "source_format": "hf",
+      "architecture": "qwen2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 30.569,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 25,
+          "prefill_ms": 784.3,
+          "decode_tok_per_s": 103.15,
+          "peak_vram_mib": 511.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.0018,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth allows language models to process and generate large amounts of text quickly, enabling more accura"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 94,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 169.1,
+          "decode_tok_per_s": 151.74,
+          "peak_vram_mib": 513.5,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9568,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "A short Python formula for memory transfer time is `time = 1000 * (memory1 + memory2) / (memory1 + memory2 + memory3)`, "
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 119.5,
+          "decode_tok_per_s": 133.66,
+          "peak_vram_mib": 511.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9577,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Certainly! Here are three numbered checks for verifying model stability on an 8 GB GPU:\n\n1. **Model Size Check**: Ensure"
+        }
+      ],
+      "median_decode_tok_per_s": 133.66,
+      "peak_vram_mib": 513.5,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "43_hf_Qwen2.5-0.5B-GPTQ-Int4",
+      "source_format": "hf",
+      "architecture": "qwen2",
+      "k": 8,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 28.698,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 1893.5,
+          "decode_tok_per_s": 145.77,
+          "peak_vram_mib": 511.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9527,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "Fast memory bandwidth is crucial for language models, such as those used in language generation and translation, to effi"
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 134,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 109.3,
+          "decode_tok_per_s": 151.52,
+          "peak_vram_mib": 516.7,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9533,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "In Python, you can use the `time` module to measure the time taken for a memory transfer. Here's a simple formula to cal"
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 44,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 77.1,
+          "decode_tok_per_s": 156.57,
+          "peak_vram_mib": 511.9,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 3.9527,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": "When verifying the stability of a model on an 8GB GPU, you can consider the following three checks:\n\n1. **Model Size and"
+        }
+      ],
+      "median_decode_tok_per_s": 151.52,
+      "peak_vram_mib": 516.7,
+      "reason": null,
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": true
+    },
+    {
+      "checkpoint": "44_hf_internlm2_5-1_8b-chat",
+      "source_format": "hf",
+      "architecture": null,
+      "k": null,
+      "status": "failed",
+      "exit_code": 3,
+      "wall_s": 16.132,
+      "runs": [],
+      "median_decode_tok_per_s": null,
+      "peak_vram_mib": null,
+      "reason": "Requires unverified custom remote code (InternLM2)",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    },
+    {
+      "checkpoint": "45_hf_gpt-oss-20b-MXFP4",
+      "source_format": "hf",
+      "architecture": "gpt_oss",
+      "k": 5,
+      "status": "generated",
+      "exit_code": 0,
+      "wall_s": 267.512,
+      "runs": [
+        {
+          "run": 1,
+          "kv_reuse": false,
+          "prompt_tokens": 81,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 9545.1,
+          "decode_tok_per_s": 0.97,
+          "peak_vram_mib": 5823.8,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.3012,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": ""
+        },
+        {
+          "run": 2,
+          "kv_reuse": true,
+          "prompt_tokens": 107,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 6053.2,
+          "decode_tok_per_s": 0.99,
+          "peak_vram_mib": 5827.2,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.2939,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": ""
+        },
+        {
+          "run": 3,
+          "kv_reuse": false,
+          "prompt_tokens": 82,
+          "cached_prefix_tokens": 0,
+          "generated_tokens": 64,
+          "prefill_ms": 5763.1,
+          "decode_tok_per_s": 0.99,
+          "peak_vram_mib": 5825.1,
+          "kv_gpu_layers": 0,
+          "kv_offloaded_layers": 0,
+          "rssf_d3_margin": 4.2909,
+          "rssf_regime": "EXPAND",
+          "active_scales": [
+            "kv_placement",
+            "m0_trunk_q1"
+          ],
+          "preview": ""
+        }
+      ],
+      "median_decode_tok_per_s": 0.99,
+      "peak_vram_mib": 5827.2,
+      "reason": "Token generation only; no visible final answer within64-token budget; longer Harmony check pending",
+      "quality_against_original": "not_measured_by_this_series",
+      "visible_answer_all_runs": false
+    }
+  ],
+  "followup_sessions": "server_sessions_20261130.json",
+  "release_version": "2.4.0"
+}

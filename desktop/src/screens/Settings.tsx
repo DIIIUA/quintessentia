@@ -111,7 +111,7 @@ export function Settings({ cfg, onChange }: { cfg: EngineConfig; onChange: (c: E
             </>
           )}
           {cfg.k_mode === "auto_kl" && (
-            <Row label={t("KL accuracy target")} disabled={!q1}>
+            <Row label={t("KL accuracy target")} hint={t("Compared with loaded Q1 depth; original-model quality is measured separately.")} disabled={!q1}>
               <Seg value={cfg.q1_kl_target} options={KL_TARGET_CHOICES} onPick={(v) => set("q1_kl_target", v)} />
             </Row>
           )}

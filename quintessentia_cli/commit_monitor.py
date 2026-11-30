@@ -56,6 +56,8 @@ class HostCommitMonitor:
         self._process = None
         self._thread = None
         self._cache_budgets = {}
+        self._sample_lock = threading.Lock()
+        self._sequence = 0
 
     def start(self):
         from .host_memory_pool import is_wsl
@@ -75,8 +77,10 @@ class HostCommitMonitor:
         return self
 
     def _accept(self, value):
-        self.sample = {'commit_available': int(value['commit_available']), 'available': int(value['available'])}
-        self.sampled_at = time.monotonic()
+        with self._sample_lock:
+            self.sample = {'commit_available': int(value['commit_available']), 'available': int(value['available'])}
+            self.sampled_at = time.monotonic()
+            self._sequence += 1
 
     def _native(self):
         from .host_memory_pool import _windows_memory
@@ -100,9 +104,10 @@ class HostCommitMonitor:
             self.error = str(exc)
 
     def snapshot(self):
-        if self.sample is None or time.monotonic() - self.sampled_at > 3.0:
-            return None
-        return {**self.sample, 'sampled_at': self.sampled_at, 'age_s': time.monotonic() - self.sampled_at}
+        with self._sample_lock:
+            if self.sample is None or time.monotonic() - self.sampled_at > 3.0:
+                return None
+            return {**self.sample, 'sampled_at': self.sampled_at, 'sequence': self._sequence, 'age_s': time.monotonic() - self.sampled_at}
 
     def close(self):
         self._stop.set()
@@ -148,11 +153,12 @@ def optional_gpu_cache_budget(current_bytes, maximum_bytes, *, reserve_bytes=512
     headroom = int(snapshot['commit_available'])
     key = id(owner)
     previous = _ACTIVE._cache_budgets.get(key)
-    if previous is None or previous[0] != snapshot['sampled_at']:
+    sample_id = snapshot.get('sequence', snapshot['sampled_at'])
+    if previous is None or previous[0] != sample_id:
         # One measurement yields one absolute allowance. Reapplying the same
         # stale deficit at every layer would evict it dozens of times before
         # Windows reports the memory already returned by the first eviction.
-        previous = (snapshot['sampled_at'], int(current_bytes) + headroom - int(reserve_bytes))
+        previous = (sample_id, int(current_bytes) + headroom - int(reserve_bytes))
         _ACTIVE._cache_budgets[key] = previous
     limit = max(0, min(int(maximum_bytes), previous[1]))
     return limit, headroom

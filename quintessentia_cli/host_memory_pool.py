@@ -777,8 +777,10 @@ def reserve_auto_pool(plan, *, cuda=False, validate=None, pool_factory=None, qua
                   resolution_bytes=quantum, attempts=[])
     while candidate >= 4096:
         pool = None
+        started = time.monotonic()
         row = dict(candidate_bytes=candidate)
         search['attempts'].append(row)
+        print(f'[RAM pool] trying {candidate / GiB:.3f} GiB; startup reservation can page out other applications', flush=True)
         try:
             pool = factory(candidate, automatic=False, cuda=cuda, block_bytes=candidate,
                            admit_bytes=live_admission(plan))
@@ -786,7 +788,8 @@ def reserve_auto_pool(plan, *, cuda=False, validate=None, pool_factory=None, qua
                 raise MemoryError('Auto candidate was not granted in full')
             evidence = validate(pool) if validate is not None else None
         except MemoryError as exc:
-            row.update(accepted=False, error=str(exc))
+            row.update(accepted=False, error=str(exc), elapsed_s=time.monotonic()-started)
+            print(f'[RAM pool] OS/driver declined {candidate / GiB:.3f} GiB; retrying a smaller grant: {exc}', flush=True)
             if pool is not None:
                 cleanup_resources([('rejected RAM candidate', pool.close)], primary=exc)
             if getattr(exc, '_resource_cleanup_failed', False):
@@ -799,7 +802,7 @@ def reserve_auto_pool(plan, *, cuda=False, validate=None, pool_factory=None, qua
             if pool is not None:
                 cleanup_resources([('rejected RAM candidate', pool.close)], primary=exc)
             raise
-        row.update(accepted=True, validation=evidence)
+        row.update(accepted=True, validation=evidence, elapsed_s=time.monotonic()-started)
         pool.requested_bytes = target
         search['selected_bytes'] = candidate
         return pool, search

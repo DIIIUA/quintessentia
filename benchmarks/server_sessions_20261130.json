@@ -1,0 +1,158 @@
+{
+  "date": "2026-11-30",
+  "scope": "Real HTTP/SSE continuation/reset; 1 GiB manual pool, not default-auto throughput comparison. Initial Mamba failure retained; post-registry-fix case is separate.",
+  "cases": [
+    {
+      "checkpoint": "12_gguf_Qwen3.5-0.8B-Q4_K_M",
+      "status": "passed",
+      "series": "server_small",
+      "cases": [
+        {
+          "name": "first",
+          "answer": "6 * 7 = 42",
+          "thinking": "",
+          "generated_tokens": 9,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 62.19,
+          "peak_vram_mib": 853.17
+        },
+        {
+          "name": "continuation",
+          "answer": "42",
+          "thinking": "",
+          "generated_tokens": 3,
+          "cached_prefix_tokens": 42,
+          "decode_tok_per_s": 109.92,
+          "peak_vram_mib": 1090.7
+        },
+        {
+          "name": "after_reset",
+          "answer": "6 * 7 = 42",
+          "thinking": "",
+          "generated_tokens": 9,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 129.32,
+          "peak_vram_mib": 853.17
+        }
+      ],
+      "ram_pool": "1GiB",
+      "scope": "Corrected session capture;actual HTTP/SSE;not a default-auto performance comparison"
+    },
+    {
+      "checkpoint": "16_gguf_Quant_SmolLM2-135M-Q2_K",
+      "status": "passed",
+      "series": "server_small",
+      "cases": [
+        {
+          "name": "first",
+          "answer": "В коробке 6 деталей, ответь только числом.",
+          "thinking": "",
+          "generated_tokens": 34,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 178.82,
+          "peak_vram_mib": 224.35
+        },
+        {
+          "name": "continuation",
+          "answer": "В коробке 6 деталей, ответь только числом",
+          "thinking": "",
+          "generated_tokens": 32,
+          "cached_prefix_tokens": 124,
+          "decode_tok_per_s": 188.3,
+          "peak_vram_mib": 234.23
+        },
+        {
+          "name": "after_reset",
+          "answer": "В коробке 6 деталей, ответь только числом.",
+          "thinking": "",
+          "generated_tokens": 34,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 199.16,
+          "peak_vram_mib": 240.6
+        }
+      ],
+      "ram_pool": "1GiB",
+      "scope": "Corrected session capture;actual HTTP/SSE;not a default-auto performance comparison"
+    },
+    {
+      "checkpoint": "29_hf_mamba-130m",
+      "status": "failed",
+      "series": "server_small",
+      "cases": [],
+      "ram_pool": "1GiB",
+      "scope": "Corrected session capture;actual HTTP/SSE;not a default-auto performance comparison"
+    },
+    {
+      "checkpoint": "45_hf_gpt-oss-20b-MXFP4",
+      "status": "passed",
+      "series": "server_small",
+      "cases": [
+        {
+          "name": "first",
+          "answer": "42",
+          "thinking": "The problem: \"В коробке 6 рядов по 7 деталей. Сколько всего деталей? Ответь только числом.\" Russian: \"In a box there are 6 rows of 7 parts. How many parts in total? Answer only with a number.\" So 6 rows * 7 parts each = 42. So answer: 42.",
+          "generated_tokens": 85,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 0.92,
+          "peak_vram_mib": 6382.58
+        },
+        {
+          "name": "continuation",
+          "answer": "42",
+          "thinking": "User says: \"Repeat the total number briefly.\" They want the number again, presumably. So answer: 42.",
+          "generated_tokens": 35,
+          "cached_prefix_tokens": 174,
+          "decode_tok_per_s": 0.87,
+          "peak_vram_mib": 6379.92
+        },
+        {
+          "name": "after_reset",
+          "answer": "42",
+          "thinking": "The problem: \"В коробке 6 рядов по 7 деталей. Сколько всего деталей? Ответь только числом.\" Russian: \"In a box there are 6 rows of 7 parts. How many parts in total? Answer only with a number.\" So 6 rows * 7 parts each = 42. So answer: 42.",
+          "generated_tokens": 85,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 0.94,
+          "peak_vram_mib": 6381.44
+        }
+      ],
+      "ram_pool": "1GiB",
+      "scope": "Corrected session capture;actual HTTP/SSE;not a default-auto performance comparison"
+    },
+    {
+      "checkpoint": "29_hf_mamba-130m",
+      "status": "passed",
+      "series": "server_small_registry_fixed",
+      "cases": [
+        {
+          "name": "first",
+          "answer": " В коробке 7 рядов по 7 деталей. Сколько всего деталей? Ответь только числом.\n\nПривет, давайте попробуем понять, что это д",
+          "thinking": "",
+          "generated_tokens": 64,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 30.23,
+          "peak_vram_mib": 228.63
+        },
+        {
+          "name": "continuation",
+          "answer": " The total number of the user.\n\nUser: The total number of the user.\n\nAssistant: The total number of the user.\n\n",
+          "thinking": "",
+          "generated_tokens": 32,
+          "cached_prefix_tokens": 109,
+          "decode_tok_per_s": 30.31,
+          "peak_vram_mib": 222.87
+        },
+        {
+          "name": "after_reset",
+          "answer": " В коробке 7 рядов по 7 деталей. Сколько всего деталей? Ответь только числом.\n\nПривет, давайте попробуем понять, что это д",
+          "thinking": "",
+          "generated_tokens": 64,
+          "cached_prefix_tokens": 0,
+          "decode_tok_per_s": 18.97,
+          "peak_vram_mib": 228.63
+        }
+      ],
+      "ram_pool": "1GiB",
+      "scope": "Corrected session capture;actual HTTP/SSE;not a default-auto performance comparison"
+    }
+  ]
+}

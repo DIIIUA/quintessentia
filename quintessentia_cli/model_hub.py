@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .model_reference import parse_hf_reference
 from .model_source import hf_snapshot, ModelNotFoundError
+from .runtime_config import model_storage_dir
 
 
 def save_json(path, value):
@@ -32,7 +33,7 @@ def download_model(reference, root, *, directory=None, filename=None, revision=N
     requested_revision = ref.revision or "main"
     if requested_revision != "main":
         name += "--"+hashlib.sha256(requested_revision.encode()).hexdigest()[:8]
-    target = Path(directory).expanduser().resolve() if directory else Path(root)/"models"/name
+    target = Path(directory).expanduser().resolve() if directory else model_storage_dir(root)/name
     marker = target/"quintessentia-source.json"
     identity = dict(repo_id=ref.repo_id, filename=ref.filename)
     if marker.is_file():

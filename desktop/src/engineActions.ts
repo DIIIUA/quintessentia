@@ -9,7 +9,7 @@ const baseArgs = (cfg: EngineConfig, argv: string[]) => ({
   wslDistro: cfg.wsl_distro,
   wslRepo: cfg.wsl_repo,
   root: cfg.quintessentia_root,
-  python: cfg.python_path,
+  python: (cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_python : cfg.python_path,
 });
 
 let advertiseSupported: boolean | null = null;

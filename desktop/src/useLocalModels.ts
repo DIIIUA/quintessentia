@@ -17,6 +17,10 @@ type ModelsState = { status: "idle" | "loading" | "ok" | "error"; list: LocalMod
 
 // Shared by the Models and Server tabs: asked once, refreshed on demand.
 let cache: ModelsState = { status: "idle", list: [] };
+let activeRoute = "";
+let requestEpoch = 0;
+const routeKey = (cfg: EngineConfig) => JSON.stringify([cfg.launch_mode || defaultLaunchMode(), cfg.wsl_distro, cfg.wsl_repo, cfg.wsl_python, cfg.quintessentia_root, cfg.python_path]);
+export const localModelsSnapshot = () => cache;
 const listeners = new Set<(s: ModelsState) => void>();
 const publish = (s: ModelsState) => {
   cache = s;
@@ -24,8 +28,12 @@ const publish = (s: ModelsState) => {
 };
 
 export async function loadModels(cfg: EngineConfig) {
-  if (!isNative() || cache.status === "loading") return;
-  publish({ ...cache, status: "loading" });
+  const key = routeKey(cfg);
+  if (!isNative() || (cache.status === "loading" && key === activeRoute)) return;
+  const sameRoute = key === activeRoute;
+  activeRoute = key;
+  const epoch = ++requestEpoch;
+  publish({ status: "loading", list: sameRoute ? cache.list : [] });
   try {
     const r = await engineRunOnce(
       {
@@ -34,7 +42,7 @@ export async function loadModels(cfg: EngineConfig) {
         wslDistro: cfg.wsl_distro,
         wslRepo: cfg.wsl_repo,
         root: cfg.quintessentia_root,
-        python: cfg.python_path,
+        python: (cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_python : cfg.python_path,
       },
       120,
     );
@@ -42,21 +50,23 @@ export async function loadModels(cfg: EngineConfig) {
     const list = start >= 0 ? (JSON.parse(r.stdout.slice(start)) as LocalModel[]) : [];
     if (r.timed_out) throw new Error("timed out");
     if (r.code !== 0 && !list.length) throw new Error(r.stderr.trim().split("\n").slice(-3).join(" ") || `exit ${r.code}`);
-    publish({ status: "ok", list });
+    if (epoch === requestEpoch) publish({ status: "ok", list });
   } catch (e) {
-    publish({ status: "error", list: cache.list, error: String(e) });
+    if (epoch === requestEpoch) publish({ status: "error", list: cache.list, error: String(e) });
   }
 }
 
-export function useLocalModels(cfg: EngineConfig) {
+export function useLocalModels(cfg: EngineConfig, autoLoad = true) {
   const [state, setState] = useState<ModelsState>(cache);
+  const route = routeKey(cfg);
   useEffect(() => {
     listeners.add(setState);
-    if (cache.status === "idle") loadModels(cfg);
+    if (autoLoad) void loadModels(cfg);
+    setState(cache);
     return () => {
       listeners.delete(setState);
     };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [route, autoLoad]); // hidden first-launch pages must not boot an unselected WSL engine
   const reload = useCallback(() => loadModels(cfg), [cfg]);
   return { ...state, reload };
 }

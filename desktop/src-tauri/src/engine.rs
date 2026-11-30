@@ -6,7 +6,7 @@
 //! and only then a hard kill.
 
 use std::collections::VecDeque;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -22,10 +22,15 @@ const PID_MARK: &str = "QDESKTOP_PID:";
 /// Script run by bash inside WSL. $1 = repo folder, the rest = engine arguments.
 /// Python is found in the same order as launch_quintessentia_ui.sh.
 const WSL_SCRIPT: &str = r#"
-repo="${1/#\~/$HOME}"; shift
+repo="${1/#\~/$HOME}"; explicit_python="$2"; shift 2
 cd "$repo" 2>/dev/null || { echo "[desktop] engine folder not found: $repo"; exit 2; }
 PY=""
+if [ -n "$explicit_python" ]; then
+  [ -x "$explicit_python" ] || { echo "[desktop] configured Python not found: $explicit_python"; exit 3; }
+  PY="$explicit_python"
+fi
 for c in "$QUINTESSENTIA_PYTHON" "$QUINTESSENTIA_VENV/bin/python" ./.venv/bin/python ./ai_venv/bin/python "$HOME/ai_venv/bin/python"; do
+  [ -n "$PY" ] && break
   if [ -n "$c" ] && [ -x "$c" ]; then PY="$c"; break; fi
 done
 [ -z "$PY" ] && PY="$(command -v python3 || command -v python)"
@@ -43,10 +48,12 @@ struct Log {
     first: u64,
     /// The line a progress bar keeps rewriting with "\r" (download %, etc.); shown live, not stored.
     progress: String,
+    file: Option<std::fs::File>,
 }
 
 impl Log {
     fn push(&mut self, line: String) {
+        if let Some(file) = self.file.as_mut() { let _ = writeln!(file, "{line}"); }
         self.lines.push_back(line);
         while self.lines.len() > MAX_LINES {
             self.lines.pop_front();
@@ -55,12 +62,20 @@ impl Log {
     }
 }
 
+pub(crate) fn proc_log_file(state: &Proc, path: &std::path::Path) -> Result<(), String> {
+    let file = std::fs::OpenOptions::new().create_new(true).write(true).open(path).map_err(|e| e.to_string())?;
+    state.log.lock().map_err(|e| e.to_string())?.file = Some(file);
+    Ok(())
+}
+
 struct Running {
     child: Child,
     /// PID inside Linux (WSL or native), learned from the script's first line.
     pid: Arc<Mutex<Option<u32>>>,
     wsl_distro: Option<String>,
     started_at: u64,
+    run_id: String,
+    log_start: u64,
 }
 
 /// One supervised process with its log: the engine, or a one-off job (model download / prepare).
@@ -97,10 +112,12 @@ pub struct StartArgs {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineStatus {
-    running: bool,
+    pub(crate) running: bool,
     pid: Option<u32>,
-    exit_code: Option<i32>,
+    pub(crate) exit_code: Option<i32>,
     started_at: Option<u64>,
+    run_id: Option<String>,
+    log_start: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -139,6 +156,12 @@ fn pump<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Log>>, pid: Arc<Mutex<O
                 Ok(n) => n,
             };
             for &b in &chunk[..n] {
+                // A CRLF is one complete line. A bare CR followed by text replaces
+                // the progress line. Do not discard Python's Windows CRLF output.
+                if after_cr && b != b'\n' {
+                    cur.clear();
+                    after_cr = false;
+                }
                 match b {
                     b'\n' => {
                         let line = String::from_utf8_lossy(&cur).to_string();
@@ -147,13 +170,12 @@ fn pump<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Log>>, pid: Arc<Mutex<O
                             if let (Ok(p), Ok(mut slot)) = (rest.trim().parse::<u32>(), pid.lock()) {
                                 *slot = Some(p);
                             }
+                            if let Ok(mut l) = log.lock() { l.progress.clear(); }
                             after_cr = false;
                             continue;
                         }
                         if let Ok(mut l) = log.lock() {
-                            if !(after_cr && line.trim().is_empty()) {
-                                l.push(line);
-                            }
+                            l.push(line);
                             l.progress.clear();
                         }
                         after_cr = false;
@@ -164,7 +186,6 @@ fn pump<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Log>>, pid: Arc<Mutex<O
                                 l.progress = String::from_utf8_lossy(&cur).to_string();
                             }
                         }
-                        cur.clear();
                         after_cr = true;
                     }
                     _ => cur.push(b),
@@ -174,6 +195,7 @@ fn pump<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Log>>, pid: Arc<Mutex<O
         if !cur.is_empty() {
             if let Ok(mut l) = log.lock() {
                 l.push(String::from_utf8_lossy(&cur).to_string());
+                l.progress.clear();
             }
         }
     });
@@ -182,7 +204,9 @@ fn pump<R: Read + Send + 'static>(src: R, log: Arc<Mutex<Log>>, pid: Arc<Mutex<O
 fn find_native_root(explicit: Option<&str>) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(r) = explicit.map(str::trim).filter(|r| !r.is_empty()) {
-        candidates.push(PathBuf::from(r));
+        let root = PathBuf::from(r);
+        return if root.join("quintessentia.py").is_file() { Ok(root) }
+            else { Err(format!("configured engine folder not found: {r}. Repair it on First launch or select another folder.")) };
     }
     if let Some(r) = std::env::var_os("QUINTESSENTIA_ROOT") {
         candidates.push(PathBuf::from(r));
@@ -202,10 +226,14 @@ fn find_native_root(explicit: Option<&str>) -> Result<PathBuf, String> {
         .ok_or_else(|| "engine folder not found: set it on the Server tab".to_string())
 }
 
-fn find_native_python(explicit: Option<&str>, root: &std::path::Path) -> PathBuf {
+fn find_native_python(explicit: Option<&str>, root: &std::path::Path) -> Result<PathBuf, String> {
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(p) = explicit.map(str::trim).filter(|p| !p.is_empty()) {
-        c.push(PathBuf::from(p));
+        let path = PathBuf::from(p);
+        if path.components().count() > 1 && !path.is_file() {
+            return Err(format!("configured Python not found: {p}. Repair the engine on First launch."));
+        }
+        return Ok(path);
     }
     if let Some(p) = std::env::var_os("QUINTESSENTIA_PYTHON") {
         c.push(PathBuf::from(p));
@@ -219,9 +247,9 @@ fn find_native_python(explicit: Option<&str>, root: &std::path::Path) -> PathBuf
             c.push(PathBuf::from(h).join("ai_venv").join("bin").join("python"));
         }
     }
-    c.into_iter()
+    Ok(c.into_iter()
         .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" })))
 }
 
 /// `wsl.exe` for one distro; an empty name means the default distro (no `-d`).
@@ -240,13 +268,13 @@ fn build_command(args: &StartArgs) -> Result<(Command, Option<String>, String), 
         let repo = args.wsl_repo.clone().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "~/quintessentia".into());
         let mut c = wsl(&distro);
         // --exec: no default shell in between, every argument reaches bash unchanged.
-        c.args(["--exec", "bash", "-c", WSL_SCRIPT, "bash", &repo]);
+        c.args(["--exec", "bash", "-c", WSL_SCRIPT, "bash", &repo, args.python.as_deref().unwrap_or("")]);
         c.args(&args.argv);
         let label = if distro.is_empty() { "default".to_string() } else { distro.clone() };
         (c, Some(distro), format!("WSL {label}: {repo}"))
     } else {
         let root = find_native_root(args.root.as_deref())?;
-        let py = find_native_python(args.python.as_deref(), &root);
+        let py = find_native_python(args.python.as_deref(), &root)?;
         let mut c = Command::new(&py);
         c.arg("-X").arg("utf8").arg("-u").arg(root.join("quintessentia.py")).args(&args.argv);
         c.current_dir(&root)
@@ -342,6 +370,11 @@ pub fn job_logs(state: State<'_, JobProc>, since: u64) -> Result<LogChunk, Strin
 }
 
 fn proc_start(state: &Proc, args: StartArgs, busy_msg: &str) -> Result<String, String> {
+    let (cmd, distro, shown) = build_command(&args)?;
+    proc_start_command(state, cmd, distro, shown, busy_msg)
+}
+
+pub(crate) fn proc_start_command(state: &Proc, mut cmd: Command, distro: Option<String>, shown: String, busy_msg: &str) -> Result<String, String> {
     let mut guard = state.running.lock().map_err(|e| e.to_string())?;
     if let Some(r) = guard.as_mut() {
         if r.child.try_wait().map_err(|e| e.to_string())?.is_none() {
@@ -350,9 +383,15 @@ fn proc_start(state: &Proc, args: StartArgs, busy_msg: &str) -> Result<String, S
     }
 
     let pid = Arc::new(Mutex::new(None));
-    let (mut cmd, distro, shown) = build_command(&args)?;
-
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    no_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("cannot start the engine: {e}"))?;
+    let log_start = {
+        let mut l = state.log.lock().map_err(|e| e.to_string())?;
+        let start = l.first + l.lines.len() as u64;
+        l.push(format!("[desktop] starting: {shown}"));
+        start
+    };
     if distro.is_none() {
         *pid.lock().map_err(|e| e.to_string())? = Some(child.id());
     }
@@ -362,10 +401,7 @@ fn proc_start(state: &Proc, args: StartArgs, busy_msg: &str) -> Result<String, S
     if let Some(err) = child.stderr.take() {
         pump(err, state.log.clone(), pid.clone());
     }
-    if let Ok(mut l) = state.log.lock() {
-        l.push(format!("[desktop] starting: {shown}"));
-    }
-    *guard = Some(Running { child, pid, wsl_distro: distro, started_at: now_s() });
+    *guard = Some(Running { child, pid, wsl_distro: distro, started_at: now_s(), run_id: uuid::Uuid::new_v4().to_string(), log_start });
     Ok(shown)
 }
 
@@ -448,10 +484,10 @@ pub fn engine_status(state: State<'_, EngineProc>) -> Result<EngineStatus, Strin
     proc_status(&state.0)
 }
 
-fn proc_status(state: &Proc) -> Result<EngineStatus, String> {
+pub(crate) fn proc_status(state: &Proc) -> Result<EngineStatus, String> {
     let mut guard = state.running.lock().map_err(|e| e.to_string())?;
     Ok(match guard.as_mut() {
-        None => EngineStatus { running: false, pid: None, exit_code: None, started_at: None },
+        None => EngineStatus { running: false, pid: None, exit_code: None, started_at: None, run_id: None, log_start: None },
         Some(r) => {
             let exited = r.child.try_wait().ok().flatten();
             EngineStatus {
@@ -459,6 +495,8 @@ fn proc_status(state: &Proc) -> Result<EngineStatus, String> {
                 pid: r.pid.lock().ok().and_then(|p| *p),
                 exit_code: exited.and_then(|s| s.code()),
                 started_at: Some(r.started_at),
+                run_id: Some(r.run_id.clone()),
+                log_start: Some(r.log_start),
             }
         }
     })
@@ -470,7 +508,7 @@ pub fn engine_logs(state: State<'_, EngineProc>, since: u64) -> Result<LogChunk,
     proc_logs(&state.0, since)
 }
 
-fn proc_logs(state: &Proc, since: u64) -> Result<LogChunk, String> {
+pub(crate) fn proc_logs(state: &Proc, since: u64) -> Result<LogChunk, String> {
     let l = state.log.lock().map_err(|e| e.to_string())?;
     let start = since.max(l.first);
     let skip = (start - l.first) as usize;
@@ -482,6 +520,13 @@ fn proc_logs(state: &Proc, since: u64) -> Result<LogChunk, String> {
 pub struct WslDistros {
     list: Vec<String>,
     default: Option<String>,
+}
+
+fn wsl_default_from_listing(list: &[String], verbose: &str) -> Option<String> {
+    let line = verbose.lines().find_map(|l| l.trim().strip_prefix('*').map(str::trim))?;
+    // Match a known complete name, not localized column labels or the running state.
+    list.iter().filter(|name| line.strip_prefix(name.as_str()).is_some_and(|tail| tail.starts_with(char::is_whitespace)))
+        .max_by_key(|name| name.len()).cloned()
 }
 
 /// Installed WSL distributions (Docker's internal ones left out) and the default one.
@@ -498,7 +543,7 @@ pub async fn wsl_distros() -> WslDistros {
         c.output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
     };
     // `wsl -l -q` answers in UTF-16LE.
-    let list = run(&["-l", "-q"])
+    let list: Vec<String> = run(&["-l", "-q"])
         .map(|b| {
             let units: Vec<u16> = b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
             String::from_utf16_lossy(&units)
@@ -508,10 +553,11 @@ pub async fn wsl_distros() -> WslDistros {
                 .collect()
         })
         .unwrap_or_default();
-    // The default distro tells its own name (UTF-8, from inside Linux).
-    let default = run(&["--exec", "sh", "-c", "echo $WSL_DISTRO_NAME"])
-        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-        .filter(|s| !s.is_empty());
+    // Listing metadata must never boot WSL while the user is running native Windows.
+    let default = run(&["--list", "--verbose"]).and_then(|b| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+        wsl_default_from_listing(&list, &String::from_utf16_lossy(&units))
+    });
     WslDistros { list, default }
 }
 
@@ -546,4 +592,91 @@ pub async fn port_status(port: u16, wsl_distro: Option<String>) -> PortStatus {
 /// Called when the app exits: the engine (and a running job) must not keep holding VRAM, RAM or the disk.
 pub fn stop_on_exit(state: &Proc) {
     let _ = proc_stop(state);
+}
+
+/// Installer only: after cooperative cancellation, stop its owned process tree.
+/// On Windows uv may still be fetching Python before the Python cancel loop exists.
+pub(crate) fn stop_installation(state: &Proc) -> Result<(), String> {
+    let mut guard = state.running.lock().map_err(|e| e.to_string())?;
+    if let Some(r) = guard.as_mut() {
+        if matches!(r.child.try_wait(), Ok(Some(_))) { return Ok(()); }
+        if cfg!(windows) && r.wsl_distro.is_none() {
+            let mut cmd = Command::new("taskkill.exe");
+            cmd.args(["/PID", &r.child.id().to_string(), "/T", "/F"]);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            no_window(&mut cmd);
+            let _ = cmd.status();
+            if !wait_exit(r, Duration::from_secs(5)) {
+                return Err("Installer did not stop; wait for it before retrying".into());
+            }
+        } else {
+            stop_running(r, &state.log);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use std::path::Path;
+    #[test]
+    fn default_wsl_distribution_is_metadata_only_and_localization_independent() {
+        let names = vec!["Ubuntu".into(), "Ubuntu Dev".into()];
+        assert_eq!(wsl_default_from_listing(&names, "  NAME STATE VERSION\n* Ubuntu Dev    Stopped    2\n  Ubuntu Running 2"), Some("Ubuntu Dev".into()));
+        assert_eq!(wsl_default_from_listing(&names, "ИМЯ СОСТОЯНИЕ ВЕРСИЯ\n* Ubuntu    Остановлена    2"), Some("Ubuntu".into()));
+        assert_eq!(wsl_default_from_listing(&names, "* UbuntuX Stopped 2"), None);
+    }
+    #[test]
+    fn installer_stop_allows_retry_and_gives_each_job_its_own_log_cursor() {
+        let state = Proc::default();
+        let mut long = if cfg!(windows) { let mut c=Command::new("cmd.exe"); c.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]); c }
+            else { let mut c=Command::new("sh"); c.args(["-c", "exec sleep 30"]); c };
+        long.stdin(Stdio::null());
+        proc_start_command(&state, long, None, "owned cancellation fixture".into(), "busy").unwrap();
+        let first = proc_status(&state).unwrap();
+        assert!(first.running);
+        stop_installation(&state).unwrap();
+        assert!(!proc_status(&state).unwrap().running);
+        let mut retry = if cfg!(windows) { let mut c=Command::new("cmd.exe"); c.args(["/d", "/c", "echo retry-ok"]); c }
+            else { let mut c=Command::new("sh"); c.args(["-c", "echo retry-ok"]); c };
+        retry.stdin(Stdio::null());
+        proc_start_command(&state, retry, None, "owned retry fixture".into(), "busy").unwrap();
+        let second = proc_status(&state).unwrap();
+        assert_ne!(first.run_id, second.run_id);
+        assert!(second.log_start.unwrap() > first.log_start.unwrap());
+        for _ in 0..100 { if !proc_status(&state).unwrap().running { break; } thread::sleep(Duration::from_millis(20)); }
+        assert_eq!(proc_status(&state).unwrap().exit_code, Some(0));
+        let lines = proc_logs(&state, second.log_start.unwrap()).unwrap().lines;
+        assert!(!lines.iter().any(|s| s.contains("cancellation fixture")));
+    }
+    #[test]
+    fn windows_crlf_lines_and_bare_cr_progress_remain_distinct() {
+        struct ByteReader(std::io::Cursor<Vec<u8>>);
+        impl Read for ByteReader {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                // Force CR/LF and multibyte UTF-8 to cross read boundaries.
+                self.0.read(&mut output[..1])
+            }
+        }
+        let log = Arc::new(Mutex::new(Log::default()));
+        let pid = Arc::new(Mutex::new(None));
+        pump(ByteReader(std::io::Cursor::new("готово\r\n10%\r20%\r\nQDESKTOP_PID:42\r\nfinal\n".as_bytes().to_vec())), log.clone(), pid.clone());
+        for _ in 0..200 {
+            if log.lock().unwrap().lines.back().is_some_and(|s| s == "final") { break; }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(log.lock().unwrap().lines.iter().cloned().collect::<Vec<_>>(), ["готово", "20%", "final"]);
+        assert_eq!(*pid.lock().unwrap(), Some(42));
+        assert!(log.lock().unwrap().progress.is_empty());
+    }
+    #[test]
+    fn explicit_missing_root_never_falls_back_to_a_different_engine() {
+        assert!(find_native_root(Some("missing-explicit-engine-folder")).unwrap_err().contains("configured engine"));
+    }
+    #[test]
+    fn explicit_missing_interpreter_never_falls_back_to_system_python() {
+        assert!(find_native_python(Some("missing-interpreter-folder/python"), Path::new(".")).unwrap_err().contains("configured Python"));
+        assert_eq!(find_native_python(Some("python3"), Path::new(".")).unwrap(), PathBuf::from("python3"));
+    }
 }

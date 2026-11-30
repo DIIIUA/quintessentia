@@ -28,7 +28,7 @@ def test_partial_hf_cache_downloads_then_automatically_packs_and_generates(tmp_p
     tiny_checkpoint(full)
     calls = hub(monkeypatch, partial, full, [p.name for p in full.iterdir()])
     args = cli.build_parser().parse_args(["ask", "--model", "example/tiny", "--device", "cpu",
-                                        "--weight-format", "q6", "Hi"])
+                                        "--weight-format", "q6", "--ram-pool", "off", "Hi"])
     with cli._engine_from_args(args) as u:
         events = list(u.stream_chat([{"role":"user", "content":"Hi"}], max_new_tokens=3,
                                     enable_thinking=False, stop_on_eos=False))

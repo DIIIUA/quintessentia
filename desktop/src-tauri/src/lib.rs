@@ -9,6 +9,7 @@ mod telemetry;
 mod agent;
 mod http;
 mod mcp;
+mod setup;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool,Ordering};
@@ -115,6 +116,7 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .manage(engine::EngineProc::default())
         .manage(engine::JobProc::default())
+        .manage(setup::SetupState::default())
         .manage(agent::AgentState::default())
         .manage(mcp::McpState::default())
         .manage(http::HttpState::default())
@@ -146,6 +148,10 @@ pub fn run() {
             engine::engine_run_once,
             engine::port_status,
             engine::wsl_distros,
+            setup::setup_start,
+            setup::setup_status,
+            setup::setup_logs,
+            setup::setup_cancel,
             network::network_info,
             network::fix_portproxy,
             store::store_read,
@@ -179,6 +185,10 @@ pub fn run() {
                 }
                 if let Some(state) = app.try_state::<engine::JobProc>() {
                     engine::stop_on_exit(&state.0);
+                }
+                if let Some(state) = app.try_state::<setup::SetupState>() {
+                    let _ = setup::cancel(&state);
+                    let _ = engine::stop_installation(&state.proc);
                 }
                 if let Some(state) = app.try_state::<agent::AgentState>() {
                     agent::stop_all(&state);

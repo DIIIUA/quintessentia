@@ -21,6 +21,7 @@ from src.unified_working_memory import CudaEventPool, UnifiedWorkingMemory
 class DynamicWorkingMemory(UnifiedWorkingMemory):
     dynamic_regions = True
 
+    @torch.inference_mode(False)
     def __init__(self, pipeline, cache=None, extra_budget_bytes=0, min_region_experts=0, *,
                  allow_cpu_mock=False, enable_prefetch_timing=True, resident_layer_limit=0,
                  gpu_budget_bytes=None):

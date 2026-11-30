@@ -120,6 +120,11 @@ def test_live_set_active_q1_planes_and_kl_calibration_never_touches_embeddings()
             input_ids=torch.tensor([[i % vocab for i in range(24)]], dtype=torch.long)
         ),
     )
+    forward_calls = []
+    def scheduled_forward(ids, **kwargs):
+        forward_calls.append(kwargs)
+        return model(ids, use_cache=False).logits, None
+    eng.engine._forward_step = scheduled_forward
 
     # 1. Live 0-ms switching
     res = eng.set_active_q1_planes(4, lm_head_k=6)
@@ -138,6 +143,38 @@ def test_live_set_active_q1_planes_and_kl_calibration_never_touches_embeddings()
     assert cal["chosen_kl"] <= 0.05 or cal["chosen_k"] == 8
     assert eng.q1_planes == cal["chosen_k"]
     assert torch.equal(model.embed_tokens.weight, emb_snapshot)
+    assert forward_calls and all(c["prefill"] and c["return_all_logits"] for c in forward_calls)
+    # A live precision change must not reuse KV computed by the previous operator.
+    resets = []
+    eng.session = object()
+    eng.reset_session = lambda **kwargs: resets.append(kwargs)
+    eng.set_active_q1_planes(4, lm_head_k=4)
+    eng.set_active_q1_planes(4, lm_head_k=4)
+    assert resets == [{"clear_ledger": False}]
+
+
+def test_kl_calibration_restores_precision_when_scheduled_forward_fails():
+    eng = object.__new__(QuintessentiaUnifiedEngine)
+    eng.profile = {"weight_format": "q1_cubes"}
+    eng.q1_planes, eng.q1_planes_loaded, eng.q1_lm_head_planes = 6, 8, 7
+    eng.min_q1_planes = 3
+    def switch(k, *, lm_head_k=None):
+        eng.q1_planes = k
+        if lm_head_k is not None: eng.q1_lm_head_planes = lm_head_k
+    eng.set_active_q1_planes = switch
+    calls = []
+    def forward(ids, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2: raise RuntimeError("scheduled probe failed")
+        return torch.zeros((1, 12, 4)), None
+    eng.engine = SimpleNamespace(device=torch.device("cpu"), _forward_step=forward,
+        tokenizer=lambda *a, **k: SimpleNamespace(input_ids=torch.zeros((1, 12), dtype=torch.long)))
+    with pytest.raises(RuntimeError, match="scheduled probe failed"):
+        eng.calibrate_q1_planes_by_kl(kl_target=0.05)
+    assert (eng.q1_planes, eng.q1_lm_head_planes) == (6, 7)
+    for bad in (0.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            eng.calibrate_q1_planes_by_kl(kl_target=bad)
 
 
 def test_lan_server_api_q1_and_compact_endpoints_live():

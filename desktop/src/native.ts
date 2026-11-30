@@ -39,6 +39,8 @@ export interface EngineStatus {
   pid?: number | null;
   exitCode?: number | null;
   startedAt?: number | null;
+  runId?: string | null;
+  logStart?: number | null;
 }
 
 export const engineStart = (args: EngineStartArgs) => invoke<string>("engine_start", { args });
@@ -102,3 +104,13 @@ export const engineRunOnce = (args: EngineStartArgs, timeoutS = 90) => invoke<Ru
 /** Windows runs the engine in WSL; Linux runs it directly. */
 export const defaultLaunchMode = (): "wsl" | "native" =>
   typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent) ? "wsl" : "native";
+
+export interface SetupResult {
+  root: string; python: string; modelsDir: string; backend: "cpu" | "cuda";
+  version: string; engineSha256: string; torch: string; transformers: string; cuda: boolean;
+  mode: "native" | "wsl"; wslDistro: string;
+}
+export const setupStart = (args: { mode: "wsl" | "native"; backend: "cpu" | "cuda"; wslDistro?: string; modelsDir?: string }) => invoke<string>("setup_start", { args });
+export const setupStatus = () => invoke<{ status: EngineStatus; result: SetupResult | null }>("setup_status");
+export const setupLogs = (since: number) => invoke<LogChunk>("setup_logs", { since });
+export const setupCancel = () => invoke<void>("setup_cancel");

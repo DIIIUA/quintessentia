@@ -124,3 +124,15 @@ def test_fused_mxfp4_blocked_slots_match_contiguous_including_staging_and_graph(
     graph.replay()
     torch.cuda.synchronize(device)
     assert torch.equal(captured,reference)
+def test_reused_slot_views_remain_writable_after_an_inference_scope():
+    import torch
+    from src.bounded_memory_manager import SlotArenaLayout
+    layout = SlotArenaLayout.from_templates({'weight': torch.empty((4, 8))}, slot_alignment=256)
+    arena = torch.zeros(layout.slot_stride, dtype=torch.uint8)
+    with torch.inference_mode():
+        views = layout.bind_slot_views(arena, 0)
+    assert not views['weight'].is_inference()
+    views['weight'].fill_(7)
+    again = layout.bind_slot_views(arena, 0)
+    assert again['weight'].data_ptr() == views['weight'].data_ptr()
+    assert torch.all(again['weight'] == 7)

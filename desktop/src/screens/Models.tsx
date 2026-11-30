@@ -18,6 +18,7 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
   const [file, setFile] = useState("");
   const [verify, setVerify] = useState(false);
   const [jobTitle, setJobTitle] = useState("");
+  const [jobSequence, setJobSequence] = useState(0);
   const [err, setErr] = useState("");
   const lib = useLocalModels(cfg);
   const loaded = engine.status === "online" ? engine.info : undefined;
@@ -28,7 +29,7 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
     wslDistro: cfg.wsl_distro,
     wslRepo: cfg.wsl_repo,
     root: cfg.quintessentia_root,
-    python: cfg.python_path,
+    python: (cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_python : cfg.python_path,
   };
 
   async function runJob(title: string, argv: string[]) {
@@ -36,6 +37,7 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
     try {
       await jobStart({ ...base, argv });
       setJobTitle(title);
+      setJobSequence(value => value + 1);
     } catch (e2) {
       setErr(String(e2));
     }
@@ -159,6 +161,7 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
 
       <section className="card">
         <JobPanel
+          key={jobSequence}
           title={jobTitle || t("Last job")}
           onFinished={(ok) => {
             if (ok) lib.reload();

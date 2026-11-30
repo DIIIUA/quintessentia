@@ -46,12 +46,21 @@ Quintessentia объединяет **локальный движок** для п
 
 ## Скачать Desktop
 
-| Платформа | Установщики v2.3.0 |
+| Платформа | Установщики v2.4.0 |
 |:--|:--|
-| **Windows x64** | [Установщик .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia_2.3.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.3.0/Quintessentia-2.3.0-1.x86_64.rpm) |
+| **Windows x64** | [Установщик .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia-2.4.0-1.x86_64.rpm) |
 
-**Установщик содержит клиент.** Python-движок и модели устанавливаются отдельно; можно подключиться к уже работающему серверу. В Windows Desktop по умолчанию запускает движок в **WSL 2**; нативный Windows-режим выбирается отдельно. [Состав релиза и контрольные суммы →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.3.0)
+**Первый запуск устанавливает движок.** Выберите Windows, WSL или Linux, CPU/CUDA и папку моделей. Desktop загрузит отдельный Python, установит движок этого релиза, проверит вычисления и предложит небольшую проверочную модель 135M. Для зависимостей нужен интернет; системный Python настраивать не требуется. Готовые локальные и удалённые движки тоже можно подключать. [Установка и первый запуск →](guides/INSTALLATION_RU.md) [Состав релиза и контрольные суммы →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.4.0)
+
+<details>
+<summary><strong>Посмотреть первый запуск</strong></summary>
+
+![Помощник первого запуска: установка движка и проверка модели](assets/github/desktop-setup.png)
+
+<sub>Интерфейс из исходников релиза с имитацией нативного моста. Настоящая установка и генерация проверяются отдельно; снимок их не подтверждает. Интерфейс также доступен на русском.</sub>
+
+</details>
 
 ## Модель может быть больше своей рабочей памяти
 
@@ -69,7 +78,7 @@ Quintessentia объединяет **локальный движок** для п
 
 ## Запуск движка
 
-Используйте **Python 3.12**. Для CUDA рекомендованы Linux / WSL 2; доступны нативный Windows и CPU. Закреплённая конфигурация использует PyTorch 2.6.0 и колёса CUDA 12.4.
+Используйте **Python 3.12**. Для CUDA рекомендованы Linux / WSL 2; доступны нативный Windows и CPU. Закреплённая конфигурация использует PyTorch 2.14.1 и колёса CUDA 12.6.
 
 <details>
 <summary><strong>Linux / WSL 2 — установка из исходников</strong></summary>
@@ -78,8 +87,8 @@ Quintessentia объединяет **локальный движок** для п
 git clone https://github.com/DIIIUA/quintessentia.git
 cd quintessentia
 python3 -m venv .venv
-.venv/bin/python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+.venv/bin/python -m pip install -r installer/runtime-requirements.txt
 ./quint --lang ru
 ```
 
@@ -92,8 +101,8 @@ python3 -m venv .venv
 git clone https://github.com/DIIIUA/quintessentia.git
 cd quintessentia
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pip install -r installer/runtime-requirements.txt
 .\quint.cmd --lang ru
 ```
 
@@ -117,11 +126,11 @@ python -m venv .venv
 
 | Документ | Что в нём |
 |:--|:--|
-| [Матрица моделей](MODEL_SUPPORT.md) | Результаты чекпойнтов, распознаваемые адаптеры, ошибки и границы проверок. |
+| [Матрица моделей](MODEL_SUPPORT_RU.md) | Результаты чекпойнтов, распознаваемые адаптеры, ошибки и границы проверок. |
 | [Сравнение с оригиналом](benchmarks/quality_reference_20261129.json) | Качество относительно независимого BF16-эталона, происхождение весов и ограничения. |
 | [История изменений](CHANGELOG.md) | Изменения поведения и даты замеров. |
 
-В мультимодальных чекпойнтах движок исполняет только поддерживаемую языковую часть. Pickle `.bin` и `trust_remote_code` не входят в проверенную область. Старые переписи моделей — датированные результаты, а не повторная проверка каждой версии.
+В мультимодальных чекпойнтах движок исполняет только поддерживаемую языковую часть. Pickle `.bin` и `trust_remote_code` не входят в проверенную область. В новой [переписи 45 чекпойнтов](MODEL_SUPPORT_RU.md) 39 генерировали токены; один из них не дошёл до финального ответа в коротком лимите. Ещё шесть явно отклонены. Запуск и качество учитываются отдельно.
 
 ## Точность сверяется с оригиналом
 
@@ -134,7 +143,7 @@ python -m venv .venv
 | `k=5` | 0.013603 | 88.98% | 17.6178 | 17.3501 |
 | `k=8` | 0.004366 | 96.06% | 17.2965 | 17.3501 |
 
-<sub>¹ `root_bits=8`, глубина головы равна `k`. Короткие последовательности не задают универсальный порог качества; более низкая perplexity на такой выборке не доказывает превосходство над оригиналом. Происхождение весов проверено на 28 срезах матриц, не на каждом байте. Полная сверка GPT-OSS и Huihui с оригиналом ещё не завершена.</sub>
+<sub>¹ `root_bits=8`, глубина головы равна `k`. Короткие последовательности не задают универсальный порог качества; более низкая perplexity на такой выборке не доказывает превосходство над оригиналом. Происхождение весов проверено на 28 срезах матриц, не на каждом байте. Для GPT-OSS и Huihui завершены отдельные короткие сравнения с исходным квантованным GGUF, а не авторским BF16; см. [новые результаты](benchmarks/RELEASE_2_4_0_RU.md).</sub>
 
 В [том же файле результатов](benchmarks/quality_reference_20261129.json) отдельно записан **короткий HTTP-прогон**: 55.34 ток/с на decode и 22.37 ток/с за весь запрос на тестовой машине. Это не длинный контекст и не замер скорости `k=8`. Старые пиковые скорости сохранены в датированных [отчётах](benchmarks/).
 
@@ -142,8 +151,8 @@ python -m venv .venv
 
 | Использование | Устройство | Разработка |
 |:--|:--|:--|
-| [Desktop](desktop/README.md) | [Справочник движка](guides/ENGINE_REFERENCE.md) | [Состав релиза Desktop](desktop/docs/RELEASE_2_3_0_RU.md) |
-| [Матрица моделей](MODEL_SUPPORT.md) | [Пул RAM](HOST_RAM_POOL_RU.md) | [Проверки CPU](.github/workflows/cpu-contract.yml) |
+| [Desktop](desktop/README.md) | [Справочник движка](guides/ENGINE_REFERENCE.md) | [Состав релиза Desktop](benchmarks/RELEASE_2_4_0_RU.md) |
+| [Матрица моделей](MODEL_SUPPORT_RU.md) | [Пул RAM](HOST_RAM_POOL_RU.md) | [Проверки CPU](.github/workflows/cpu-contract.yml) |
 | [Скачать](https://github.com/DIIIUA/quintessentia/releases) | [Граф знаний · 28 ноября](GRAPHIFY_CURRENT_RU.md) | [Сообщить об ошибке](https://github.com/DIIIUA/quintessentia/issues) |
 
 ## Лицензия и истоки

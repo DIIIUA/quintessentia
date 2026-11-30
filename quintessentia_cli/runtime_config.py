@@ -45,6 +45,21 @@ def checkpoint_manifest_path(root):
     return root/"data"/"trusted-checkpoint-manifest.json"
 
 
+def model_storage_dir(root):
+    """One model library for listing, downloads and selection across engine updates."""
+    value = os.environ.get("QUINTESSENTIA_MODELS_DIR")
+    config = Path(root) / "quintessentia.install.json"
+    if not value and config.is_file():
+        data = json.loads(config.read_text(encoding="utf-8"))
+        value = data.get("models_dir")
+    if not value:
+        return Path(root) / "models"
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("The model library path must be absolute")
+    return path
+
+
 class ContextBudgetExceeded(ValueError):
     """Request exceeds the context capacity reserved by the current VRAM plan."""
 

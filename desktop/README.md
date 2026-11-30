@@ -2,7 +2,9 @@
 
 Desktop client and supervised engine launcher for Windows and Linux. Windows defaults to a WSL engine; native Windows is selectable. The same frontend and Rust source are built on both systems.
 
-Download the NSIS `.exe` or MSI on Windows; `.deb`, `.rpm` or AppImage on Linux. The installer contains the client. The Python inference engine and models are separate: install the repository dependencies, select its directory/Python on **Server**, then select a model. Alternatively connect to an existing engine by URL and API key. Installing the client never downloads weights or starts an integration automatically.
+Download the NSIS `.exe` or MSI on Windows; `.deb`, `.rpm` or AppImage on Linux. Open **First launch** to choose native Windows/WSL/Linux, CPU or CUDA and a model library. The bundled checked engine and uv create an isolated managed Python3.12 environment; no system Python setup is required. Python/packages require internet and several GB for CUDA. Drivers and Windows features are not installed. Models download only after an explicit click. Existing/remote engines remain supported. [Full installation guide](../guides/INSTALLATION.md) · [По-русски](../guides/INSTALLATION_RU.md).
+
+The generation check runs up to32 tokens and records architecture, formats, device and finite output. It is not a quality or larger-checkpoint certificate. A selected model library is shared by listing, downloading and inference, outside versioned environments. Failed installs retain logs/cache for retry; changing CPU/CUDA or OS does not silently select a different interpreter.
 
 ## Build and check
 
@@ -11,6 +13,7 @@ cd desktop
 npm ci
 npm test
 npm run build
+python ../installer/build_payload.py --target windows # use linux on Linux
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 npm run tauri build
 ```
@@ -35,4 +38,4 @@ Atomic JSON chat files live in app-data/store. Automatic backups keep JSON snaps
 
 The API journal keeps completion metadata for this app session without prompts, credentials or headers; errors link to it. Request timeout is optional, separate from the agent total time budget. High contrast uses a tested 7:1 palette; theme imports allow known hex color fields only. Tray/background notifications are opt-in.
 
-See [FEATURES_FROM_FORGEMIND_RU.md](docs/FEATURES_FROM_FORGEMIND_RU.md) and [RELEASE_2_3_0_RU.md](docs/RELEASE_2_3_0_RU.md) for validation scope. An installer build is not a GPU/model-quality certification.
+See [FEATURES_FROM_FORGEMIND_RU.md](docs/FEATURES_FROM_FORGEMIND_RU.md) and [release validation](../benchmarks/RELEASE_2_4_0.md) for validation scope. An installer build is not a GPU/model-quality certification.

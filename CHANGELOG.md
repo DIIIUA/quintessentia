@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased — planned 2.3.1
+## 2.4.0 — 2026-11-30
+
+- Desktop first launch installs this release's checked engine and managed Python 3.12, with Windows/WSL/Linux, CPU/CUDA, a shared model library, optional test-model download and a bounded generation check. Existing engines remain selectable. Installation needs internet for dependencies, keeps system Python/drivers unchanged, and supports cancellation/retry with persistent logs.
+- Engine stability: protect asynchronous expert DMA sources, keep one exact expert operator across cold/hot caches, preserve primary exceptions and memory ownership, and retain physical RAM/VRAM safeguards. Shared native expert arenas use bounded blocks; optional cache failures do not skip model work.
+- Windows CUDA: choose the paired canonical NVRTC/builtins DLLs and launch batched residual kernels through the driver when the optional Linux C extension is absent. Reusable arena views remain writable across inference scopes; pooled CPU KV supports new Transformers cache argument names. Commit samples have unique revisions independent of clock resolution.
+- Preserve bidirectional Q1 depth auto-fit and separate KL calibration. Calibration now uses scheduled layer delivery and restores precision on failure. Changing depth invalidates incompatible KV/recurrent state while preserving token history. Original-model fidelity remains a separate measurement.
+- Correct the benchmark's initial session capture; distinguish final answers from reasoning-only output. Job logs have per-run cursors, preserve Windows CRLF/UTF-8 and update after fast cached jobs. Catalog refresh ignores obsolete responses after engine changes. Inspecting WSL distributions does not boot Linux for a native Windows session.
+- Launch all 45 provided checkpoints: 39 generate tokens in three requests, six explicitly rejected. The short census alone gives 38 visible-answer checkpoints; longer server checks and independent source-fidelity metrics are reported separately. No universal architecture, lossless MTP or local-vision guarantee.
+- Add independent original-source quality measurements, current EN/RU model matrices, installation guides and release validation. The full generative mirror remains shadow-only; BLOOM still has a documented fidelity limitation. See benchmarks/RELEASE_2_4_0.md and its Russian counterpart for measured scope.
 
 - Desktop tool approval initially focuses Deny. Explicit Always allow remains available, including for shell tools, at the user's choice; the shell label no longer suggests that the working directory is a sandbox. Existing saved grants retain their behavior. Added dialog and persistent shell-approval regression checks.
 - Redesigned English/Russian project homepage with current Desktop screenshots, download links, engine overview and bounded original-reference results. Detailed CLI documentation moved to `guides/ENGINE_REFERENCE.md`.

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Optional
@@ -35,7 +36,17 @@ _KERNEL_NAMES = (
 _LOCK = threading.Lock()
 _NVRTC = None
 _NVCUDA = None
+_DLL_DIRECTORY_HANDLES: list[object] = []
+_NVRTC_BUILTINS: list[object] = []
 _DEVICE_MODULES: dict[int, dict[bytes, ctypes.c_void_p]] = {}
+
+
+def _windows_nvrtc_dlls(directory: Path) -> list[Path]:
+    # Some Torch wheels contain an .alt.dll whose corresponding .alt builtins
+    # are absent. Lexical glob order used to select that incomplete pair first.
+    paths = [p for p in directory.glob("nvrtc64_*.dll")
+             if p.is_file() and re.fullmatch(r"nvrtc64_\d+_\d+\.dll", p.name)]
+    return sorted(paths, key=lambda p: tuple(map(int, re.findall(r"\d+", p.stem))), reverse=True)
 
 
 def _load_driver_and_nvrtc():
@@ -46,11 +57,14 @@ def _load_driver_and_nvrtc():
     torch_lib = Path(torch.__file__).parent / "lib"
     if os.name == "nt":
         if torch_lib.is_dir():
-            os.add_dll_directory(str(torch_lib))
+            _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(str(torch_lib)))
         nvcuda = ctypes.WinDLL("nvcuda.dll")
-        candidates = sorted(torch_lib.glob("nvrtc64_*.dll"))
+        candidates = _windows_nvrtc_dlls(torch_lib)
         if not candidates:
             raise RuntimeError(f"Bundled NVRTC DLL not found in {torch_lib}")
+        for path in sorted(torch_lib.glob("nvrtc-builtins64_*.dll")):
+            if re.fullmatch(r"nvrtc-builtins64_\d+\.dll", path.name):
+                _NVRTC_BUILTINS.append(ctypes.WinDLL(str(path)))
         nvrtc = ctypes.WinDLL(str(candidates[0]))
     else:
         nvcuda = ctypes.CDLL("libcuda.so.1")

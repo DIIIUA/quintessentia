@@ -70,6 +70,7 @@ export function Chat({
   sidebar,
   cfg,
   onCfg,
+  catalogActive = true,
 }: {
   engine: EngineState;
   gpu: GpuState;
@@ -88,6 +89,7 @@ export function Chat({
   sidebar: React.ReactNode;
   cfg: EngineConfig;
   onCfg: (cfg: EngineConfig) => void;
+  catalogActive?: boolean;
 }) {
   const t = useT();
   const [options, setOptions] = useOptions();
@@ -95,7 +97,7 @@ export function Chat({
   const activeAgent = useRef<string | null>(null);
   const [chatQuery, setChatQuery] = useState("");
   const [requestStarted, setRequestStarted] = useState(0);
-  const library = useLocalModels(cfg);
+  const library = useLocalModels(cfg, catalogActive);
   const [modelPicker, setModelPicker] = useState(false);
   const [changingModel, setChangingModel] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);

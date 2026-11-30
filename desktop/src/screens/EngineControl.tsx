@@ -249,6 +249,12 @@ export function EngineControl({ cfg, onChange }: { cfg: EngineConfig; onChange: 
               <input className="mono grow" defaultValue={cfg.wsl_repo} onBlur={(e) => onChange({ ...cfg, wsl_repo: e.target.value.trim() || "~/quintessentia" })} />
             </label>
           )}
+          {mode === "wsl" && (
+            <label className="field-inline grow">
+              <span>{t("Python in WSL (optional)")}</span>
+              <input className="mono grow" value={cfg.wsl_python} placeholder={t("empty = find automatically")} onChange={(e) => onChange({ ...cfg, wsl_python: e.target.value })} />
+            </label>
+          )}
         </div>
       </details>
 

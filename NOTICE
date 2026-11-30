@@ -21,3 +21,9 @@ respective authors and do not imply endorsement.
 
 The Quintessentia mark (`assets/quintessentia-logo.png`) is an original project
 emblem; see `assets/README.md`.
+
+Desktop first-run installers bundle uv 0.13.10 from Astral, under its MIT OR
+Apache-2.0 license. Both license texts accompany the installer payload and are
+kept in installer/licenses. Official source: https://github.com/astral-sh/uv
+Managed CPython and Python dependencies are downloaded separately; their own
+licenses remain in their installed distributions.

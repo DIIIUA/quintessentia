@@ -18,5 +18,8 @@ export CARGO_PROFILE_DEV_DEBUG=0
 if [ "${CARGO_BUILD_JOBS:-}" = "0" ]; then unset CARGO_BUILD_JOBS; else export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"; fi
 
 [ -d node_modules ] || npm ci --no-audit --no-fund
+BUILD_ROOT="${QUINTESSENTIA_BUILD_ROOT:-..}"
+[ -f "$BUILD_ROOT/installer/build_payload.py" ] || { echo "Set QUINTESSENTIA_BUILD_ROOT to the engine source tree"; exit 1; }
+python3 "$BUILD_ROOT/installer/build_payload.py" --target linux --output "$PWD/src-tauri/bootstrap"
 npm run tauri build -- --debug --no-bundle
 echo "Built: $(pwd)/src-tauri/target/debug/quintessentia-desktop"

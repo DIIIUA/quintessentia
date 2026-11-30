@@ -1,12 +1,6 @@
-# Verified runtime: Python 3.12.11 on Windows x64
-# Torch wheel index: https://download.pytorch.org/whl/cu124
-accelerate==1.15.0
-huggingface-hub==2.4.0
-numpy==2.5.4
-psutil==7.2.2
+# Source/development CUDA environment. Install torch first from the cu126 index:
+# python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+# CPU users: install torch from the cpu index and installer/runtime-requirements.txt.
+-r installer/runtime-requirements.txt
+torch==2.14.1+cu126
 pytest==9.2.0
-safetensors==0.8.0
-tokenizers==0.23.3
-torch==2.6.0+cu124
-tqdm==4.70.1
-transformers==5.22.2

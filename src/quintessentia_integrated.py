@@ -140,6 +140,24 @@ def _resolve_native_transformers_causal_lm_cls(cfg: Any) -> Any:
     return None
 
 
+def _build_runtime_model(cfg: Any, dtype: torch.dtype) -> Tuple[Any, Any]:
+    """Optional kernel imports must not replace the checkpoint's native graph."""
+    model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+    if (type(model).__module__.startswith('fla.') or type(cfg).__module__.startswith('fla.')):
+        cfg = _resolve_native_transformers_config(cfg)
+        native_cls = _resolve_native_transformers_causal_lm_cls(cfg)
+        if native_cls is None:
+            raise ValueError(f'No native Transformers adapter for externally registered {cfg.model_type!r}')
+        try:
+            model = native_cls._from_config(cfg, dtype=dtype)
+        except TypeError:
+            try:
+                model = native_cls._from_config(cfg, torch_dtype=dtype)
+            except TypeError:
+                model = native_cls(cfg).to(dtype=dtype)
+    return cfg, model
+
+
 _NORM_WEIGHT_CANDIDATES: Tuple[str, ...] = (
     "model.norm.weight",
     "model.language_model.norm.weight",
@@ -381,23 +399,7 @@ class QuintessentiaModel:
 
         # Discover module-call projections before sizing the packed streaming slots.
         with init_empty_weights():
-            self.model = AutoModelForCausalLM.from_config(self.config, dtype=self.dtype)
-            if self.device.type == "cpu" and (
-                type(self.model).__module__.startswith("fla.")
-                or type(self.config).__module__.startswith("fla.")
-            ):
-                self.config = _resolve_native_transformers_config(self.config)
-                native_cls = _resolve_native_transformers_causal_lm_cls(self.config)
-                if native_cls is not None:
-                    try:
-                        self.model = native_cls._from_config(self.config, dtype=self.dtype)
-                    except TypeError:
-                        try:
-                            self.model = native_cls._from_config(self.config, torch_dtype=self.dtype)
-                        except TypeError:
-                            self.model = native_cls(self.config).to(dtype=self.dtype)
-                elif hasattr(self.model, "config"):
-                    self.model.config = self.config
+            self.config, self.model = _build_runtime_model(self.config, self.dtype)
         self.model.eval()
         quantized_projections = None
         if self.quant_bits:
@@ -1342,10 +1344,14 @@ class QuintessentiaModel:
         if self._failed or self.model is None:
             raise RuntimeError("Model is closed or failed; create a new runtime")
         if (past_key_values is None and self.device.type == 'cpu'
-                and getattr(self, '_cache_kwarg', 'past_key_values') == 'past_key_values'):
+                and getattr(self, '_cache_kwarg', 'past_key_values') in ('past_key_values', 'cache')
+                and getattr(self, '_supports_use_cache', True)):
             from quintessentia_cli.host_memory_pool import active_pool
             if active_pool() is not None:
                 from quintessentia_cli.kv_offload import make_pooled_cpu_kv_cache
+                setup_cache = getattr(getattr(self.model, 'model', None), '_setup_cache', None)
+                if getattr(self, '_cache_kwarg', None) == 'cache' and callable(setup_cache):
+                    setup_cache(self.config, step_tokens.shape[0], self.device, self.dtype)
                 past_key_values = make_pooled_cpu_kv_cache(self.config, step_tokens.shape[-1]+256)
                 if prefill is None:
                     prefill = True
@@ -1393,7 +1399,12 @@ class QuintessentiaModel:
                         inputs_embeds.device,
                         inputs_embeds.dtype,
                     )
-                    past_key_values = DynamicCache(config=self.config)
+                    from quintessentia_cli.host_memory_pool import active_pool
+                    if self.device.type == 'cpu' and active_pool() is not None:
+                        from quintessentia_cli.kv_offload import make_pooled_cpu_kv_cache
+                        past_key_values = make_pooled_cpu_kv_cache(self.config, step_tokens.shape[-1]+256)
+                    else:
+                        past_key_values = DynamicCache(config=self.config)
             if cache_kw is not None:
                 extra[cache_kw] = past_key_values
             if getattr(self, "_supports_use_cache", True):

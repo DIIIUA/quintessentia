@@ -11,8 +11,9 @@ export function JobPanel({ title, onFinished }: { title: string; onFinished?: (o
   const [status, setStatus] = useState<EngineStatus>({ running: false });
   const [lines, setLines] = useState<string[]>([]);
   const [progress, setProgress] = useState("");
-  const next = useRef(0);
-  const wasRunning = useRef(false);
+  const next = useRef<number | null>(null);
+  const trackedRun = useRef<string | null>(null);
+  const reported = useRef(false);
   const logBox = useRef<HTMLPreElement>(null);
   const finished = useRef(onFinished);
   finished.current = onFinished;
@@ -24,15 +25,22 @@ export function JobPanel({ title, onFinished }: { title: string; onFinished?: (o
     const tick = async () => {
       let running = false;
       try {
-        const [s, chunk] = await Promise.all([jobStatus(), jobLogs(next.current)]);
+        const s = await jobStatus();
+        const run = s.runId || (s.startedAt != null ? String(s.startedAt) : null);
+        if (trackedRun.current && run !== trackedRun.current) return;
+        if (run) trackedRun.current = run;
+        const chunk = await jobLogs(next.current ?? s.logStart ?? 0);
         if (!alive) return;
         running = s.running;
         setStatus(s);
         if (chunk.lines.length) setLines((old) => [...old, ...chunk.lines].slice(-800));
         next.current = chunk.next;
         setProgress(chunk.progress);
-        if (wasRunning.current && !s.running) finished.current?.(s.exitCode === 0);
-        wasRunning.current = s.running;
+        // A cached download can finish before the first poll; still report it once.
+        if (!reported.current && !s.running && s.startedAt != null) {
+          reported.current = true;
+          finished.current?.(s.exitCode === 0);
+        }
       } catch {
         /* one failed poll */
       } finally {

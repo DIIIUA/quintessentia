@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — planned 2.3.1
+
+- Desktop tool approval initially focuses Deny. Explicit Always allow remains available, including for shell tools, at the user's choice; the shell label no longer suggests that the working directory is a sandbox. Existing saved grants retain their behavior. Added dialog and persistent shell-approval regression checks.
+- Redesigned English/Russian project homepage with current Desktop screenshots, download links, engine overview and bounded original-reference results. Detailed CLI documentation moved to `guides/ENGINE_REFERENCE.md`.
+
 ## 2.3.0 — 2026-11-29
 
 - Windows/Linux Desktop: streamed chat, supervised WSL/native engine launch, model/download/prepare controls, GPU monitor and shared engine settings.

@@ -7,9 +7,43 @@ import { prepareWorkflow } from "../src/media";
 import { contrast, validatePalette } from "../src/themes";
 import { safeUrl } from "../src/transport";
 import { executeNative, askApproval } from "../src/agentHost";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ApprovalDialog } from "../src/screens/AgentPanel";
 const options = () => structuredClone({ ...DEFAULT_OPTIONS, workspace: "/test" });
 const call = (id = "c1", name = "read_file", args = '{"path":"a.txt"}') => ({ id, type: "function" as const, function: { name, arguments: args } });
 const response = (calls: any[] = [], answer = "done") => ({ answer, thinking: "", toolCalls: calls, usage: { completion_tokens: 3 }, metrics: { decode_s: .1 } });
+
+test("Approval dialog initially focuses Deny and keeps explicit always-allow for the shell", () => {
+  for (const tool of ["run_shell", "read_file"]) {
+    const html = renderToStaticMarkup(createElement(ApprovalDialog, { pending: { tool, args: {}, workspace: "/test", decide: () => {} } }));
+    const buttons = [...html.matchAll(/<button\b([^>]*)>(.*?)<\/button>/g)];
+    assert.equal(buttons.length, 3);
+    assert.match(buttons[0][1], /autofocus/);
+    assert.equal(buttons[0][2], "Deny");
+    assert.doesNotMatch(buttons[1][1] + buttons[2][1], /autofocus/);
+    assert.equal(buttons[1][2], tool === "run_shell" ? "Always allow this tool" : "Always allow this tool in this folder");
+    if (tool === "run_shell") assert.match(html, /does not sandbox the shell/);
+  }
+});
+
+test("An explicit persistent shell approval is reused only for that workspace", async () => {
+  const previousWindow = (globalThis as any).window;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage"); const values = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => values.get(key) || null, setItem: (key: string, value: string) => values.set(key, value) } });
+  (globalThis as any).window = { dispatchEvent: () => {} };
+  try {
+    let pending: any; let shown = 0; const show = (value: any) => { pending = value; if (value) shown++; };
+    const first = askApproval("run_shell", { command: "first" }, "/one", new AbortController().signal, show);
+    assert.equal(shown, 1); pending.decide("always"); assert.equal(await first, "always");
+    assert.equal(await askApproval("run_shell", { command: "second" }, "/one", new AbortController().signal, show), "always"); assert.equal(shown, 1);
+    const other = askApproval("run_shell", { command: "second" }, "/two", new AbortController().signal, show);
+    assert.equal(shown, 2); pending.decide("deny"); assert.equal(await other, "deny");
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor); else delete (globalThis as any).localStorage;
+    if (previousWindow === undefined) delete (globalThis as any).window; else (globalThis as any).window = previousWindow;
+  }
+});
 
 test("Agent requires approval, records denials, preserves ordered tool context", async () => {
   const run = createRun([{ role: "user", content: "check" }], options()); let completed = 0, executed = 0; const snapshots: string[] = [];

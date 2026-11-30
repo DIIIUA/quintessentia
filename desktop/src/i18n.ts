@@ -6,6 +6,12 @@ export type Lang = "en" | "ru";
 export const LangContext = createContext<Lang>("en");
 
 const RU: Record<string, string> = {
+  "Tool approval": "Подтверждение инструмента",
+  Deny: "Запретить",
+  "Allow once": "Разрешить один раз",
+  "Always allow this tool": "Всегда разрешать этот инструмент",
+  "Always allow this tool in this folder": "Всегда разрешать этот инструмент в этой папке",
+  "This command runs with your account's permissions. The working folder does not sandbox the shell.": "Команда выполняется с правами вашей учётной записи. Рабочая папка не ограничивает возможности оболочки.",
   // navigation and shell
   Chat: "Чат",
   Models: "Модели",

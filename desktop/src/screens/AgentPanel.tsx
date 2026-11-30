@@ -10,9 +10,9 @@ export function ApprovalDialog({ pending }: { pending: PendingApproval | null })
     <h2>{t("Tool approval")}</h2><b>{pending.tool}</b><p className="muted">{pending.workspace}</p>
     {pending.tool === "run_shell" && <p className="warn">{t("This command runs with your account's permissions. The working folder does not sandbox the shell.")}</p>}
     <pre>{JSON.stringify(pending.args, null, 2)}</pre>
-    <div className="row wrap"><button className="btn" onClick={() => pending.decide("deny")}>{t("Deny")}</button>
-      <button className="btn" onClick={() => pending.decide("always")}>{t("Always allow this tool in this folder")}</button>
-      <button autoFocus className="btn primary" onClick={() => pending.decide("once")}>{t("Allow once")}</button></div>
+    <div className="row wrap"><button autoFocus className="btn" onClick={() => pending.decide("deny")}>{t("Deny")}</button>
+      <button className="btn" onClick={() => pending.decide("always")}>{t(pending.tool === "run_shell" ? "Always allow this tool" : "Always allow this tool in this folder")}</button>
+      <button className="btn primary" onClick={() => pending.decide("once")}>{t("Allow once")}</button></div>
   </section></div>;
 }
 export function AgentPanel({ run, busy, resume, review }: { run: AgentRun; busy: boolean; resume: () => void; review: (id: string, result: string) => void }) {

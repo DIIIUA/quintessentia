@@ -4,6 +4,16 @@ from quintessentia_cli import model_source
 from quintessentia_cli.unified_runtime import _validate_model_before_pool
 
 
+@pytest.mark.parametrize("ratio", [-0.1, 1.5, float("nan"), float("inf")])
+def test_invalid_slice_ratio_is_rejected_even_without_any_local_model(monkeypatch, ratio):
+    from quintessentia_cli.unified_runtime import QuintessentiaUnifiedEngine
+    def unexpected_model_lookup(*args, **kwargs):
+        pytest.fail("invalid slice ratio reached model lookup or pool reservation")
+    monkeypatch.setattr(model_source, "resolve_model_dir", unexpected_model_lookup)
+    with pytest.raises(ValueError, match="puzzle_slice_ratio"):
+        QuintessentiaUnifiedEngine(device="cpu", puzzle_overlay=True, puzzle_slice_ratio=ratio)
+
+
 def test_unsupported_checkpoint_is_rejected_before_pool_or_constructor(monkeypatch, tmp_path):
     events = []
     def reject(*args, **kwargs):

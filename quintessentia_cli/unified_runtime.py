@@ -2843,6 +2843,10 @@ def _validate_model_before_pool(init):
         bound = signature.bind(self, *args, **kwargs)
         def argument(name):
             return bound.arguments.get(name, signature.parameters[name].default)
+        if "puzzle_slice_ratio" in signature.parameters:
+            ratio = float(argument("puzzle_slice_ratio"))
+            if not math.isfinite(ratio) or not 0.0 <= ratio <= 1.0:
+                raise ValueError("puzzle_slice_ratio must be between 0.0 and 1.0")
         root = find_quintessentia_root(argument("quintessentia_root"))
         bound.arguments["model_dir"] = resolve_model_dir(
             argument("model_dir"), root, allow_download=bool(argument("allow_download")))
@@ -2954,8 +2958,6 @@ class QuintessentiaUnifiedEngine:
             raise ValueError("cube_root_bits must be 2, 4, 8 or 16")
         if weight_format == "q1_cubes" and int(q1_planes) > cube_root_bits:
             raise ValueError("q1_planes cannot exceed cube_root_bits")
-        if not (0.0 <= float(puzzle_slice_ratio) <= 1.0) or math.isnan(float(puzzle_slice_ratio)):
-            raise ValueError("puzzle_slice_ratio must be between 0.0 and 1.0")
         if max_slot_bytes is not None:
             resolved_slot_bytes = int(max_slot_bytes)
         elif max_slot_mib is not None:

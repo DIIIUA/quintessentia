@@ -311,6 +311,9 @@ class BinaryHalvingQ1Linear(nn.Module):
         self.mirror_diff_calls: int = 0
         self._mirror_x_last: Optional[torch.Tensor] = None
         self._mirror_y_last: Optional[torch.Tensor] = None
+        self._mirror_anchor_signature: Optional[Tuple[Any, ...]] = None
+        self._mirror_operator_signature: Optional[Tuple[Any, ...]] = None
+        self.mirror_anchor_invalidations: int = 0
         self._fast_k6: Any = None
 
         self.register_buffer("packed_lo", tensors["packed_lo"])
@@ -348,10 +351,47 @@ class BinaryHalvingQ1Linear(nn.Module):
         # Always .clone() the single row so we never pin an entire [M, K]/[M, N] prefill buffer in VRAM.
         self._mirror_x_last = x_anchor.detach().reshape(-1, self.in_features)[-1].to(device=dev, dtype=torch.bfloat16).clone()
         self._mirror_y_last = y_anchor.detach().reshape(-1, self.out_features)[-1].to(device=dev, dtype=torch.bfloat16).clone()
+        self._mirror_anchor_signature = self._effective_operator_signature()
 
     def clear_mirror_anchor(self) -> None:
         self._mirror_x_last = None
         self._mirror_y_last = None
+        self._mirror_anchor_signature = None
+
+    def _effective_operator_signature(self) -> Tuple[Any, ...]:
+        """Version the actual operator, including precision and tensor storage.
+
+        Inference tensors have no PyTorch mutation counter. Their storage is
+        immutable by contract; callers mutating it must clear the anchor.
+        """
+        signature: List[Any] = [
+            min(self.root_bits, max(1, int(self.active_cubes))),
+            self.root_bits, self.group_size, self.use_fwht, self.law,
+            self.mirror_diff_tol, self.branch_stop_tol,
+        ]
+        for value in (self.packed_lo, self.qscale, self.qzero,
+                      self.row_scale, self.col_scale, self.bias):
+            if value is None:
+                signature.append(None)
+                continue
+            try:
+                version = value._version
+            except RuntimeError:  # torch.inference_mode tensors
+                version = None
+            signature.append((id(value), value.data_ptr(), version,
+                              tuple(value.shape), value.dtype, value.device))
+        return tuple(signature)
+
+    def _validate_mirror_operator(self) -> None:
+        signature = self._effective_operator_signature()
+        if self._mirror_operator_signature != signature:
+            # The cached launch also contains raw weight/bias pointers.
+            self._fast_k6 = None
+            self._mirror_operator_signature = signature
+        if (self._mirror_x_last is not None
+                and self._mirror_anchor_signature != signature):
+            self.clear_mirror_anchor()
+            self.mirror_anchor_invalidations += 1
 
     def weight_bytes(self, cubes: Optional[int] = None) -> int:
         p = self.active_cubes if cubes is None else int(cubes)
@@ -568,6 +608,8 @@ class BinaryHalvingQ1Linear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         self.calls += 1
+        if self.mirror_diff_tol is not None:
+            self._validate_mirror_operator()
         p_use = max(1, min(self.root_bits, int(self.active_cubes)))
         flat = x.reshape(-1, self.in_features)
         if self.record_geometry or self.branch_stop_tol is not None:
@@ -623,8 +665,7 @@ class BinaryHalvingQ1Linear(nn.Module):
                             raise RuntimeError(f"cuLaunchKernel(pure_mirror_diff_q1_gemv_r2_f32) failed: {rc}")
                         self.mirror_diff_calls += 1
                         if xl is None:
-                            self._mirror_x_last = f_in[0].detach().clone()
-                            self._mirror_y_last = y[0].detach().clone()
+                            self.seed_mirror_anchor(f_in[0], y[0])
                         return y.view(*x.shape[:-1], self.out_features)
                     global _DIFF_Q1_GEMV_FN
                     if _DIFF_Q1_GEMV_FN is None:
@@ -647,15 +688,13 @@ class BinaryHalvingQ1Linear(nn.Module):
                     )
                     self.mirror_diff_calls += 1
                     if self._mirror_x_last is None:
-                        self._mirror_x_last = flat[0].detach().clone()
-                        self._mirror_y_last = y[0].detach().clone()
+                        self.seed_mirror_anchor(flat[0], y[0])
                     return y.view(*x.shape[:-1], self.out_features)
                 y = self._forward_cuda_fast(flat, p_use)
                 if flat.shape[0] > 0:
                     # CRITICAL: .clone() copies ONLY the 1-row anchor (~8-24 KiB) instead of
                     # pinning the entire [M, K]/[M, N] prefill activation tensor (~2+ GiB across 248 projections)!
-                    self._mirror_x_last = flat[-1].detach().clone()
-                    self._mirror_y_last = y[-1].detach().clone()
+                    self.seed_mirror_anchor(flat[-1], y[-1])
                 return y.view(*x.shape[:-1], self.out_features)
             y = self._forward_cuda_fast(flat, p_use)
             return y.view(*x.shape[:-1], self.out_features)
@@ -2066,8 +2105,14 @@ class LazyMoEBinaryHalvingCache:
             if self.cache_on_gpu:
                 store_gu, store_dn = gu_t, dn_t
             else:
-                store_gu = {k: pooled_cpu(v) for k, v in gu_t.items()}
-                store_dn = {k: pooled_cpu(v) for k, v in dn_t.items()}
+                try:
+                    store_gu = {k: pooled_cpu(v) for k, v in gu_t.items()}
+                    store_dn = {k: pooled_cpu(v) for k, v in dn_t.items()}
+                except PoolExhausted:
+                    # CPU primary residency is optional too. The caller still
+                    # owns the original expert and must be allowed to compute.
+                    self.host_admission_failures += 1
+                    return
             self._lru[key] = (store_gu, store_dn, entry_bytes)
             self._cached_bytes += entry_bytes
         elif self.host_cache_bytes > 0:
@@ -2756,6 +2801,7 @@ class AirLLMLazyBinaryHalvingRunner:
         self._m0_rssf_last: Optional[Dict[str, Any]] = None
         self._trunk_q1_modules: List[BinaryHalvingQ1Linear] = []
         self._trunk_mirror_anchors: Dict[Tuple[int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._trunk_anchor_operators: Dict[Tuple[int, str], Tuple[Any, ...]] = {}
         self._retired_trunk_diff_calls: int = 0
         self._relay = None
         self._relay_pool = None
@@ -3090,8 +3136,15 @@ class AirLLMLazyBinaryHalvingRunner:
         if not self.mirror_v4_trunk:
             return
         anc = self._trunk_mirror_anchors.get((layer_idx, sub_name))
-        if anc is not None:
+        previous_operator = self._trunk_anchor_operators.get((layer_idx, sub_name))
+        if anc is not None and previous_operator == q1_mod._effective_operator_signature():
             q1_mod.seed_mirror_anchor(anc[0], anc[1])
+        elif anc is not None:
+            # Recarving/reloading is a new numerical operator until proven
+            # otherwise. Do not relabel the old output as its own anchor.
+            self._trunk_mirror_anchors.pop((layer_idx, sub_name), None)
+            self._trunk_anchor_operators.pop((layer_idx, sub_name), None)
+            q1_mod.clear_mirror_anchor()
 
     def _save_and_retire_submodule(self, module: nn.Module, layer_idx: int, sub_name: str, shell: nn.Module) -> None:
         try:
@@ -3105,6 +3158,7 @@ class AirLLMLazyBinaryHalvingRunner:
                     old_mod._mirror_x_last.detach(),
                     old_mod._mirror_y_last.detach(),
                 )
+                self._trunk_anchor_operators[(layer_idx, sub_name)] = old_mod._effective_operator_signature()
         _set_submodule(module, sub_name, shell)
 
     @torch.no_grad()
@@ -3809,6 +3863,7 @@ class AirLLMLazyBinaryHalvingRunner:
                 },
             } if self.mirror_v4_trunk else None,
             "moe_cache": self.moe_cache.stats() if self.moe_cache is not None else None,
+            "expert_operator_contract": getattr(self, "expert_operator_contract", "unspecified"),
             "relay": None if self._relay is None else {
                 **self._relay.stats(), "handoffs": self.relay_handoffs,
                 "disk_prepares": self.relay_disk_prepares,
@@ -3824,6 +3879,9 @@ class AirLLMLazyBinaryHalvingRunner:
         for mod in self._trunk_q1_modules:
             mod.clear_mirror_anchor()
         self._trunk_mirror_anchors.clear()
+        self._trunk_anchor_operators.clear()
+        if self.moe_cache is not None:
+            self.moe_cache._mirror_anchors.clear()
         clear_q1_prefill_scratch()
 
     def close(self) -> None:
@@ -4072,8 +4130,10 @@ def attach_q1_cubes_to_engine(
     src = getattr(wm, "model_source", None) if wm is not None else None
     moe_cache: Optional[LazyMoEBinaryHalvingCache] = None
     moe_paths: Dict[int, str] = {}
+    expert_operator_contract = "not_routed"
 
     if src is not None and getattr(src, "_expert_loader", None) is not None:
+        expert_operator_contract = "source_native_cache_invariant"
         base_loader = src._expert_loader
         if hasattr(base_loader, "base"):
             base_loader = base_loader.base
@@ -4103,7 +4163,19 @@ def attach_q1_cubes_to_engine(
                     compatible_layers.append(int(l_idx))
                     num_experts_max = max(num_experts_max, int(n_e))
 
+        # A source-BF16 cold path and a calibrated Q1 hot path are different
+        # operators. Cache warmth must not silently choose model precision.
+        # The source adapter already provides bounded raw-format L1/L2 and
+        # predictive reads, so retain it for any non-lossy mixed-cache overlay.
+        preserve_source_experts = bool(
+            compatible_layers and imprint_puzzle
+            and not (expert_rest_tol is not None and float(expert_rest_tol) > 0.0)
+        )
+        if preserve_source_experts:
+            compatible_layers = []
+            expert_operator_contract = "source_native_cache_invariant"
         if compatible_layers and num_experts_max > 0:
+            expert_operator_contract = "q1_mixed_explicit_lossy" if imprint_puzzle else "fixed_q1_experts"
             # Free the original BF16/uint8 expert arena so VRAM belongs solely to our compact Q1 expert cache
             if getattr(base_loader, "arena", None) is not None:
                 base_loader.arena = None
@@ -4197,8 +4269,10 @@ def attach_q1_cubes_to_engine(
             if e_b > 0 and tot_e > 0:
                 n_sl = min(tot_e, int(moe_gpu_cache_bytes) // e_b)
                 if n_sl >= 4:
-                    base_loader.num_slots = n_sl
-                    base_loader.arena = torch.empty((n_sl, n_p, i_d, h_d), dtype=base_loader.dtype, device=device)
+                    from quintessentia_cli.slot_arena import allocate_slot_arena
+                    base_loader.arena = allocate_slot_arena(
+                        (n_sl, n_p, i_d, h_d), dtype=base_loader.dtype, device=device)
+                    base_loader.num_slots = int(base_loader.arena.shape[0]) if base_loader.arena is not None else 0
         elif (
             device.type == "cuda"
             and moe_gpu_cache_bytes > 0
@@ -4250,6 +4324,7 @@ def attach_q1_cubes_to_engine(
         mirror_v4_trunk=bool(mirror_v4_trunk),
         layer_tensor_keys=_layer_tensor_keys,
     ).install()
+    runner.expert_operator_contract = expert_operator_contract
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return runner

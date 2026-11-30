@@ -66,6 +66,9 @@ import torch
 import torch.nn.functional as F
 
 from src.observation_field import ObservationField
+from src.mirror_contacts import (
+    CenteredMirrorStep, RoleFrame, centered_mirror_step, directed_contact,
+)
 
 from src.pure_mirror_agents_nvrtc import (
     launch_pure_mirror_diff_q1_gemv,
@@ -90,26 +93,23 @@ from src.rssf_dynamic_operators import (
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class MirrorBalanceResult:
-    """Result of the retained Gemini numerical L4 adapter.
+    """Center-relative shadow result; the historical adapter is explicitly named.
 
-    Its thresholds and center construction are implementation choices, not a
-    proof of the author's universal formula. Physical controllers archive raw
-    observations independently of these legacy phase labels:
-      - UNKNOWN : any wing role or center has zero norm (unclosed time step)
-      - SPLIT   : tau_core <= 0 or tau_wing <= 0 (phase break / leaf branching)
-      - EQUAL   : tau_core > 0 and tau_wing >= 0.5 and delta_res < 0.5 (stable rest)
-      - TENSION : otherwise (live non-equilibrium -> targeted step along scar r)
+    ``center_evidence`` retains the participants, signed geometry and temporal
+    scars. Scalar fields are compatibility summaries, not actuation commands.
+    The experimental L4 interpretation is not a proof of the universal formula.
     """
 
     state: str                        # "UNKNOWN" | "EQUAL" | "TENSION" | "SPLIT"
-    strategy: Tuple[float, ...]       # Projection or weighted numerical construction, selected by strategy_mode.
-    tau_core: float                   # min(Tie(P1, S_t), Tie(S_t, P2)) in [0, 1]
-    tau_wing: float                   # Tie(S_left, S_right) in [0, 1]
-    d_core: float                     # D_core = delta(P1->S_t)+delta(S_t->P2)+delta(P2->S_t)+delta(S_t->P1)
-    delta_res: float                  # Non-commutative cross-wing residual (past -> future)
-    action_energy: float              # Variational functional E_t(Sigma_t)
+    strategy: Tuple[float, ...]       # Supplied current center; never synthesized in the new path.
+    tau_core: float                   # Signed inner contact summary [-1,1].
+    tau_wing: float                   # Signed outer contact summary [-1,1].
+    d_core: float                     # Sum of center-relative residual ratios.
+    delta_res: float                  # Maximum center-relative residual ratio.
+    action_energy: float              # Compatibility scalar, not a variational theorem.
     scar_alpha: float                 # Directed contact alpha_{P1 -> P2}
     scar_residual: Tuple[float, ...]  # Exact reversible scar r_{P1->P2} = P2 - alpha * P1
+    center_evidence: Optional[CenteredMirrorStep] = None
 
     @property
     def d_wings(self) -> float:
@@ -148,7 +148,7 @@ def _mirror_tie(a: Sequence[float], b: Sequence[float], eps: float = 1e-12) -> f
     return val if val > 0.0 else 0.0
 
 
-def eval_mirror_equality_step(
+def eval_legacy_mirror_equality_step(
     outcome_prev: Sequence[float],
     obs_prev: Sequence[float],
     obs_next: Sequence[float],
@@ -160,7 +160,10 @@ def eval_mirror_equality_step(
     equal_tol: Optional[float] = None,   # deprecated compatibility arg (canonical threshold is always 0.5)
     split_tol: Optional[float] = None,   # deprecated compatibility arg (canonical SPLIT is tau <= 0.0)
 ) -> MirrorBalanceResult:
-    """Evaluate canonical 2-contour bracketless Mirror Equality from the center (L4).
+    """Historical Gemini adapter, retained ONLY for explicit regression/ablation.
+
+    This synthesizes centers from roles and clamps reversed relations. It is
+    not the center-relative transition proposed on 2026-11-30.
 
     Ordered non-commutative 4-wing tuple:
         P = (P0, P1, P2, P3) = (Outcome_(t-1), ObservedBehavior_(t-1), ObservedBehavior_(t+1), Outcome_(t+1))
@@ -291,6 +294,54 @@ def eval_mirror_equality_step(
         action_energy=action_energy,
         scar_alpha=scar_alpha,
         scar_residual=scar_res,
+    )
+
+
+def eval_mirror_equality_step(
+    outcome_prev: Sequence[float],
+    obs_prev: Sequence[float],
+    obs_next: Sequence[float],
+    outcome_next: Sequence[float],
+    *,
+    strategy: Optional[Sequence[float]] = None,
+    expected_roles: Optional[Sequence[Optional[Sequence[float]]]] = None,
+    expected_center: Optional[Sequence[float]] = None,
+    strategy_mode: str = "center",
+    eps: float = 1e-12,
+    equal_tol: Optional[float] = None,
+    split_tol: Optional[float] = None,
+    split_reason: Optional[str] = None,
+) -> MirrorBalanceResult:
+    """Read typed roles relative to the supplied, already existing Strategy.
+
+    Missing center => UNKNOWN; it is never manufactured by averaging wings or
+    projecting one role. The proposed temporal reconstruction is recorded in
+    ``center_evidence``. The returned strategy remains the model's center.
+    Legacy synthesis requires an explicit call to the legacy adapter.
+    """
+    if strategy_mode != "center":
+        raise ValueError("Strategy already exists; use strategy_mode='center'")
+    if equal_tol is not None or split_tol is not None:
+        raise ValueError("Phase-fitting tolerances are not part of the centered transition")
+    actual = RoleFrame((tuple(outcome_prev), tuple(obs_prev), tuple(obs_next), tuple(outcome_next)))
+    expected = None if expected_roles is None else RoleFrame(tuple(expected_roles))
+    step = centered_mirror_step(strategy, actual, expected=expected,
+                                expected_center=expected_center, roundoff=eps,
+                                split_reason=split_reason)
+    scar = directed_contact(obs_prev, obs_next)
+    ratios = tuple(
+        c.residual_norm / max(math.hypot(*c.target), eps)
+        for c in step.readings if c is not None
+    )
+    signed = tuple(c.signed_tie if c is not None and c.signed_tie is not None else 0.0
+                   for c in step.readings)
+    center = step.center if step.center is not None else tuple(0.0 for _ in obs_prev)
+    return MirrorBalanceResult(
+        state=step.state, strategy=center,
+        tau_core=min(signed[1], signed[2]), tau_wing=min(signed[0], signed[3]),
+        d_core=sum(ratios), delta_res=max(ratios, default=0.0),
+        action_energy=max(ratios, default=0.0),
+        scar_alpha=scar.alpha, scar_residual=scar.residual, center_evidence=step,
     )
 
 
@@ -1965,7 +2016,10 @@ class MirrorIsolatedMoEOverlayV4:
         # M5 Layer-local MoE execution state ONLY
         self.entry_cone_layers: int = 4 if int(cache.num_layers) >= 8 else 0
         self.mirror_carve_tol: float = 0.05
-        self.mirror_diff_tol: float = 0.02
+        # A BF16 calibration result is not an anchor from the Q1 operator.
+        # Keep inherited approximate anchors only in the explicitly lossy mode.
+        self.reuse_numerical_anchors: bool = self.rest_tol > 0.0
+        self.mirror_diff_tol: float = 0.02 if self.reuse_numerical_anchors else 0.0
         self._access_tick: int = 0
         self._expert_last_tick: Dict[Tuple[int, int], int] = {}
         self._expert_hits: Dict[Tuple[int, int], int] = defaultdict(int)
@@ -2441,12 +2495,12 @@ class MirrorIsolatedMoEOverlayV4:
         self._crystal_scars[key] = {"k_opt": max(kg, kd), "gu_scar": gu_scar, "dn_scar": dn_scar}
         with self._cache_lock:
             stored = self._store_crystal(key, gu_t, dn_t, entry_b, int(layer_idx), protected_eids)
-            if stored and key in c._lru:
+            if stored and key in c._lru and self.reuse_numerical_anchors:
                 c._mirror_anchors[key] = (
-                    x_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                    gu_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                    act_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                    dn_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
+                    x_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).clone(),
+                    gu_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).clone(),
+                    act_probe[-1].detach().to(device=self.device, dtype=torch.bfloat16).clone(),
+                    dn_exact[-1].detach().to(device=self.device, dtype=torch.bfloat16).clone(),
                 )
 
     def _bg_crystal_worker(
@@ -2488,12 +2542,11 @@ class MirrorIsolatedMoEOverlayV4:
                     use_fwht=c.use_fwht, sinkhorn_iters=c.sinkhorn_iters,
                 )
                 entry_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
-                anc = (
-                    x_p.detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                    gu_ex.detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                    act_p.detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                    dn_ex.detach().to(device=self.device, dtype=torch.bfloat16).contiguous(),
-                )
+                anc = tuple(
+                    value.detach().reshape(-1, value.shape[-1])[-1]
+                    .to(device=self.device, dtype=torch.bfloat16).clone()
+                    for value in (x_p, gu_ex, act_p, dn_ex)
+                ) if self.reuse_numerical_anchors else None
                 ready_ev = torch.cuda.Event(enable_timing=False)
                 ready_ev.record(cs)
                 return (key, gu_t, dn_t, entry_b, gu_scar, dn_scar, anc, ready_ev)
@@ -2541,7 +2594,7 @@ class MirrorIsolatedMoEOverlayV4:
             c.total_cubes_carved += kg + kd
             self._crystal_scars[key] = {"k_opt": max(kg, kd), "gu_scar": gu_scar, "dn_scar": dn_scar}
             stored = self._store_crystal(key, gu_t, dn_t, entry_b, int(protected_layer), protected_eids)
-            if stored and key in c._lru:
+            if stored and key in c._lru and anc is not None and self.reuse_numerical_anchors:
                 c._mirror_anchors[key] = anc
 
     def _submit_bg_crystal(
@@ -3268,7 +3321,7 @@ class MirrorIsolatedMoEOverlayV4:
                             self.shed_scars_restored += 1
             stored_k = max(int(gu_t["packed_lo"].shape[0]), int(dn_t["packed_lo"].shape[0]))
             p_use = stored_k  # All stored, probe-calibrated planes; no importance-to-precision guess.
-            anc = c._mirror_anchors.get(key)
+            anc = c._mirror_anchors.get(key) if self.reuse_numerical_anchors else None
             ready_hot.append((e_int, k_pos, rw, gu_t, dn_t, p_use, anc))
 
         batched_ok = False
@@ -3580,6 +3633,9 @@ class MirrorIsolatedMoEOverlayV4:
                 "shed_scars_restored": self.shed_scars_restored,
                 "diff_q1_calls": self.diff_q1_calls,
                 "diff_q1_anchored_calls": self.diff_q1_anchored_calls,
+                "numerical_anchor_reuse": self.reuse_numerical_anchors,
+                "mirror_diff_tol": self.mirror_diff_tol,
+                "precision_scope": "all stored Q1 planes; cold source and Q1 quantization compared separately",
                 "anchors_resident": len(c._mirror_anchors),
                 "line_cuda_launches": self.line_cuda_launches,
                 "decode_norm_syncs_performed": self.decode_norm_syncs_performed,

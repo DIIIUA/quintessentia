@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from src.dense_cudagraph_runner import StaticHybridKVCache
 from src.fds_generation_monitor import FDSLoopAndEndMonitor, RSSFGenerationMonitor
-from src.mirror_scales_v4 import MirrorAcceleratorRouter, eval_mirror_equality_step
+from src.mirror_scales_v4 import MirrorAcceleratorRouter, eval_legacy_mirror_equality_step
 from src.prefill_layer_verifier import (
     compute_plane_remainder_split_signal,
     compute_weighted_moe_split_signal,
@@ -27,7 +27,9 @@ from src.quintessentia_lattice_geometry import (
 from src.quintessentia_q1_cube_nvrtc import set_dp4a_m1_graph_active
 
 
-def test_canonical_projection_strategy_and_router_fix() -> None:
+def test_historical_projection_adapter_and_router_fix() -> None:
+    # Preserve the historical ablation, not a contract for the new center path.
+    eval_mirror_equality_step = eval_legacy_mirror_equality_step
     p0, p1, p2, p3 = (0.9, 0.2, 0.1), (0.3, 0.8, 0.4), (0.4, 0.7, 0.9), (0.1, 0.2, 0.95)
     res = eval_mirror_equality_step(p0, p1, p2, p3)
     # Stone Law projection: Strategy_t == scar_alpha * ObservedBehavior_(t-1)

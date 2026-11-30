@@ -585,7 +585,7 @@ class ImprintPuzzleMoEOverlay:
         min_shed_k: int = 2,
         core_keep_frac: float = 0.18,
         core_min_k: int = 4,
-        rest_tol: float = 0.24,
+        rest_tol: float = 0.0,
         rest_min: int = 3,
         prefill_coalesce_chunk: int = 8,
         auto_vram_adapt: bool = False,

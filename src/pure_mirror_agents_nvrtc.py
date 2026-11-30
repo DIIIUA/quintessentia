@@ -1,4 +1,9 @@
-"""Irreducible Mirror Equality 4x4 + D15 Logic<->Strategy CUDA Kernels (`src/pure_mirror_agents_nvrtc.py`).
+"""Legacy V3 agent kernels, differential affine kernels and a center shadow.
+
+The retained V3 4x4 adapter below DOES average roles and clamp signed ties.
+It remains an explicit historical baseline, not the new center-relative engine.
+The separate ``centered_mirror_shadow_f32`` never writes to model/agent state.
+The historical design description follows; it is not behavioral verification.
 
 Version 3 of Quintessentia's decentralized agent-connection engine built STRICTLY and
 EXCLUSIVELY from the irreducible Mirror Equality law and its full application topology
@@ -9,7 +14,7 @@ EXCLUSIVELY from the irreducible Mirror Equality law and its full application to
     = ObservedBehavior_(t+1) + Outcome_(t+1)
 
 ZERO UNI constants (no Phi/Sigma/Omega/Psi/Lambda/Delta), ZERO Louvain/modularity,
-ZERO 2D grids, ZERO sphere radii, ZERO reduction of the 4 surfaces into a single averaged vector.
+ZERO 2D grids, ZERO sphere radii. Role averages in this legacy adapter are a known limitation.
 
 Every active agent-minimum `a = (layer, eid)` stands at the center in `Strategy_t(a)` and
 preserves ALL 6 irreducible typed 32D state roles in VRAM (`[L, E, 6, 32]`, 1 CUDA warp = 32 lanes):
@@ -116,7 +121,7 @@ struct MirrorCubeResult {
  *      `M[i][j] = <P_i, P_j> / (||P_i||^2 + eps)` and residuals `||P_j - M[i][j] * P_i||_2`, with
  *      Reverse `FuturePressure` (2,3 -> 0,1 reweighting past relevance WITHOUT overwriting past P0, P1).
  */
-__device__ __forceinline__ MirrorCubeResult eval_4x4_mirror_cube(
+__device__ __forceinline__ MirrorCubeResult eval_legacy_4x4_mirror_cube(
     float p0, float p1, float s_cur, float p2, float p3
 ) {
     float P[4];
@@ -175,13 +180,13 @@ __device__ __forceinline__ MirrorCubeResult eval_4x4_mirror_cube(
     }
 
     /* Reverse 8-half (F14 FuturePressure: right surfaces 2,3 reweight past 0,1 WITHOUT overwriting!) */
-    float fp0 = fmaxf(0.0f, M[3][0]) + fmaxf(0.0f, M[2][0]); /* same-role 3->0 + diag 2->0 */
-    float fp1 = fmaxf(0.0f, M[2][1]) + fmaxf(0.0f, M[3][1]); /* same-role 2->1 + diag 3->1 */
+    float fp0 = fmaxf(0.0f, M[3][0]) + fmaxf(0.0f, M[2][0]); /* same-role 3->0 + cross 2->0 */
+    float fp1 = fmaxf(0.0f, M[2][1]) + fmaxf(0.0f, M[3][1]); /* same-role 2->1 + cross 3->1 */
     float w0 = (n2[0] > 1e-10f) ? (1.0f + fabsf(M[1][0]) + fp0) : 0.0f;
     float w1 = (n2[1] > 1e-10f) ? (1.0f + fabsf(M[0][1]) + fp1) : 0.0f;
     float wL = w0 + w1;
 
-    /* Forward 8-half (past 0,1 support right surfaces 2,3 via same-role 0->3, 1->2 + diags 0->2, 1->3) */
+    /* Forward 8-half (past 0,1 support right surfaces 2,3 via same-role 0->3, 1->2 + cross contacts 0->2, 1->3) */
     float fw2 = fmaxf(0.0f, M[1][2]) + fmaxf(0.0f, M[0][2]);
     float fw3 = fmaxf(0.0f, M[0][3]) + fmaxf(0.0f, M[1][3]);
     float w2 = (n2[2] > 1e-10f) ? (1.0f + fabsf(M[3][2]) + fw2) : 0.0f;
@@ -367,7 +372,7 @@ extern "C" __global__ void pure_mirror_cube_bind_f32(
                     lg = p3 - p2; /* Observed transition Obs -> Outcome */
                 }
             } else {
-                MirrorCubeResult mc = eval_4x4_mirror_cube(p0, p1, s_cur, p2, p3);
+                MirrorCubeResult mc = eval_legacy_4x4_mirror_cube(p0, p1, s_cur, p2, p3);
                 s_cur = mc.s_closed;
                 if (is_commit != 0 && u_post != nullptr) {
                     float obs_logic = up - ui;
@@ -405,12 +410,12 @@ extern "C" __global__ void pure_mirror_cube_bind_f32(
                 int peid = sm_eid[q];
                 if (peid < 0 || peid == eid) continue;
 
-                MirrorCubeResult pq = eval_4x4_mirror_cube(
+                MirrorCubeResult pq = eval_legacy_4x4_mirror_cube(
                     p0_self, p1_self, s_cur, sm_P1[q][lane], sm_P0[q][lane]
                 );
                 float tie_eff = pq.tie;
                 if (pq.eq_status == 3) {
-                    MirrorCubeResult pq_rw = eval_4x4_mirror_cube(
+                    MirrorCubeResult pq_rw = eval_legacy_4x4_mirror_cube(
                         p3, p2, s_cur, sm_P1[q][lane], sm_P0[q][lane]
                     );
                     tie_eff = fmaxf(tie_eff, 0.5f * pq_rw.tie);
@@ -540,7 +545,7 @@ extern "C" __global__ void pure_mirror_cube_bind_f32(
                 ys_new = (y_ws > 1e-8f) ? (0.5f * (s_init + y_cs)) : s_init;
                 ylg_new = (is_commit != 0 && u_post != nullptr) ? (up - ui) : y_cl;
             } else {
-                MirrorCubeResult ym = eval_4x4_mirror_cube(yp0, yp1, ys_cur, yp2, yp3);
+                MirrorCubeResult ym = eval_legacy_4x4_mirror_cube(yp0, yp1, ys_cur, yp2, yp3);
                 ys_new = (y_ws > 1e-8f) ? (0.5f * (ym.s_closed + y_cs)) : ym.s_closed;
                 if (is_commit != 0 && u_post != nullptr) {
                     ylg_new = 0.5f * (ylg + (up - ui));
@@ -662,13 +667,13 @@ extern "C" __global__ void pure_mirror_eval_bridges_f32(
         int pe = partner_eids[pbase + s];
         if (pe >= 0 && pe < E && pe != eid) {
             long long bp = (long long)pe * 192;
-            MirrorCubeResult ep_mc = eval_4x4_mirror_cube(
+            MirrorCubeResult ep_mc = eval_legacy_4x4_mirror_cube(
                 p0_e, p1_e, s_e,
                 roles_buf[bp + 1 * 32 + lane],
                 roles_buf[bp + 0 * 32 + lane]
             );
             /* Also allow bridge whose center S_e links to peer even if P0/P1 sits on the other side */
-            MirrorCubeResult ep_sc = eval_4x4_mirror_cube(
+            MirrorCubeResult ep_sc = eval_legacy_4x4_mirror_cube(
                 s_e, s_e, s_e,
                 roles_buf[bp + 1 * 32 + lane],
                 roles_buf[bp + 0 * 32 + lane]
@@ -695,8 +700,8 @@ extern "C" __global__ void pure_mirror_eval_bridges_f32(
             float b0 = roles_buf[bb + 0 * 32 + lane];
             float b1 = roles_buf[bb + 1 * 32 + lane];
             float bs = roles_buf[bb + 2 * 32 + lane];
-            MirrorCubeResult ab = eval_4x4_mirror_cube(a0, a1, as, b1, b0);
-            MirrorCubeResult ba_r = eval_4x4_mirror_cube(b0, b1, bs, a1, a0);
+            MirrorCubeResult ab = eval_legacy_4x4_mirror_cube(a0, a1, as, b1, b0);
+            MirrorCubeResult ba_r = eval_legacy_4x4_mirror_cube(b0, b1, bs, a1, a0);
             tot_pairs += 1;
             if (ab.tie <= 1e-7f && ba_r.tie <= 1e-7f) {
                 disjoint_pairs += 1;
@@ -876,7 +881,7 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
             float p1 = roles_cur[bm + 1 * 32 + lane];
             float sc = roles_cur[bm + 2 * 32 + lane];
             float lg = roles_cur[bm + 5 * 32 + lane];
-            MirrorCubeResult mc = eval_4x4_mirror_cube(p0, p1, sc, u_val, u_val + lg);
+            MirrorCubeResult mc = eval_legacy_4x4_mirror_cube(p0, p1, sc, u_val, u_val + lg);
             m_p0[n_live] = p0;
             m_p1[n_live] = p1;
             m_s[n_live] = mc.s_closed;
@@ -891,7 +896,7 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
     float min_tie_sum = 0.0f;
     for (int i = 0; i < n_live; ++i) {
         for (int j = i + 1; j < n_live; ++j) {
-            MirrorCubeResult ij = eval_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], m_p1[j], m_p0[j]);
+            MirrorCubeResult ij = eval_legacy_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], m_p1[j], m_p0[j]);
             if (ij.tie > 1e-7f) {
                 min_cnt += 1;
                 min_tie_sum += ij.tie;
@@ -915,8 +920,8 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
         float cl = roles_cur[bc + 5 * 32 + lane];
 
         /* Candidate's own 4x4 cube with the current right wing u_val (both past & center Strategy_t!) */
-        MirrorCubeResult c_u = eval_4x4_mirror_cube(c0, c1, cs, u_val, u_val + cl);
-        MirrorCubeResult c_us = eval_4x4_mirror_cube(cs, cs, cs, u_val, u_val + cl);
+        MirrorCubeResult c_u = eval_legacy_4x4_mirror_cube(c0, c1, cs, u_val, u_val + cl);
+        MirrorCubeResult c_us = eval_legacy_4x4_mirror_cube(cs, cs, cs, u_val, u_val + cl);
         float c_u_tie = fmaxf(c_u.tie, c_us.tie);
         float c_u_res = (c_us.tie > c_u.tie) ? c_us.rel_residual : c_u.rel_residual;
         int c_u_status = (c_us.tie > c_u.tie) ? c_us.eq_status : c_u.eq_status;
@@ -924,15 +929,15 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
         /* Only candidates with a living 4x4 Mirror contact to the current token `u_val` can spawn! */
         if (c_u_tie > 1e-7f) {
             for (int i = 0; i < n_live; ++i) {
-                MirrorCubeResult mc_fwd = eval_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], c1, c0);
-                MirrorCubeResult mc_rev = eval_4x4_mirror_cube(c0, c1, cs, m_p1[i], m_p0[i]);
+                MirrorCubeResult mc_fwd = eval_legacy_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], c1, c0);
+                MirrorCubeResult mc_rev = eval_legacy_4x4_mirror_cube(c0, c1, cs, m_p1[i], m_p0[i]);
                 float pair_tie = 0.5f * (mc_fwd.tie + mc_rev.tie);
                 float pair_res = fmaxf(mc_fwd.rel_residual, mc_rev.rel_residual);
                 int pair_status = (mc_fwd.eq_status == 2 || mc_rev.eq_status == 2) ? 2 : mc_fwd.eq_status;
 
                 /* Center Strategy_t + Logic_t bridge contact: a multi-topic bridge holds its
                  * living closure in Strategy_t (cs) even if its latest commit (c0, c1) was on the other branch! */
-                MirrorCubeResult mc_sc = eval_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], cs, cs + cl);
+                MirrorCubeResult mc_sc = eval_legacy_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], cs, cs + cl);
                 if (mc_sc.tie > pair_tie) {
                     pair_tie = mc_sc.tie;
                     pair_res = mc_sc.rel_residual;
@@ -969,7 +974,7 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
                     int ep = prev_eids[p];
                     if (ep >= 0 && ep < E && act_prev[ep] > 0) {
                         long long bp = (long long)ep * 192;
-                        MirrorCubeResult p_u = eval_4x4_mirror_cube(
+                        MirrorCubeResult p_u = eval_legacy_4x4_mirror_cube(
                             roles_prev[bp + 0 * 32 + lane],
                             roles_prev[bp + 1 * 32 + lane],
                             roles_prev[bp + 2 * 32 + lane],
@@ -1083,8 +1088,8 @@ extern "C" __global__ void pure_mirror_self_collapse_f32(
     float ui = u_in[lane];
     float up = u_post[lane];
 
-    MirrorCubeResult cu = eval_4x4_mirror_cube(p0, p1, sc, ui, up);
-    MirrorCubeResult cs = eval_4x4_mirror_cube(sc, sc, sc, ui, up);
+    MirrorCubeResult cu = eval_legacy_4x4_mirror_cube(p0, p1, sc, ui, up);
+    MirrorCubeResult cs = eval_legacy_4x4_mirror_cube(sc, sc, sc, ui, up);
     float u_tie = fmaxf(cu.tie, cs.tie);
     int u_stat = (cs.tie > cu.tie) ? cs.eq_status : cu.eq_status;
 
@@ -1099,7 +1104,7 @@ extern "C" __global__ void pure_mirror_self_collapse_f32(
             int ae = active_eids[i];
             if (ae >= 0 && ae < E && ae != eid) {
                 long long ba = (long long)ae * 192;
-                MirrorCubeResult am = eval_4x4_mirror_cube(
+                MirrorCubeResult am = eval_legacy_4x4_mirror_cube(
                     p0, p1, sc,
                     roles_buf[ba + 1 * 32 + lane],
                     roles_buf[ba + 0 * 32 + lane]
@@ -1466,8 +1471,8 @@ extern "C" __global__ void pure_mirror_diff_q1_gemv_f32(
         __syncthreads();
 
         /* Zero-Plane EQUAL Short-Circuit: fresh scar already inside EQUAL basin -> 0 B GDDR6 weights read! */
-        float zero_cut = (mirror_tol > 0.0f) ? fmaxf(1e-4f, 0.25f * mirror_tol) : 1e-4f;
-        if (has_anchor && scar_ratio < zero_cut) {
+        float zero_cut = fmaxf(1e-4f, 0.25f * mirror_tol);
+        if (has_anchor && mirror_tol > 0.0f && scar_ratio < zero_cut) {
             if (lane == 0 && valid_row) {
                 float y_val = alpha * pm_bf16_to_f32(y_last_bf16[row]);
                 if (bias_bf16 != nullptr) {
@@ -1729,8 +1734,8 @@ extern "C" __global__ void pure_mirror_diff_q1_gemv_r2_f32(
         }
         __syncthreads();
 
-        float zero_cut = (mirror_tol > 0.0f) ? fmaxf(1e-4f, 0.25f * mirror_tol) : 1e-4f;
-        if (has_anchor && scar_ratio < zero_cut) {
+        float zero_cut = fmaxf(1e-4f, 0.25f * mirror_tol);
+        if (has_anchor && mirror_tol > 0.0f && scar_ratio < zero_cut) {
             if (lane == 0) {
                 if (valid0) {
                     float yv = alpha * pm_bf16_to_f32(y_last_bf16[row0]);
@@ -2000,8 +2005,8 @@ extern "C" __global__ void pure_mirror_diff_q1_moe_batch_f32(
                 has_anchor = false;
             }
             __syncthreads();
-            float zero_cut = (mirror_tol > 0.0f) ? fmaxf(1e-4f, 0.25f * mirror_tol) : 1e-4f;
-            if (has_anchor && scar_ratio < zero_cut) {
+            float zero_cut = fmaxf(1e-4f, 0.25f * mirror_tol);
+            if (has_anchor && mirror_tol > 0.0f && scar_ratio < zero_cut) {
                 if (lane == 0 && valid_row) {
                     float y_val = alpha * pm_bf16_to_f32(y_last_bf16[row]);
                     long long idx = (long long)e * N + row;
@@ -2099,8 +2104,8 @@ extern "C" __global__ void pure_mirror_diff_q1_moe_batch_f32(
         }
         __syncthreads();
 
-        float zero_cut = (mirror_tol > 0.0f) ? fmaxf(1e-4f, 0.25f * mirror_tol) : 1e-4f;
-        if (has_anchor && scar_ratio < zero_cut) {
+        float zero_cut = fmaxf(1e-4f, 0.25f * mirror_tol);
+        if (has_anchor && mirror_tol > 0.0f && scar_ratio < zero_cut) {
             if (lane == 0 && valid_row) {
                 float y_val = alpha * pm_bf16_to_f32(y_last_bf16[row]);
                 long long idx = (long long)e * N + row;
@@ -2463,6 +2468,12 @@ extern "C" __global__ void pure_mirror_sinkhorn_col_finish(
 }
 """
 
+from src.mirror_center_shadow import CENTERED_MIRROR_CUDA_SOURCE
+
+# Separate shadow buffers: the center-relative experiment must not silently
+# replace learned model outputs or the legacy V3 agent state machine.
+_PURE_MIRROR_CUDA_SOURCE += CENTERED_MIRROR_CUDA_SOURCE
+
 _PM_LOCK = threading.Lock()
 _PM_MODULE_CACHE: Dict[Tuple[int, int], Tuple[Any, Dict[bytes, ctypes.c_void_p]]] = {}
 _PM_FN_PTR_CACHE: Dict[int, Dict[bytes, int]] = {}
@@ -2479,6 +2490,7 @@ def _get_fast_ext() -> Optional[Any]:
     return _FAST_EXT_MOD
 
 _PM_KERNELS = (
+    b"centered_mirror_shadow_f32",
     b"pure_mirror_cube_bind_f32",
     b"pure_mirror_eval_bridges_f32",
     b"pure_mirror_line_step_f32",
@@ -2582,7 +2594,7 @@ def _get_pm_fn_ptrs(device: torch.device) -> Dict[bytes, int]:
 def _eval_4x4_mirror_cube_full_cpu(
     p0: torch.Tensor, p1: torch.Tensor, s_cur: torch.Tensor, p2: torch.Tensor, p3: torch.Tensor
 ) -> Dict[str, Any]:
-    """Exact bit-faithful CPU PyTorch reference of bracketless `eval_4x4_mirror_cube` (with full diagnostics)."""
+    """CPU reference of the historical averaged adapter, not the new center step."""
     P = (p0, p1, p2, p3)
     n2 = [float((v * v).sum().item()) for v in P]
     M = [[0.0] * 4 for _ in range(4)]
@@ -2707,11 +2719,14 @@ def launch_pure_mirror_diff_q1_gemv(
     mirror_tol: float = 0.03,
     return_telemetry: bool = False,
 ) -> Any:
-    """Execute Kernel #6 (`pure_mirror_diff_q1_gemv_f32`) with exact CPU fallback.
+    """Execute Kernel #6 (`pure_mirror_diff_q1_gemv_f32`) with CPU reference.
 
     Decomposes `x_t = alpha * x_last + r_x`, inherits `alpha * y_last` at O(N), short-circuits
-    to 0 GDDR6 weight planes when `||r_x|| / ||x_t|| < 1e-4` (EQUAL), and otherwise evaluates
-    Q1 bit-planes ONLY on fresh scar `r_x` stopping early when total trajectory defect < `mirror_tol`.
+    to 0 weight planes for a small scar ONLY in the explicit approximate mode
+    (`mirror_tol > 0`). Full-depth mode never discards a nonzero residual.
+    The supplied anchor must belong to the same effective operator/depth. An
+    anchor from BF16 instead is a separate approximation, not exact Q1 reuse.
+    CUDA POPC10 still rounds activations; full depth is not a bitwise BF16 claim.
     """
     dev = x.device
     orig_shape = x.shape[:-1]
@@ -2869,10 +2884,12 @@ def launch_pure_mirror_diff_q1_gemv(
             dot_lx = float((xl_f * xm).sum().item())
             n2_x = float((xm * xm).sum().item())
             alpha = dot_lx / (n2_l + 1e-8)
-            scar_n2 = max(0.0, n2_x - alpha * dot_lx)
+            # Measure the vector itself: subtracting two near-equal energies
+            # can report zero while a small, high-gain residual is still live.
+            scar_n2 = float(((xm - alpha * xl_f) ** 2).sum().item())
             scar_ratio = math.sqrt(scar_n2 / (n2_x + 1e-8))
-            zero_cut = max(1e-4, 0.25 * mirror_tol) if mirror_tol > 0.0 else 1e-4
-            if scar_ratio < zero_cut:
+            zero_cut = max(1e-4, 0.25 * mirror_tol)
+            if mirror_tol > 0.0 and scar_ratio < zero_cut:
                 yv = alpha * yl_f
                 if bias is not None:
                     yv = yv + (1.0 - alpha) * bias.to(device=dev, dtype=torch.float32)

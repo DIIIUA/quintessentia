@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from .host_memory_pool import with_host_pool, close_engine_pool, engine_pool_stats, active_pool, optional_cache_bytes, pooled_cpu, PoolExhausted
+from .host_memory_pool import with_host_pool, close_engine_pool, engine_pool_stats, active_pool, optional_cache_bytes, pooled_cpu, PoolExhausted, cleanup_resources
 
 import copy
 import functools
@@ -5297,6 +5297,7 @@ class QuintessentiaUnifiedEngine:
             "spec_gate": gate.summary(),
         }
 
+    @torch.inference_mode()
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -5810,9 +5811,13 @@ class QuintessentiaUnifiedEngine:
                     pass
                 self.model_source = None
             gc.collect()
-            if torch.cuda.is_initialized():
-                torch.cuda.empty_cache()
-            close_engine_pool(self)
+            cleanup_resources([
+                ('CUDA allocator', lambda: torch.cuda.empty_cache() if torch.cuda.is_initialized() else None),
+                ('engine RAM pool', lambda: close_engine_pool(self)),
+            ])
+        except BaseException as exc:
+            cleanup_resources([('engine RAM pool', lambda: close_engine_pool(self))], primary=exc)
+            raise
         finally:
             if lock is not None:
                 lock.release()
@@ -5821,4 +5826,4 @@ class QuintessentiaUnifiedEngine:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
+        cleanup_resources([('engine context', self.close)], primary=exc_val)

@@ -2192,11 +2192,13 @@ class _HFExpertCacheAndLoader:
             num_slots = 0
 
         self.num_slots = num_slots
+        from .slot_arena import allocate_slot_arena
         self.arena = (
-            torch.empty((num_slots, self.n_proj, inter_dim, hidden_dim), dtype=dtype, device=self.device)
+            allocate_slot_arena((num_slots, self.n_proj, inter_dim, hidden_dim), dtype=dtype, device=self.device)
             if num_slots > 0
             else None
         )
+        self.num_slots = int(self.arena.shape[0]) if self.arena is not None else 0
         self._lru: "OrderedDict[tuple[int, int], int]" = OrderedDict()
 
     def stats(self) -> dict[str, Any]:
@@ -3070,6 +3072,7 @@ class _GGUFExpertCacheAndLoader:
                 "host_arena_mib": round(host_bytes / (1024 ** 2), 1),
                 "hits": self.hits,
                 "host_hits": self.host_hits,
+                "host_staging_fallbacks": int(getattr(self, 'host_staging_fallbacks', 0)),
                 "prefetch_hits": self.prefetch_hits,
                 "prefetch_submitted": self.prefetch_submitted,
                 "prefetch_ready_at_demand": self.prefetch_ready_at_demand,
@@ -3131,7 +3134,11 @@ class _GGUFExpertCacheAndLoader:
             layer_set.discard(int(key[1]))
         tbl = self._l1_slot_map_gpu.get(key[0])
         if tbl is not None and 0 <= key[1] < int(tbl.shape[0]):
-            tbl[key[1]] = int(slot)
+            import torch
+            # Tables can originate during an inference-mode load. Admission
+            # may happen in an HTTP/prefetch thread with its own Torch context.
+            with torch.inference_mode():
+                tbl[key[1]] = int(slot)
 
     def _insert_l2_single_u8(self, key: tuple[int, int], row_u8: Any) -> None:
         if self._host_arena is None:
@@ -3244,10 +3251,8 @@ class _GGUFExpertCacheAndLoader:
             sid, ev = self._pf_free_slots.pop()
             buf = self._pf_pool_bufs[sid]
         if ev is not None:
-            try:
-                ev.synchronize()
-            except Exception:
-                pass
+            # A failed fence is not permission to overwrite a DMA source.
+            ev.synchronize()
         return sid, buf
 
     def _release_pf_slot(self, sid: int, ev: Any = None) -> None:
@@ -4160,6 +4165,33 @@ class _GGUFExpertCacheAndLoader:
         self._prefill_l1_targets[layer_idx] = l1_set
         self._prefill_l2_targets[layer_idx] = l2_set
 
+    def _stage_l2_host_rows(self, layer_idx: int, exp_ids: list[int], tot: int):
+        """Keep DMA sources independent of immediately reusable L2 slots.
+
+        One reusable pinned batch is fenced before its next CPU overwrite.
+        If optional staging cannot fit, callers use synchronous H2D instead.
+        """
+        import torch
+        if not exp_ids:
+            return None
+        if self._h2d_event is not None:
+            self._h2d_event.synchronize()
+        count = len(exp_ids)
+        if self._h2d_pin is None or self._h2d_pin.shape[0] < count or self._h2d_pin.shape[1] < tot:
+            try:
+                staging = pooled_empty(
+                    (max(count, 8), max(tot, self.max_expert_bytes)), dtype=torch.uint8,
+                    pin_memory=self.device.type == 'cuda', pool_tag='io_staging')
+            except PoolExhausted:
+                self.host_staging_fallbacks = getattr(self, 'host_staging_fallbacks', 0) + 1
+                return None
+            self._h2d_pin = staging
+        if self._h2d_event is None and self.device.type == 'cuda':
+            self._h2d_event = torch.cuda.Event()
+        for i, eid in enumerate(exp_ids):
+            self._h2d_pin[i, :tot].copy_(self._host_arena[self._host_lru[(layer_idx, eid)], :tot])
+        return self._h2d_pin[:count, :tot]
+
     def load_batch(self, layer_idx: int, batch_ids: list[int], dev: Any, comp_dtype: Any, allow_evict: bool):
         import torch
 
@@ -4220,7 +4252,9 @@ class _GGUFExpertCacheAndLoader:
             )
             transient_u8: dict[int, Any] = {}
 
-            for eid in l2_eids:
+            l2_staging = self._stage_l2_host_rows(layer_idx, l2_eids, tot)
+            async_l2 = dev.type == 'cuda' and l2_staging is not None
+            for l2_i, eid in enumerate(l2_eids):
                 key = (layer_idx, eid)
                 if pf_l1 is not None:
                     admit = can_admit and eid in pf_l1 and (len(self._lru) < self.num_slots or self._should_admit_l1(key, protected, from_l2=True))
@@ -4228,14 +4262,18 @@ class _GGUFExpertCacheAndLoader:
                     admit = can_admit and self._should_admit_l1(key, protected, from_l2=True)
                 if admit:
                     h_slot = self._host_lru.pop(key)
-                    row_cpu = self._host_arena[h_slot, :tot]
+                    row_cpu = l2_staging[l2_i] if l2_staging is not None else self._host_arena[h_slot, :tot]
                     s_idx = self._admit_l1_slot(key, protected)
-                    self.arena[s_idx, :tot].copy_(row_cpu, non_blocking=(dev.type == "cuda"))
+                    self.arena[s_idx, :tot].copy_(row_cpu, non_blocking=async_l2)
                     self._host_free_slots.append(h_slot)
                 else:
                     h_slot = self._host_lru[key]
                     self._host_lru.move_to_end(key)
-                    transient_u8[eid] = self._host_arena[h_slot, :tot].to(device=dev, non_blocking=(dev.type == "cuda"))
+                    row_cpu = l2_staging[l2_i] if l2_staging is not None else self._host_arena[h_slot, :tot]
+                    transient_u8[eid] = (row_cpu.to(device=dev, non_blocking=async_l2)
+                                         if dev.type == 'cuda' else pooled_cpu(row_cpu, tag='io_staging'))
+            if l2_staging is not None and self._h2d_event is not None:
+                self._h2d_event.record(torch.cuda.current_stream(dev))
 
             if pf_cpu_map:
                 pf_sids: list[int] = []

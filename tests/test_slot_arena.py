@@ -6,6 +6,18 @@ import threading
 from quintessentia_cli.slot_arena import SlotArena
 
 
+def test_native_bf16_expert_rows_cross_blocks_without_changing_values():
+    shape = (5, 3, 4, 8)
+    row_bytes = 3*4*8*2
+    arena = SlotArena(shape, dtype=torch.bfloat16, device='cpu', block_bytes=2*row_bytes)
+    values = torch.arange(5*3*4*8).reshape(shape).to(torch.bfloat16)
+    arena.index_copy_(0, torch.arange(5), values)
+    ids = torch.tensor([4, 0, 2, 4])
+    assert torch.equal(arena.index_select(0, ids), values.index_select(0, ids))
+    assert [b.shape[0] for b in arena.blocks] == [2, 2, 1]
+    assert arena.numel()*arena.element_size() == 5*row_bytes
+
+
 def test_expert_rows_cross_blocks_without_changing_packed_bytes():
     arena = SlotArena((7,17),dtype=torch.uint8,device='cpu',block_bytes=34)
     assert [tuple(b.shape) for b in arena.blocks] == [(2,17),(2,17),(2,17),(1,17)]

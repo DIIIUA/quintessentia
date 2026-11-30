@@ -198,52 +198,41 @@ def plan_kv_cache(
                 "n_gpu": int(n_gpu_sel),
                 "n_off": int(n_off_sel),
                 "disable_prefetch": bool(dis_pf),
+                "actuates_placement": False,
             }
         except Exception:
             pass
         return bal
 
     if total_prealloc_need <= safe_kv_vram:
-        bal_all = _record_kv_bal(n_full, 0, 0, False)
-        if bal_all is None or bal_all.regime != "SCALE_BREAK":
-            # Use preallocated GPU layers whenever KV exceeds 64 MiB or 2048 tokens (prevents torch.cat 2x spikes);
-            # keep stock DynamicCache only for tiny prompts.
-            if toks >= 2048 or total_prealloc_need >= 64 * _MIB:
-                return True, 0, False
-            return False, 0, False
+        _record_kv_bal(n_full, 0, 0, False)
+        # Byte accounting already includes recurrent state, workspace, rounding
+        # and driver reserve. A fitted diagnostic cannot veto this placement.
+        if toks >= 2048 or total_prealloc_need >= 64 * _MIB:
+            return True, 0, False
+        return False, 0, False
 
     # Case 2: Partial or full layer-wise offloading to pinned Host RAM.
     if n_full == 1:
         _record_kv_bal(0, 1, int(per_layer_need * 1.06), True)
         return True, 1, True
 
-    # Try keeping as many layers in GDDR6 as physically fit alongside staging buffers AND stay out of SCALE_BREAK.
+    # Keep as many layers in GDDR6 as physically fit alongside staging buffers.
     # If only 1 layer needs offloading, 1 staging slot suffices (single-layer sync copy is ~4 ms).
     if (n_full - 1) * per_layer_need + per_layer_need <= int(safe_kv_vram * 0.95):
-        bal_1 = _record_kv_bal(n_full - 1, 1, per_layer_need, True)
-        if bal_1 is None or bal_1.regime != "SCALE_BREAK":
-            return True, 1, True
+        _record_kv_bal(n_full - 1, 1, per_layer_need, True)
+        return True, 1, True
 
     # For >=2 offloaded layers, prefer 2 staging slots (async double-buffer prefetch on prefetch_stream).
     staging_2 = int(2 * per_layer_need * 1.06)
     if staging_2 <= int(safe_kv_vram * 0.92):
         n_gpu = max(0, min(n_full - 2, (safe_kv_vram - staging_2) // max(1, per_layer_need)))
-        while rssf_kv and n_gpu > 0:
-            bal_h = _record_kv_bal(n_gpu, n_full - n_gpu, staging_2, False)
-            if bal_h is None or bal_h.regime != "SCALE_BREAK":
-                break
-            n_gpu -= 1
         _record_kv_bal(n_gpu, n_full - n_gpu, staging_2, False)
         return True, n_full - n_gpu, False
 
     # Very tight VRAM (e.g. very long context or small 4-6 GB card): use 1 staging slot (lowest VRAM footprint).
     staging_1 = int(per_layer_need * 1.06)
     n_gpu = max(0, min(n_full - 1, max(0, safe_kv_vram - staging_1) // max(1, per_layer_need)))
-    while rssf_kv and n_gpu > 0:
-        bal_t = _record_kv_bal(n_gpu, n_full - n_gpu, staging_1, True)
-        if bal_t is None or bal_t.regime != "SCALE_BREAK":
-            break
-        n_gpu -= 1
     _record_kv_bal(n_gpu, n_full - n_gpu, staging_1, True)
     return True, n_full - n_gpu, True
 
@@ -973,7 +962,8 @@ def _build_kv_classes():
                 max_promote = max(0, (usable - staging_need) // sample_need)
                 to_promote = off_indices[:max_promote]
 
-            # Scale-invariant 8-pair balance guard: ensure post-promotion decode VRAM stays out of SCALE_BREAK.
+            # Archive the historical balance without letting fitted labels
+            # override the physical promotion budget computed above.
             from src.rssf_dynamic_operators import is_rssf_balance_enabled, observe_kv_placement_balance
 
             if is_rssf_balance_enabled():
@@ -981,7 +971,7 @@ def _build_kv_classes():
                 n_full = max(1, cur_gpu + len(off_indices))
                 tot_b = int(total_vram_bytes) if int(total_vram_bytes) > 0 else max(int(avail_vram_bytes), 1)
                 bal_dec = None
-                while to_promote:
+                if to_promote:
                     rem_after = len(off_indices) - len(to_promote)
                     st_after = 0 if rem_after == 0 else sample_need * (1 if (rem_after == 1 or self._disable_prefetch) else 2)
                     bal_dec = observe_kv_placement_balance(
@@ -996,9 +986,6 @@ def _build_kv_classes():
                         pcie_gb_s=pcie_gb_s,
                         is_decode=True,
                     )
-                    if bal_dec.regime != "SCALE_BREAK":
-                        break
-                    to_promote.pop()
                 if bal_dec is None:
                     st_cur = sample_need * (1 if (len(off_indices) == 1 or self._disable_prefetch) else 2)
                     bal_dec = observe_kv_placement_balance(
@@ -1019,6 +1006,7 @@ def _build_kv_classes():
                     "n_gpu": int(cur_gpu + len(to_promote)),
                     "n_off": int(len(off_indices) - len(to_promote)),
                     "promoted_planned": int(len(to_promote)),
+                    "actuates_placement": False,
                 }
             else:
                 self.last_decode_kv_balance = None

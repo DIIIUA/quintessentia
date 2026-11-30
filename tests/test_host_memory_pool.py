@@ -187,6 +187,58 @@ class PoolContracts(unittest.TestCase):
                               validate=invalid)
         self.assertTrue(candidate.closed)
 
+    def test_wsl_auto_keeps_gpu_backing_live_during_host_selection(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from quintessentia_cli import host_memory_pool as memory
+        events = []
+        class Warmup:
+            device = 'cuda:0'
+            def sum(self): return self
+            def item(self): return 0
+        class Pool:
+            capacity = GiB
+            def stats(self): return {'allocated_bytes': self.capacity}
+            def close(self): events.append('pool_closed')
+        pool = Pool()
+        sample = dict(total=16*GiB, available=GiB, commit_available=20*GiB,
+                      guest_total=12*GiB, guest_available=10*GiB,
+                      source='wsl_guest_and_windows_physical_and_commit')
+        @contextmanager
+        def backing(device):
+            events.append('gpu_held')
+            try: yield {'device_bytes_held': 6*GiB}
+            finally: events.append('gpu_released')
+        def select(plan, **kwargs):
+            self.assertEqual(events, ['gpu_held'])
+            self.assertEqual(plan['budget_authority'], 'linux_guest')
+            self.assertFalse(plan['windows_load_controls_pool_size'])
+            self.assertEqual(plan['gpu_commit_reserve_bytes'], 0)
+            self.assertGreater(plan['requested_bytes'], sample['available'])
+            events.append('host_selected')
+            return pool, {'selected_bytes': GiB}
+        fake_torch = SimpleNamespace(zeros=lambda *a, **k: Warmup(), cuda=SimpleNamespace(
+            is_available=lambda: True, synchronize=lambda *a: None,
+            mem_get_info=lambda *a: (7*GiB, 8*GiB)))
+        class Engine:
+            @memory.with_host_pool
+            def __init__(self, ram_pool='auto', device='auto'):
+                self.order = list(events)
+        with patch.dict(sys.modules, {'torch': fake_torch}), \
+             patch.object(memory, '_ACTIVE', None), \
+             patch.object(memory, 'measure_pool_memory', return_value=sample), \
+             patch.object(memory, '_process_working_set_bytes', return_value=0), \
+             patch.object(memory, '_cuda_startup_reservation', backing), \
+             patch.object(memory, 'reserve_auto_pool', side_effect=select), \
+             patch('quintessentia_cli.commit_monitor.attach_monitor'), \
+             patch('quintessentia_cli.commit_monitor.detach_monitor'):
+            engine = Engine()
+            self.assertEqual(engine.order, ['gpu_held', 'host_selected', 'gpu_released'])
+            selection = engine._host_memory_pool_status['auto_selection']
+            self.assertEqual(selection['budget_authority'], 'linux_guest')
+            self.assertEqual(selection['startup_cuda_reservation']['device_bytes_held'], 6*GiB)
+            memory.close_engine_pool(engine)
+
     def test_manual_failed_pin_releases_every_owned_page(self):
         locker = Locker(limit=128*1024)
         regions = []

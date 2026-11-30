@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -33,6 +34,26 @@ _WIN_ORIGINAL_QUOTA = None
 
 class PoolExhausted(MemoryError):
     """A fixed arena is exhausted; do not silently allocate another OS buffer."""
+
+
+def cleanup_resources(actions, *, primary=None):
+    """Attempt every teardown; retain the first failure and annotate later ones.
+
+    A failed CUDA fence must never turn an original OOM into an unrelated
+    empty_cache error, or allow auto admission to overlap unknown backing.
+    """
+    failure = primary
+    for stage, action in actions:
+        try:
+            action()
+        except Exception as exc:
+            if failure is None:
+                failure = exc
+            elif hasattr(failure, 'add_note'):
+                failure.add_note(f'Cleanup {stage} also failed: {type(exc).__name__}: {exc}')
+            failure._resource_cleanup_failed = True
+    if primary is None and failure is not None:
+        raise failure
 
 
 def parse_pool_size(value):
@@ -436,8 +457,8 @@ class HostMemoryPool:
             if not self.capacity:
                 raise MemoryError('The OS/driver granted no physically locked RAM')
             self._free = [(0, self.capacity)]
-        except BaseException:
-            self._close_backing()
+        except BaseException as exc:
+            cleanup_resources([('unpublished RAM backing', self._close_backing)], primary=exc)
             raise
 
     def _close_backing(self):
@@ -581,7 +602,11 @@ class HostMemoryPool:
     def close(self):
         with self._lock:
             self._closed = True
-            self.reclaim()
+            try:
+                self.reclaim()
+            except BaseException:
+                _RETAINED.add(self)
+                raise
             if self._live:
                 _RETAINED.add(self)  # borrowed aliases still own backing pages
 
@@ -610,7 +635,7 @@ def using_pool(pool):
         with _ACTIVE_LOCK:
             if _ACTIVE is pool:
                 _ACTIVE = None
-        pool.reclaim()
+        cleanup_resources([('RAM arena fence', pool.reclaim)], primary=sys.exc_info()[1])
 
 
 def pooled_empty(*size, **kwargs):
@@ -763,14 +788,16 @@ def reserve_auto_pool(plan, *, cuda=False, validate=None, pool_factory=None, qua
         except MemoryError as exc:
             row.update(accepted=False, error=str(exc))
             if pool is not None:
-                pool.close()  # Cleanup errors are fatal: never overlap unknown backing.
+                cleanup_resources([('rejected RAM candidate', pool.close)], primary=exc)
+            if getattr(exc, '_resource_cleanup_failed', False):
+                raise  # Never retry or fall back over an unsafe CUDA lifetime.
             if candidate == 4096:
                 break
             candidate = max(4096, candidate-quantum)
             continue
-        except BaseException:
+        except BaseException as exc:
             if pool is not None:
-                pool.close()
+                cleanup_resources([('rejected RAM candidate', pool.close)], primary=exc)
             raise
         row.update(accepted=True, validation=evidence)
         pool.requested_bytes = target
@@ -807,7 +834,7 @@ def _cuda_startup_reservation(device, *, bytes_limit=None):
     finally:
         blocks.clear()
         block = None
-        torch.cuda.empty_cache()
+        cleanup_resources([('startup CUDA reservation', torch.cuda.empty_cache)], primary=sys.exc_info()[1])
 
 
 def _probe_cpu_workspace(pool):
@@ -865,8 +892,10 @@ def _probe_cuda_workspace(pool, device):
         raise
     finally:
         source = destination = copied = matrix = product = None
-        pool.reclaim()
-        torch.cuda.empty_cache()
+        cleanup_resources([
+            ('CUDA probe DMA fence', pool.reclaim),
+            ('CUDA probe allocator', torch.cuda.empty_cache),
+        ], primary=sys.exc_info()[1])
 
 
 def with_host_pool(init):
@@ -886,6 +915,7 @@ def with_host_pool(init):
             if _ACTIVE is not None:
                 raise RuntimeError('A shared RAM pool already belongs to another live engine in this process')
             if mode != 'off':
+                pool = None
                 try:
                     plan = plan_pool(value, measure_pool_memory())
                     self._host_memory_pool_status.update(plan)
@@ -912,7 +942,13 @@ def with_host_pool(init):
                                 self._host_memory_pool_status.update(plan)
                         if mode == 'auto':
                             validate = (lambda p: _probe_cuda_workspace(p, cuda_device)) if use_cuda else _probe_cpu_workspace
-                            if use_cuda and plan.get('budget_authority') != 'linux_guest':
+                            if use_cuda:
+                                # WSL's Linux RAM budget still needs real CUDA
+                                # backing established before page-locking RAM.
+                                # Registration can otherwise pass the small DMA
+                                # probe while subsequent VRAM allocations fail.
+                                # This changes allocation order, not the guest's
+                                # authority over the host-pool size.
                                 with _cuda_startup_reservation(cuda_device) as backing:
                                     # This debit is already present in the live host reading.
                                     # Subtracting free VRAM again would double-charge it.
@@ -931,8 +967,10 @@ def with_host_pool(init):
                     else:
                         self._host_memory_pool_status['reservation_error'] = 'No safe physical RAM headroom; no pool reserved'
                 except (OSError, RuntimeError, MemoryError, ValueError, subprocess.SubprocessError) as exc:
+                    if pool is not None and self._host_memory_pool is not pool:
+                        cleanup_resources([('unpublished selected RAM pool', pool.close)], primary=exc)
                     self._host_memory_pool_status['reservation_error'] = str(exc)
-                    if mode != 'auto':
+                    if mode != 'auto' or getattr(exc, '_resource_cleanup_failed', False):
                         raise
                 status = self._host_memory_pool_status
                 print(f"[RAM pool] {status.get('backend', 'unavailable')}: "
@@ -942,16 +980,16 @@ def with_host_pool(init):
         if not use_cuda and bound.arguments.get('device', 'auto') != 'cpu':
             import torch
             use_cuda = torch.cuda.is_available()
-        if use_cuda:
-            from .commit_monitor import attach_monitor
-            attach_monitor(self)
         try:
+            if use_cuda:
+                from .commit_monitor import attach_monitor
+                attach_monitor(self)
             return init(self, *args, **kwargs)
-        except BaseException:
-            try:
-                self.close()
-            finally:
-                close_engine_pool(self)
+        except BaseException as exc:
+            cleanup_resources([
+                ('failed engine constructor', self.close),
+                ('failed engine RAM pool', lambda: close_engine_pool(self)),
+            ], primary=exc)
             raise
     return wrapped
 

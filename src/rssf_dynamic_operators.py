@@ -1,4 +1,8 @@
-"""Scale-Invariant Dynamic Balance Operators (RSSF + FDS + Enhanced Calculus + Dynamic Universe).
+"""Legacy fitted balance observer plus separate EC/FDS memory-safety monitors.
+
+The eight-term adapter is not a validated implementation of the author's
+universal formula. Its coefficients/phase labels are retained for historical
+comparisons and must not actuate resource placement or truncate model work.
 
 Implements Anton's unified four-layer framework as a **solver-free, O(1) (~2 us), scale-invariant
 balance observer** across EVERY level of the Quintessentia generation pipeline — from a single
@@ -78,6 +82,8 @@ class DynamicBalanceSnapshot:
             "phase_share_t3": round(self.phase_share, 4),
             "dominant_term": self.dominant_term,
             "regime": self.regime,
+            "source": "legacy_fitted_observer",
+            "actuation_authority": False,
         }
 
 
@@ -710,7 +716,7 @@ class GenerationBalanceTracker:
     """Tracks Anton's 4-layer balance across a whole generation turn (Entry -> Prefill -> Decode -> Exit).
 
     Zero overhead in the hot token decode loop: invoked on turn entry, once per prefill chunk
-    (steering adaptive chunk damping via EC+FDS + Term-3 scale break!), and on turn completion.
+    (physical damping via EC/FDS, fitted balance observation only), and on turn completion.
     """
 
     def __init__(self, *, fds_chunk_warn_steps: float = 3.0) -> None:
@@ -810,7 +816,7 @@ class GenerationBalanceTracker:
         reserve_bytes: int,
         secondary_free_bytes: Optional[int] = None,
     ) -> Tuple[int, DynamicBalanceSnapshot, ECFDSDiagnostics]:
-        """Adaptive scale-invariant prefill chunking steered by EC Volterra + FDS T_end + Term-3 D3."""
+        """Prefill safety from measured EC/FDS drain; fitted balance is evidence only."""
         self._prefill_chunks += 1
         tot = max(1, int(total_bytes))
         res = max(1, min(int(reserve_bytes), tot - 1))
@@ -846,10 +852,10 @@ class GenerationBalanceTracker:
 
         advised = max(1, int(base_chunk))
         if bal.regime == "SCALE_BREAK":
+            # Historical adapter labels are not a physical memory bound and
+            # must not silently quarter a chunk that fits the machine.
             self._prefill_scale_breaks += 1
-            advised = min(advised, max(128, advised // 4))
-            self._prefill_damped_chunks += 1
-        elif (
+        if (
             self._prefill_chunks >= 3
             and col.unbounded_result_drift
             and (ec.headroom_frac < 0.30 or (ec.fds_t_end_steps <= 1.75 and ec.headroom_frac < 0.45))
@@ -905,6 +911,7 @@ class GenerationBalanceTracker:
             "prefill_chunks_observed": self._prefill_chunks,
             "prefill_damped_chunks": self._prefill_damped_chunks,
             "prefill_scale_breaks": self._prefill_scale_breaks,
+            "fitted_balance_actuates_prefill": False,
             "prefill_min_fds_t_end_steps": (
                 round(self._prefill_min_t_end, 3) if math.isfinite(self._prefill_min_t_end) else None
             ),

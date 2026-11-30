@@ -1299,7 +1299,7 @@ def test_numerical_l4_identity_and_physical_policies_do_not_fabricate_its_inputs
     from unittest.mock import patch
     import src.mirror_scales_v4 as v4
     from src.general_speculation import eval_canonical_l4_mirror
-    from src.mirror_scales_v4 import MirrorBalanceResult, eval_mirror_equality_step
+    from src.mirror_scales_v4 import MirrorBalanceResult, eval_legacy_mirror_equality_step as eval_mirror_equality_step
 
     # 1. UNKNOWN on unclosed past or future wing
     assert eval_mirror_equality_step((1.0, 2.0), (1.0, 1.0), (0.0, 0.0), (0.0, 0.0)).state == "UNKNOWN"

@@ -2,6 +2,8 @@
 
 ## 2.4.0 — 2026-11-30
 
+- Preserve the original checked Linux bootstrap inside a non-ELF resource envelope: AppImage's bundler must not patch its bytes. The native supervisor verifies and restores the executable before first launch.
+
 - Desktop first launch installs this release's checked engine and managed Python 3.12, with Windows/WSL/Linux, CPU/CUDA, a shared model library, optional test-model download and a bounded generation check. Existing engines remain selectable. Installation needs internet for dependencies, keeps system Python/drivers unchanged, and supports cancellation/retry with persistent logs.
 - Engine stability: protect asynchronous expert DMA sources, keep one exact expert operator across cold/hot caches, preserve primary exceptions and memory ownership, and retain physical RAM/VRAM safeguards. Shared native expert arenas use bounded blocks; optional cache failures do not skip model work.
 - Windows CUDA: choose the paired canonical NVRTC/builtins DLLs and launch batched residual kernels through the driver when the optional Linux C extension is absent. Reusable arena views remain writable across inference scopes; pooled CPU KV supports new Transformers cache argument names. Commit samples have unique revisions independent of clock resolution.

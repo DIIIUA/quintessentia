@@ -17,6 +17,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 UV_VERSION = "0.13.10"
+LINUX_UV_HEADER = b"QUV1"  # Keep AppImage's linuxdeploy from rewriting this ELF resource.
 UV = {
     "windows": ("uv-x86_64-pc-windows-msvc.zip", "297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683", "uv.exe"),
     "linux": ("uv-x86_64-unknown-linux-gnu.tar.gz", "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c", "uv-linux"),
@@ -61,7 +62,7 @@ def build(out: Path, cache: Path, target: str):
         "version": re.search(r'__version__ = "([^"]+)"', (ROOT / "quintessentia_cli/__init__.py").read_text()).group(1),
         "engine_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "source_sha256": source_hash,
-        "uv_version": UV_VERSION, "files": {},
+        "uv_version": UV_VERSION, "files": {}, "executables": {},
     }
     for platform in (["linux", "windows"] if target == "windows" else ["linux"]):
         filename, sha, executable = UV[platform]
@@ -85,8 +86,11 @@ def build(out: Path, cache: Path, target: str):
                     raise ValueError("uv archive layout changed")
                 data = tar.extractfile(members[0]).read()
         path = out / executable
+        manifest["executables"][executable] = hashlib.sha256(data).hexdigest()
+        if platform == "linux":
+            data = LINUX_UV_HEADER + data
         path.write_bytes(data)
-        path.chmod(0o755)
+        path.chmod(0o644 if platform == "linux" else 0o755)
         manifest["files"][executable] = hashlib.sha256(data).hexdigest()
     data = (ROOT / "installer/bootstrap.py").read_bytes()
     (out / "bootstrap.py").write_bytes(data)

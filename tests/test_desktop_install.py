@@ -15,6 +15,30 @@ from installer.build_payload import source_files
 from quintessentia_cli.runtime_config import model_storage_dir
 
 
+def test_linux_uv_resource_cannot_be_mistaken_for_an_elf_to_patch(tmp_path, monkeypatch):
+    import io
+    import tarfile
+    from installer import build_payload
+    original = b"\x7fELF-original-uv"
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        entry = tarfile.TarInfo("uv-test/uv")
+        entry.size = len(original)
+        tar.addfile(entry, io.BytesIO(original))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    raw = archive.getvalue()
+    (cache / "uv-test.tar.gz").write_bytes(raw)
+    monkeypatch.setitem(build_payload.UV, "linux", ("uv-test.tar.gz", hashlib.sha256(raw).hexdigest(), "uv-linux"))
+    out = tmp_path / "bundle"
+    build_payload.build(out, cache, "linux")
+    stored = (out / "uv-linux").read_bytes()
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert not stored.startswith(b"\x7fELF") and stored[4:] == original
+    assert manifest["files"]["uv-linux"] == hashlib.sha256(stored).hexdigest()
+    assert manifest["executables"]["uv-linux"] == hashlib.sha256(original).hexdigest()
+
+
 def test_source_identity_and_archive_survive_windows_line_endings(tmp_path):
     from installer.build_payload import write_engine_archive
     from installer.bootstrap import archive_source_sha256

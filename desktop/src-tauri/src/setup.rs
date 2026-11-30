@@ -61,6 +61,19 @@ fn verify_bundle(bundle: &Path, executable: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn executable_bytes(bundle: &Path, executable: &str) -> Result<Vec<u8>, String> {
+    let stored = std::fs::read(bundle.join(executable)).map_err(|e| e.to_string())?;
+    let data = if executable == "uv-linux" {
+        stored.strip_prefix(b"QUV1").ok_or("Invalid Linux bootstrap envelope")?.to_vec()
+    } else { stored };
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(bundle.join("manifest.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let actual = format!("{:x}", Sha256::digest(&data));
+    if manifest["executables"][executable].as_str() != Some(actual.as_str()) {
+        return Err(format!("Bootstrap executable checksum mismatch: {executable}"));
+    }
+    Ok(data)
+}
+
 const WSL_SETUP: &str = r#"
 set -eu
 bundle="$1"; state="$2"; backend="$3"; models="$4"; prefix="${5:-${XDG_DATA_HOME:-$HOME/.local/share}/quintessentia}"
@@ -68,7 +81,8 @@ prefix="${prefix/#\~/$HOME}"
 mkdir -p "$prefix/tools"
 uv_hash="$6"; uv="$prefix/tools/uv-${uv_hash:0:16}"
 if ! [ -x "$uv" ] || ! printf '%s  %s\n' "$uv_hash" "$uv" | sha256sum -c --status; then
-  cp "$bundle/uv-linux" "$uv.part.$$"
+  tail -c +5 "$bundle/uv-linux" > "$uv.part.$$"
+  printf '%s  %s\n' "$uv_hash" "$uv.part.$$" | sha256sum -c --status
   chmod 755 "$uv.part.$$"
   mv -f "$uv.part.$$" "$uv"
 fi
@@ -93,7 +107,8 @@ fn prepare_paths(bundle: &Path, base: &Path, args: SetupArgs, wsl_prefix: Option
     if std::env::consts::ARCH != "x86_64" { return Err("Managed installation currently requires x86-64. Use an existing engine or remote server.".into()); }
     let exe = if args.mode == "wsl" || !cfg!(windows) { "uv-linux" } else { "uv.exe" };
     verify_bundle(bundle, exe)?;
-    let uv_hash = sha256(&bundle.join(exe))?;
+    let uv_bytes = executable_bytes(bundle, exe)?;
+    let uv_hash = format!("{:x}", Sha256::digest(&uv_bytes));
     let state = base.join("setup-runs").join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let files = SetupFiles { cancel: state.join("cancel"), result: state.join("result.json"), log: state.join("install.log"), mode: args.mode.clone(), distro: args.wsl_distro.clone().unwrap_or_default() };
@@ -113,7 +128,7 @@ fn prepare_paths(bundle: &Path, base: &Path, args: SetupArgs, wsl_prefix: Option
     let uv = tools.join(format!("uv-{}{}", &uv_hash[..16], if cfg!(windows) { ".exe" } else { "" }));
     if !uv.is_file() || sha256(&uv)? != uv_hash {
         let temporary = state.join(exe);
-        std::fs::copy(bundle.join(exe), &temporary).map_err(|e| e.to_string())?;
+        std::fs::write(&temporary, &uv_bytes).map_err(|e| e.to_string())?;
         if let Err(error) = std::fs::rename(&temporary, &uv) {
             if !uv.is_file() || sha256(&uv)? != uv_hash { return Err(error.to_string()); }
             let _ = std::fs::remove_file(&temporary);
@@ -195,6 +210,25 @@ pub fn setup_cancel(app: tauri::AppHandle, state: State<'_, SetupState>) -> Resu
 mod tests {
     use super::*;
     #[test]
+    fn linux_bootstrap_envelope_restores_the_checked_original() {
+        let dir = std::env::temp_dir().join(format!("q-uv-envelope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = (|| {
+            let original = b"\x7fELF-original-bootstrap";
+            let stored = [b"QUV1".as_slice(), original.as_slice()].concat();
+            std::fs::write(dir.join("uv-linux"), &stored).unwrap();
+            let manifest = serde_json::json!({"executables":{"uv-linux":format!("{:x}",Sha256::digest(original))}});
+            std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            assert_eq!(executable_bytes(&dir, "uv-linux").unwrap(), original);
+            std::fs::write(dir.join("uv-linux"), b"QUV1corrupted").unwrap();
+            assert!(executable_bytes(&dir, "uv-linux").unwrap_err().contains("checksum"));
+            std::fs::write(dir.join("uv-linux"), original).unwrap();
+            assert!(executable_bytes(&dir, "uv-linux").unwrap_err().contains("envelope"));
+        })();
+        std::fs::remove_dir_all(&dir).unwrap();
+        result
+    }
+    #[test]
     fn rejects_unknown_target_before_reading_resources() {
         let args = SetupArgs { mode: "shell".into(), backend: "cpu".into(), wsl_distro: None, models_dir: None };
         assert!(prepare_paths(Path::new("missing"), Path::new("missing"), args, None).err().unwrap().contains("Unknown"));
@@ -213,7 +247,8 @@ mod tests {
         let backend = std::env::var("QUINTESSENTIA_SETUP_TEST_BACKEND").unwrap_or("cpu".into());
         let wsl_prefix = if mode == "wsl" { Some("~/.local/share/quintessentia-desktop-install-test") } else { None };
         let args = SetupArgs { mode, backend, wsl_distro: Some("Ubuntu".into()), models_dir: None };
-        let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap");
+        let bundle = std::env::var_os("QUINTESSENTIA_SETUP_TEST_BUNDLE").map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap"));
         let (cmd, distro, files) = prepare_paths(&bundle, &base, args, wsl_prefix).unwrap();
         let proc = engine::Proc::default();
         engine::proc_log_file(&proc, &files.log).unwrap();

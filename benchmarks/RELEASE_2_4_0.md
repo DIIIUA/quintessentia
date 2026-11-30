@@ -66,8 +66,10 @@ Mirror mathematics remains **shadow-only**, leaving model answers unchanged. The
 - Native Windows full suite, WSL stopped: **737 passed, 13 skipped**, plus 2 subtests.
 - Linux CPU full suite: **540 passed, 213 skipped**, plus 2 subtests.
 - Desktop TypeScript: **24 passed**; type checking and production frontend build passed. Windows native Rust contracts: **17 passed, 1 ignored**.
-- Final installer identity/locking/cancellation contracts: **12 passed**. Native Linux managed CUDA installation: **1 end-to-end Rust test passed**, followed by two real model generations. These overlapping suites are not added together.
+- Final installer identity/locking/cancellation contracts: **13 passed**. Native Linux managed CUDA installation: **1 end-to-end Rust test passed**, followed by two real model generations. These overlapping suites are not added together.
 
 The native model constructor is isolated from optional FLA global registrations, fixing a Mamba crash after Qwen in the same process. Separate [HTTP/SSE tests](server_sessions_20261130.json) cover first request, continuation and explicit reset for SmolLM2, Qwen3.5, GPT-OSS-20B and Mamba. Original failure evidence is retained, not counted as a pass.
 
 Engine archives have deterministic ordering, timestamps, permissions and LF text. Windows/Linux use the same canonical source hash; both archive bytes and canonical contents are verified before extraction. A cross-process prefix lock prevents concurrent installation into one environment. Models are outside these environments.
+
+Packaged-resource inspection found that AppImage linuxdeploy rewrote the embedded uv ELF, breaking its checksum. The release stores Linux uv in a non-ELF envelope and restores the checked original before execution; the physical memory and source checks remain enabled.

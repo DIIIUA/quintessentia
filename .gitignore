@@ -28,6 +28,7 @@ cli_config.json
 /quintessentia.ico
 
 # Local tooling
+/.playwright-cli/
 .gemini/
 .relay/
 upstream_airllm/

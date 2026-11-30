@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="324" viewBox="0 0 1280 324" role="img" aria-labelledby="title desc">
+  <title id="title">One engine across GPU, RAM and disk</title>
+  <desc id="desc">Supported source weights feed on-demand reconstruction. A shared GPU working set and reusable host RAM exchange prepared data. Tokens go to Desktop, CLI and API clients. Conceptual overview, not a scheduling trace.</desc>
+  <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M0 0L8 4 0 8" fill="none" stroke="#6dbbb0" stroke-width="1.2"/></marker></defs>
+  <rect width="1280" height="324" rx="18" fill="#0d151f"/>
+  <g font-family="Segoe UI,DejaVu Sans,Arial,sans-serif">
+    <text x="35" y="39" fill="#d6b780" font-size="14" letter-spacing="2">THE WORKING SET, NOT THE WHOLE CHECKPOINT</text>
+    <g fill="#15232f" stroke="#3d5665">
+      <rect x="35" y="78" width="246" height="126" rx="12"/>
+      <rect x="341" y="78" width="248" height="126" rx="12"/>
+      <rect x="649" y="78" width="258" height="126" rx="12" fill="#173236" stroke="#5b9d96"/>
+      <rect x="967" y="78" width="278" height="126" rx="12"/>
+      <rect x="649" y="251" width="258" height="48" rx="10"/>
+    </g>
+    <g fill="#eff5f8" font-size="23" font-weight="600">
+      <text x="57" y="116">Source on disk</text><text x="363" y="116">Prepare on demand</text><text x="671" y="116">GPU working set</text><text x="989" y="116">Your workspace</text>
+    </g>
+    <g fill="#b3c7d4" font-size="18">
+      <text x="57" y="153">HF / GGUF weights</text><text x="57" y="179">Layers + routed experts</text>
+      <text x="363" y="153">Progressive Q1 planes</text><text x="363" y="179">Cache + early delivery</text>
+      <text x="671" y="153">Resident + prepared data</text><text x="671" y="179">Compute within budget</text>
+      <text x="989" y="153">Desktop · CLI · Web</text><text x="989" y="179">OpenAI-compatible API</text>
+      <text x="674" y="282">Reusable host RAM</text>
+    </g>
+    <g fill="none" stroke="#6dbbb0" stroke-width="2" marker-end="url(#arrow)">
+      <path d="M289 141H329"/><path d="M597 141H637"/><path d="M915 141H955"/>
+      <path d="M778 242V214" marker-start="url(#arrow)"/>
+    </g>
+    <text x="35" y="281" fill="#9aafbe" font-size="17">CUDA when available · CPU-only path supported</text>
+  </g>
+</svg>

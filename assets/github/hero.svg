@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="430" viewBox="0 0 1280 430" role="img" aria-labelledby="title desc">
+  <title id="title">Quintessentia — big models, your machine</title>
+  <desc id="desc">Dark cover with a mirrored faceted crystal and gold axis. Local inference engine and desktop workspace.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#111d29"/><stop offset="1" stop-color="#080d15"/></linearGradient>
+    <linearGradient id="face" x2="1" y2="1"><stop stop-color="#c7e5e8"/><stop offset="1" stop-color="#315d6a"/></linearGradient>
+    <radialGradient id="light"><stop stop-color="#5fb3a8" stop-opacity=".19"/><stop offset="1" stop-color="#5fb3a8" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#a1c7ce" stroke-opacity=".045"/></pattern>
+  </defs>
+  <rect width="1280" height="430" rx="22" fill="url(#bg)"/>
+  <rect x=".5" y=".5" width="1279" height="429" rx="22" fill="none" stroke="#2b3d4b"/>
+  <path d="M835 24V406" stroke="#2c404c"/>
+  <rect x="836" y="2" width="442" height="426" rx="22" fill="url(#grid)"/>
+  <ellipse cx="1058" cy="218" rx="226" ry="204" fill="url(#light)"/>
+  <g font-family="Segoe UI,DejaVu Sans,Arial,sans-serif">
+    <text x="62" y="64" fill="#d6b780" font-size="18" letter-spacing="4">QUINTESSENTIA</text>
+    <text x="60" y="164" fill="#f2f6fa" font-size="76" font-weight="700" letter-spacing="-3">Big models.</text>
+    <text x="60" y="245" fill="#f2f6fa" font-size="76" font-weight="700" letter-spacing="-3">Your machine.</text>
+    <text x="64" y="295" fill="#b2c4d2" font-size="23">Progressive weights. Adaptive memory.</text>
+    <g font-size="14" letter-spacing="1.4" fill="#a8ddd5">
+      <rect x="64" y="344" width="111" height="32" rx="16" fill="#152f35" stroke="#2d5458"/><text x="83" y="365">ENGINE</text>
+      <rect x="187" y="344" width="131" height="32" rx="16" fill="#152f35" stroke="#2d5458"/><text x="206" y="365">DESKTOP</text>
+      <rect x="330" y="344" width="158" height="32" rx="16" fill="#152f35" stroke="#2d5458"/><text x="348" y="365">OPENAI API</text>
+    </g>
+  </g>
+  <g transform="translate(1055 215)">
+    <g id="half" stroke="#9bb6c5" stroke-width="1.7" stroke-linejoin="round">
+      <path d="M-9-143L-147-58-147 94-9 155-61 96-101-16Z" fill="#152b3a"/>
+      <path d="M-9-143L-147-58-101-16Z" fill="#344f60"/>
+      <path d="M-147-58L-147 94-101-16Z" fill="#1d3443"/>
+      <path d="M-147 94L-61 96-101-16Z" fill="#224450"/>
+      <path d="M-147 94L-9 155-61 96Z" fill="#1c3545"/>
+      <path d="M-9-143L-9-83-101-16Z" fill="#466a78"/>
+      <path d="M-9-83L-9 96-61 96-101-16Z" fill="url(#face)"/>
+      <path d="M-9-58L-67-5-61 96-9 31Z" fill="#a4d9da" fill-opacity=".28" stroke="#bbdfe2"/>
+      <path d="M-9 96L-9 155-61 96Z" fill="#315668"/>
+    </g>
+    <use href="#half" transform="scale(-1 1)"/>
+    <path d="M0-174V176" stroke="#d6b780" stroke-width="3"/>
+    <circle cy="-174" r="3.5" fill="#f5d99d"/><circle cy="176" r="3.5" fill="#f5d99d"/>
+  </g>
+</svg>

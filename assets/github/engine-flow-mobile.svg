@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="660" viewBox="0 0 460 660" role="img" aria-labelledby="title">
+<title id="title">From source weights to your workspace, within a measured memory budget</title>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8" fill="none" stroke="#6dbbb0"/></marker></defs>
+<rect width="460" height="660" rx="16" fill="#0d151f"/>
+<g font-family="Segoe UI,DejaVu Sans,Arial,sans-serif">
+<text x="30" y="37" fill="#d6b780" font-size="13" letter-spacing="1">ONE ENGINE · A BOUNDED WORKING SET</text>
+<g fill="#15232f" stroke="#3d5665"><rect x="30" y="65" width="400" height="96" rx="12"/><rect x="30" y="199" width="400" height="96" rx="12"/><rect x="30" y="333" width="400" height="148" rx="12" fill="#173236" stroke="#5b9d96"/><rect x="30" y="519" width="400" height="96" rx="12"/></g>
+<g fill="#eff5f8" font-size="23" font-weight="600"><text x="52" y="103">Source on disk</text><text x="52" y="237">Prepare on demand</text><text x="52" y="371">GPU working set</text><text x="52" y="557">Your workspace</text></g>
+<g fill="#b3c7d4" font-size="17"><text x="52" y="135">HF / GGUF · layers + routed experts</text><text x="52" y="269">Q1 planes · cache + early delivery</text><text x="52" y="403">Resident + prepared data</text><text x="52" y="587">Desktop · CLI · Web · compatible API</text></g>
+<rect x="50" y="429" width="360" height="32" rx="7" fill="#15232f" stroke="#3d5665"/><text x="65" y="451" fill="#b3c7d4" font-size="16">↔ Reusable host RAM</text>
+<g stroke="#6dbbb0" stroke-width="2" marker-end="url(#a)"><path d="M230 168V189"/><path d="M230 302V323"/><path d="M230 488V509"/></g>
+<text x="30" y="644" fill="#9aafbe" font-size="14">CUDA when available · CPU-only path supported</text></g></svg>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="292" viewBox="0 0 440 292" role="img" aria-labelledby="title">
+<title id="title">Quintessentia — Big models. Your machine.</title>
+<defs><linearGradient id="face" x2="1" y2="1"><stop stop-color="#c7e5e8"/><stop offset="1" stop-color="#315d6a"/></linearGradient></defs>
+<rect width="440" height="292" rx="16" fill="#0d1722"/><rect x=".5" y=".5" width="439" height="291" rx="16" fill="none" stroke="#2b3d4b"/>
+<g font-family="Segoe UI,DejaVu Sans,Arial,sans-serif">
+<text x="28" y="39" fill="#d6b780" font-size="13" letter-spacing="2">QUINTESSENTIA</text>
+<g fill="#f2f6fa" font-size="38" font-weight="700" letter-spacing="-1"><text x="26" y="127">Big models.</text><text x="26" y="173">Your machine.</text></g>
+<text x="28" y="211" fill="#b2c4d2" font-size="14">Progressive weights. Adaptive memory.</text>
+<path d="M28 237H412" stroke="#2b3d4b"/><text x="28" y="266" fill="#a8ddd5" font-size="12" letter-spacing="1">ENGINE · DESKTOP · OPENAI API</text>
+</g>  <g transform="translate(355 66) scale(.28)">
+    <g id="half" stroke="#9bb6c5" stroke-width="1.7" stroke-linejoin="round">
+      <path d="M-9-143L-147-58-147 94-9 155-61 96-101-16Z" fill="#152b3a"/>
+      <path d="M-9-143L-147-58-101-16Z" fill="#344f60"/>
+      <path d="M-147-58L-147 94-101-16Z" fill="#1d3443"/>
+      <path d="M-147 94L-61 96-101-16Z" fill="#224450"/>
+      <path d="M-147 94L-9 155-61 96Z" fill="#1c3545"/>
+      <path d="M-9-143L-9-83-101-16Z" fill="#466a78"/>
+      <path d="M-9-83L-9 96-61 96-101-16Z" fill="url(#face)"/>
+      <path d="M-9-58L-67-5-61 96-9 31Z" fill="#a4d9da" fill-opacity=".28" stroke="#bbdfe2"/>
+      <path d="M-9 96L-9 155-61 96Z" fill="#315668"/>
+    </g>
+    <use href="#half" transform="scale(-1 1)"/>
+    <path d="M0-174V176" stroke="#d6b780" stroke-width="3"/>
+    <circle cy="-174" r="3.5" fill="#f5d99d"/><circle cy="176" r="3.5" fill="#f5d99d"/>
+  </g>
+</svg>

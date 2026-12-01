@@ -909,6 +909,14 @@ def cmd_prepare(args):
     return EXIT_OK
 
 
+def cmd_import_model(args):
+    from .model_hub import import_model
+    root = find_quintessentia_root(args.quintessentia_root)
+    target = import_model(args.source, root, name=args.name)
+    print(tr("Copied into this engine's library: {t}", "Скопировано в библиотеку этого движка: {t}", t=target))
+    return EXIT_OK
+
+
 def cmd_download(args):
     from .model_hub import download_model, save_json
     root = find_quintessentia_root(args.quintessentia_root)
@@ -1931,6 +1939,20 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
         ),
     )
     p_models.set_defaults(func=cmd_models)
+
+    p_import = sub.add_parser(
+        "import-model",
+        help=tr(
+            "Copy a model folder from another engine's library (WSL or Windows) into this engine's library",
+            "Скопировать папку модели из библиотеки другого движка (WSL или Windows) в библиотеку этого движка",
+            lang=L,
+        ),
+    )
+    _add_lang_arg(p_import, lang=L)
+    p_import.add_argument("--quintessentia-root", dest="quintessentia_root", default=None)
+    p_import.add_argument("source", help=tr("Model folder to copy", "Папка модели для копирования", lang=L))
+    p_import.add_argument("--name", default=None, help=tr("Folder name in this library", "Имя папки в этой библиотеке", lang=L))
+    p_import.set_defaults(func=cmd_import_model)
 
     for command, callback in (("download", cmd_download), ("prepare", cmd_prepare)):
         p_model = sub.add_parser(

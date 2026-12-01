@@ -137,3 +137,25 @@ def test_download_command_really_verifies_runtime_packing(tmp_path, monkeypatch)
     assert result["status"] == "ready" and prep["finite_first_forward"]
     assert prep["packed_projections"]["bits"] == [6] and prep["packed_projections"]["tiled_calls"] > 0
     assert {p.name for p in target.glob("*.safetensors")} == {"model.safetensors"}
+
+
+def test_import_model_copies_another_engines_folder_without_hub_cache(tmp_path, capsys, monkeypatch):
+    from quintessentia_cli import cli
+    library, source = tmp_path/"windows-library", tmp_path/"wsl-library"/"owner__model-GGUF--1234"
+    monkeypatch.setenv("QUINTESSENTIA_MODELS_DIR", str(library))
+    (source/".cache"/"huggingface"/"download").mkdir(parents=True)
+    (source/".cache"/"huggingface"/"download"/"x.incomplete").write_bytes(b"partial")
+    (source/"model-Q4.gguf").write_bytes(b"GGUF" + b"\0"*64)
+    (source/"quintessentia-source.json").write_text('{"repo_id": "owner/model-GGUF"}')
+    assert cli.main(["import-model", str(source), "--lang", "en"]) == cli.EXIT_OK
+    target = library/source.name
+    assert sorted(p.name for p in target.iterdir()) == ["model-Q4.gguf", "quintessentia-source.json"]
+    assert (target/"model-Q4.gguf").read_bytes() == (source/"model-Q4.gguf").read_bytes()
+    assert not any(p.name.startswith(".importing") for p in library.iterdir())
+    assert "Copied" in capsys.readouterr().err
+    # A second copy must not overwrite the model already in this library.
+    assert cli.main(["import-model", str(source)]) == cli.EXIT_MODEL
+    empty = tmp_path/"empty"
+    empty.mkdir()
+    assert cli.main(["import-model", str(empty)]) == cli.EXIT_MODEL
+    assert sorted(p.name for p in library.iterdir()) == [source.name]

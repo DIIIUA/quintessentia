@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { EngineConfig } from "../config";
 import { EngineState } from "../useEngine";
 import { IconDownload } from "../icons";
 import { useT } from "../i18n";
-import { isNative, jobStart } from "../native";
-import { engineRoute } from "../setupConfig";
-import { fmtGiB, useLocalModels } from "../useLocalModels";
+import { engineRunOnce, isNative, jobStart, setupStatus } from "../native";
+import { crossEnginePath, engineRoute, otherRoute } from "../setupConfig";
+import { fmtGiB, LocalModel, useLocalModels, useWslDistros } from "../useLocalModels";
 import { listRepoWeights, parseHfRef, RepoWeights } from "../hfVariants";
 import { JobPanel } from "./JobPanel";
 import { ModelMismatch } from "./ModelMismatch";
@@ -33,6 +33,66 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
     base.mode === "wsl"
       ? `WSL ${base.wslDistro || t("default distribution")}: ${base.wslRepo}`
       : `${/Windows/i.test(navigator.userAgent) ? "Windows" : "Linux"}: ${base.root || t("engine folder next to the app")}`;
+  const other = otherRoute(cfg);
+  const otherName = other?.mode === "wsl" ? "WSL" : "Windows";
+  const distros = useWslDistros();
+  const [others, setOthers] = useState<LocalModel[] | null>(null);
+  const [othersBusy, setOthersBusy] = useState(false);
+  const [othersErr, setOthersErr] = useState("");
+  const [installing, setInstalling] = useState(false);
+
+  // A download started while First launch is still installing would go to the old engine and its
+  // library; the new engine would then show none of it. Hold downloads until installation ends.
+  useEffect(() => {
+    if (!native) return;
+    let alive = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const s = await setupStatus();
+        if (alive) setInstalling(s.status.running);
+      } catch {
+        if (alive) setInstalling(false);
+      } finally {
+        if (alive) timer = window.setTimeout(tick, 2000);
+      }
+    };
+    void tick();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [native]);
+  useEffect(() => setOthers(null), [other?.mode, other?.wslDistro, other?.wslRepo, other?.root, other?.python]);
+
+  // Asked only on request: listing the WSL engine boots WSL, which a Windows session should not do on its own.
+  async function lookInOther() {
+    if (!other) return;
+    setOthersBusy(true);
+    setOthersErr("");
+    try {
+      const r = await engineRunOnce({ argv: ["models", "--json", "--lang", cfg.language], ...other }, 120);
+      const start = r.stdout.indexOf("[");
+      const list = start >= 0 ? (JSON.parse(r.stdout.slice(start)) as LocalModel[]) : [];
+      if (r.code !== 0 && !list.length) throw new Error(r.stderr.trim().split("\n").slice(-2).join(" ") || `exit ${r.code}`);
+      setOthers(list);
+    } catch (e2) {
+      setOthers(null);
+      setOthersErr(String(e2));
+    } finally {
+      setOthersBusy(false);
+    }
+  }
+
+  const copyHere = (m: LocalModel) => {
+    if (!other) return;
+    const source = crossEnginePath(m.path, other.mode, other.wslDistro || distros?.default || "");
+    if (!source) {
+      setErr(t("Cannot reach {p} from this engine.", { p: m.path }));
+      return;
+    }
+    runJob(t("Copying {m}", { m: m.name }), ["import-model", source, "--lang", cfg.language]);
+  };
 
   async function runJob(title: string, argv: string[]) {
     setErr("");
@@ -152,6 +212,47 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
           })}
           {lib.status === "ok" && !lib.list.length && <p className="muted small">{t("No models found.")}</p>}
         </div>
+        {other && (
+          <div className="other-library" style={{ marginTop: 14 }}>
+            <div className="row between">
+              <b className="small">{t("Models of the {e} engine", { e: otherName })}</b>
+              <button className="btn ghost" disabled={!native || othersBusy} onClick={() => void lookInOther()}>
+                {othersBusy ? t("loading list…") : t("Look in the {e} engine", { e: otherName })}
+              </button>
+            </div>
+            <p className="muted small">
+              {t("The WSL and Windows engines keep separate model libraries. A model downloaded by one is not visible to the other until you copy it here.")}
+            </p>
+            {othersErr && <p className="err small">{t("Could not read the model list: {e}", { e: othersErr })}</p>}
+            {others && (
+              <div className="modellist">
+                {others.map((m) => {
+                  const here = lib.list.some((own) => own.name === m.name);
+                  return (
+                    <div key={m.path} className="modelrow">
+                      <span className="model-badge">{(m.format || "?").toUpperCase()}</span>
+                      <div className="grow">
+                        <b>{m.name}</b>
+                        <div className="muted small">
+                          {fmtGiB(m.weight_bytes)} · {m.status}
+                        </div>
+                      </div>
+                      <button
+                        className="btn ghost"
+                        disabled={!native || here || installing || m.status !== "available"}
+                        onClick={() => copyHere(m)}
+                        title={t("Copies the model folder into this engine's library; the original stays where it is")}
+                      >
+                        {here ? t("Already here") : t("Copy here")}
+                      </button>
+                    </div>
+                  );
+                })}
+                {!others.length && <p className="muted small">{t("No models found.")}</p>}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="card">
@@ -176,10 +277,15 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
             onChange={(ev) => setFile(ev.target.value)}
             title={t("For repos with several GGUF variants: the one file to fetch (split parts come along)")}
           />
-          <button className="btn primary" disabled={!native || !repo.trim() || checking} onClick={() => void download()}>
+          <button className="btn primary" disabled={!native || !repo.trim() || checking || installing} onClick={() => void download()}>
             <IconDownload /> {checking ? t("Checking the repository…") : t("Download")}
           </button>
         </div>
+        {installing && (
+          <p className="warn-text small" role="status">
+            {t("The engine is being installed on First launch. Downloads wait until it finishes, so the model goes into the new engine's library.")}
+          </p>
+        )}
         <label className="field-inline small" style={{ marginTop: 8 }}>
           <input type="checkbox" checked={verify} onChange={(ev) => setVerify(ev.target.checked)} style={{ width: "auto" }} />
           <span>{t("Check the model after download (loads it once on the GPU; slower, needs free VRAM)")}</span>
@@ -202,7 +308,7 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
                   </div>
                   <button
                     className="btn ghost"
-                    disabled={!native}
+                    disabled={!native || installing}
                     onClick={() => {
                       setFile(v.file);
                       startDownload(repo.trim(), v.file);

@@ -278,6 +278,18 @@ const RU: Record<string, string> = {
   "Runs in {target}": "Запуск: {target}",
   "default distribution": "дистрибутив по умолчанию",
   "engine folder next to the app": "папка движка рядом с программой",
+  "Models of the {e} engine": "Модели движка {e}",
+  "Look in the {e} engine": "Посмотреть в движке {e}",
+  "The WSL and Windows engines keep separate model libraries. A model downloaded by one is not visible to the other until you copy it here.":
+    "У движков WSL и Windows отдельные библиотеки моделей. Модель, скачанная одним, не видна другому, пока вы не скопируете её сюда.",
+  "Copy here": "Скопировать сюда",
+  "Already here": "Уже здесь",
+  "Copies the model folder into this engine's library; the original stays where it is":
+    "Копирует папку модели в библиотеку этого движка; оригинал остаётся на месте",
+  "Copying {m}": "Копирование {m}",
+  "Cannot reach {p} from this engine.": "Этот движок не может открыть {p}.",
+  "The engine is being installed on First launch. Downloads wait until it finishes, so the model goes into the new engine's library.":
+    "В «Первом запуске» идёт установка движка. Загрузка подождёт её окончания, чтобы модель попала в библиотеку нового движка.",
   "Last job": "Последнее задание",
   "Downloads and preparations show their progress here.": "Здесь виден ход скачивания и подготовки.",
   Edit: "Править",

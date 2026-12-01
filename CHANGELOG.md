@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.4 — 2026-12-01
+
+- Desktop on Windows: the WSL and Windows engines keep separate model libraries, so a model downloaded by one was invisible to the other and the Models tab showed "No models found". The Models tab now has a section for the other engine's models: on request it lists them, and **Copy here** copies a model folder into this engine's library with live progress, leaving the original in place. The list is asked only on request, so a Windows session does not boot WSL by itself.
+- New engine command `import-model SOURCE [--name NAME]`: copies a model folder into this engine's library through a hidden temporary folder (an unfinished copy never appears in the list), skips the Hub's `.cache` and `*.incomplete` files, and refuses a name that is already in the library. Windows engines read WSL folders through `\\wsl.localhost\<distro>\…`; WSL engines read Windows folders through `/mnt/<drive>/…`.
+- Downloads and copies wait while First launch is installing an engine, so a model goes into the new engine's library instead of the previous one.
+- A launch-rule test now uses real Windows paths (its strings had lost their backslashes).
+
 ## 2.4.3 — 2026-12-01
 
 - Desktop on Windows: a Windows engine installed on First launch is now the engine every tab uses. Installing did not change the launch target; only the separate "Use this engine" button did, and the "auto" target meant WSL on Windows. So after a Windows installation the Models tab, the model list and the server could still run through WSL (the job ended with exit code 1 on a laptop without a working WSL).

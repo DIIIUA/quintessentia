@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_CONFIG } from "../src/config";
-import { adoptSetup, engineRoute, launchMode } from "../src/setupConfig";
+import { adoptSetup, crossEnginePath, engineRoute, launchMode, otherRoute } from "../src/setupConfig";
 import { SetupResult } from "../src/native";
 
 const result: SetupResult = { root: "/home/test/engine", python: "/home/test/engine/.venv/bin/python", modelsDir: "/models", backend: "cuda", version: "2.4.0", engineSha256: "abc", torch: "2.14.1", transformers: "5.24.0", cuda: true, mode: "wsl", wslDistro: "Ubuntu" };
@@ -21,10 +21,13 @@ test("Native CPU installation is selected without changing the WSL configuration
 });
 
 test("Auto on Windows runs a configured Windows engine instead of WSL; explicit choices win", () => {
-  const nativeInstall = adoptSetup(DEFAULT_CONFIG, { ...result, root: "C:\Q\engine", python: "C:\Q\engine\.venv\Scripts\python.exe" }, "native", "");
+  const root = String.raw`C:\Q\engine`;
+  const python = String.raw`C:\Q\engine\.venv\Scripts\python.exe`;
+  const nativeInstall = adoptSetup(DEFAULT_CONFIG, { ...result, root, python }, "native", "");
   const auto = { ...nativeInstall, launch_mode: "" as const };
   assert.equal(launchMode(auto, true), "native");
-  assert.deepEqual(engineRoute(auto, true), { mode: "native", wslDistro: "", wslRepo: "~/quintessentia", root: "C:\Q\engine", python: "C:\Q\engine\.venv\Scripts\python.exe" });
+  assert.deepEqual(engineRoute(auto, true), { mode: "native", wslDistro: "", wslRepo: "~/quintessentia", root, python });
+  assert.equal(engineRoute(auto, true).root.split("\\").length, 3);
   assert.equal(launchMode(DEFAULT_CONFIG, true), "wsl");
   assert.equal(launchMode(DEFAULT_CONFIG, false), "native");
   const both = { ...auto, wsl_python: "/home/u/engine/.venv/bin/python" };
@@ -32,4 +35,19 @@ test("Auto on Windows runs a configured Windows engine instead of WSL; explicit 
   assert.equal(engineRoute(both, true).python, both.wsl_python);
   assert.equal(launchMode({ ...auto, launch_mode: "wsl" }, true), "wsl");
   assert.equal(launchMode({ ...both, launch_mode: "native" }, true), "native");
+});
+
+test("The other engine's library is offered with paths the receiving engine can open", () => {
+  const windowsEngine = { ...DEFAULT_CONFIG, launch_mode: "native" as const, python_path: String.raw`C:\E\python.exe`, quintessentia_root: String.raw`C:\E` };
+  assert.equal(otherRoute(windowsEngine, true)?.mode, "wsl");
+  assert.equal(otherRoute(windowsEngine, false), null);
+  assert.equal(otherRoute({ ...DEFAULT_CONFIG, launch_mode: "wsl" }, true), null);
+  assert.equal(otherRoute({ ...windowsEngine, launch_mode: "wsl" }, true)?.mode, "native");
+  assert.equal(otherRoute({ ...windowsEngine, launch_mode: "wsl" }, true)?.python, windowsEngine.python_path);
+  assert.equal(crossEnginePath("/home/anton/quintessentia/models/m--1", "wsl", "Ubuntu"),
+    String.raw`\\wsl.localhost\Ubuntu\home\anton\quintessentia\models\m--1`);
+  assert.equal(crossEnginePath("/home/anton/m", "wsl", ""), null);
+  assert.equal(crossEnginePath(String.raw`C:\Users\A\AppData\Local\q\engine\models\m--1`, "native", ""),
+    "/mnt/c/Users/A/AppData/Local/q/engine/models/m--1");
+  assert.equal(crossEnginePath("relative/m", "native", ""), null);
 });

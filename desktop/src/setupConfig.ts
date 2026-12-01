@@ -36,3 +36,28 @@ export function engineRoute(cfg: EngineConfig, windows = onWindows()) {
     python: mode === "wsl" ? cfg.wsl_python : cfg.python_path,
   };
 }
+
+/**
+ * The engine on the other side of a Windows PC (WSL when this one is Windows, and the reverse).
+ * Each engine keeps its own model library, so a model downloaded by one is invisible to the other.
+ * Null on Linux, or when no Windows engine is configured while WSL is in use.
+ */
+export function otherRoute(cfg: EngineConfig, windows = onWindows()) {
+  if (!windows) return null;
+  if (launchMode(cfg, windows) === "native") {
+    return { mode: "wsl" as const, wslDistro: cfg.wsl_distro, wslRepo: cfg.wsl_repo, root: cfg.quintessentia_root, python: cfg.wsl_python };
+  }
+  if (!cfg.python_path.trim() && !cfg.quintessentia_root.trim()) return null;
+  return { mode: "native" as const, wslDistro: cfg.wsl_distro, wslRepo: cfg.wsl_repo, root: cfg.quintessentia_root, python: cfg.python_path };
+}
+
+/** A model folder path as the receiving engine sees it: WSL paths through \\wsl.localhost, Windows drives through /mnt. */
+export function crossEnginePath(path: string, from: "wsl" | "native", distro: string): string | null {
+  if (from === "wsl") {
+    if (!path.startsWith("/") || !distro) return null;
+    return "\\\\wsl.localhost\\" + distro + path.replace(/\//g, "\\");
+  }
+  const drive = /^([A-Za-z]):[\\/](.*)$/.exec(path);
+  if (!drive) return null;
+  return `/mnt/${drive[1].toLowerCase()}/${drive[2].replace(/\\/g, "/")}`;
+}

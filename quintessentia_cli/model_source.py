@@ -842,9 +842,9 @@ class DownloadProgress:
     ``\\r``: a terminal overwrites it and the desktop app shows it as the live progress line.
     """
 
-    def __init__(self, folder: Path, total: int | None, *, interval: float = 1.0, stream=None):
+    def __init__(self, folder: Path, total: int | None, *, interval: float = 1.0, stream=None, verb: str = "download"):
         import sys
-        self.folder, self.total, self.interval = Path(folder), total, interval
+        self.folder, self.total, self.interval, self.verb = Path(folder), total, interval, verb
         self.stream = stream if stream is not None else sys.stderr
         self._stop = threading.Event()
         self._thread = None
@@ -871,10 +871,11 @@ class DownloadProgress:
             self._rate = rate if self._rate is None else 0.3*rate + 0.7*self._rate
         self._last = (size, now)
         speed = f" · {_fmt_bytes(self._rate)}/s" if self._rate else ""
+        en, ru = ("Copied", "Скопировано") if self.verb == "copy" else ("Downloaded", "Скачано")
         if self.total:
-            return tr("Downloaded {done} of {total} ({pct:.1f}%){speed}", "Скачано {done} из {total} ({pct:.1f}%){speed}",
+            return tr(en+" {done} of {total} ({pct:.1f}%){speed}", ru+" {done} из {total} ({pct:.1f}%){speed}",
                       done=_fmt_bytes(size), total=_fmt_bytes(self.total), pct=100*size/self.total, speed=speed)
-        return tr("Downloaded {done}{speed}", "Скачано {done}{speed}", done=_fmt_bytes(size), speed=speed)
+        return tr(en+" {done}{speed}", ru+" {done}{speed}", done=_fmt_bytes(size), speed=speed)
 
     def _emit(self) -> None:
         import time

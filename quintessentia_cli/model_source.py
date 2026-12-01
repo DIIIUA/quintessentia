@@ -759,9 +759,162 @@ def _complete_hf_snapshot(folder: Path) -> bool:
     return weights and tokenizer
 
 
+class GGUFVariantRequired(ModelNotFoundError):
+    """A repository holds several GGUF quantizations and none was chosen."""
+
+    def __init__(self, repo_id: str, variants: list[str]):
+        self.repo_id, self.variants = repo_id, variants
+        shown = ", ".join(variants[:12]) + (" …" if len(variants) > 12 else "")
+        super().__init__(f"Select one GGUF variant: {repo_id} has {len(variants)}. Put one file name into the "
+                         f"GGUF file field (CLI: --file NAME or --model {repo_id}::NAME). Available: {shown}")
+
+
+def gguf_variants(files: Iterable[str]) -> list[str]:
+    """One entry per downloadable GGUF variant; split parts are named by their first part."""
+    firsts = {_gguf_download_files(name)[0] for name in files if name.lower().endswith(".gguf")}
+    return sorted(firsts)
+
+
+def hf_repo_files(repo_id: str, revision=None) -> list[str]:
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import HfHubHTTPError, OfflineModeIsEnabled
+    try:
+        return HfApi().list_repo_files(repo_id=repo_id, repo_type="model", revision=revision)
+    except (HfHubHTTPError, OfflineModeIsEnabled, OSError) as exc:
+        raise ModelNotFoundError(f"Cannot access Hugging Face model {repo_id}; check the repository, revision, access and network ({type(exc).__name__})") from exc
+
+
+def select_hf_files(repo_id: str, files: list[str], filename=None) -> list[str]:
+    """GGUF files to fetch (``[]`` = the safetensors checkpoint); raises before any weight download."""
+    selected = _gguf_download_files(filename) if filename else []
+    if selected:
+        if missing := set(selected)-set(files):
+            raise ModelNotFoundError(f"Missing GGUF parts in {repo_id}: {sorted(missing)}")
+        return selected
+    if any(name.endswith(".safetensors") for name in files):
+        return []
+    variants = gguf_variants(files)
+    if not variants:
+        raise UnsupportedModelError(f"{repo_id}: no supported safetensors or GGUF weights")
+    if len(variants) != 1:
+        raise GGUFVariantRequired(repo_id, variants)
+    selected = _gguf_download_files(variants[0])
+    if set(selected)-set(files):
+        raise ModelNotFoundError(f"Incomplete GGUF split in {repo_id}")
+    return selected
+
+
+def _download_folder(repo_id: str, local_dir=None) -> Path:
+    """Where the Hub writes this download, including its ``*.incomplete`` files."""
+    if local_dir is not None:
+        return Path(local_dir)
+    from huggingface_hub import constants
+    from huggingface_hub.file_download import repo_folder_name
+    return Path(constants.HF_HUB_CACHE)/repo_folder_name(repo_id=repo_id, repo_type="model")/"blobs"
+
+
+def _expected_download_bytes(repo_id: str, revision, patterns, ignore_patterns=None) -> int | None:
+    """Total size of the files the download will fetch; ``None`` when the Hub cannot say."""
+    try:
+        from huggingface_hub import HfApi
+        from huggingface_hub.utils import filter_repo_objects
+        entries = [e for e in HfApi().list_repo_tree(repo_id, revision=revision, recursive=True, repo_type="model")
+                   if isinstance(getattr(e, "size", None), int)]
+        chosen = filter_repo_objects(entries, allow_patterns=patterns, ignore_patterns=ignore_patterns,
+                                     key=lambda e: e.path)
+        return sum(e.size for e in chosen) or None
+    except Exception:
+        return None
+
+
+def _fmt_bytes(value: float) -> str:
+    if value >= 2**30:
+        return f"{value/2**30:.2f} GiB"
+    return f"{value/2**20:.1f} MiB" if 0 < value < 10*2**20 else f"{value/2**20:.0f} MiB"
+
+
+class DownloadProgress:
+    """Rewrites one line with the bytes on disk while the Hub downloads.
+
+    The Hub shows its byte bars only on a terminal; the desktop app reads a pipe, where only the
+    file counter remained and stood still on a multi-GB file. Counting bytes in the download folder
+    (finished files plus ``*.incomplete``) works for HTTP and Xet transfers alike. The line ends with
+    ``\\r``: a terminal overwrites it and the desktop app shows it as the live progress line.
+    """
+
+    def __init__(self, folder: Path, total: int | None, *, interval: float = 1.0, stream=None):
+        import sys
+        self.folder, self.total, self.interval = Path(folder), total, interval
+        self.stream = stream if stream is not None else sys.stderr
+        self._stop = threading.Event()
+        self._thread = None
+        self._bars_were_disabled = True
+        self._last = None
+        self._rate = None
+        self._width = 0
+
+    def on_disk(self) -> int:
+        size = 0
+        if self.folder.is_dir():
+            for path in self.folder.rglob("*"):
+                try:
+                    if path.is_file() and path.name != "quintessentia-source.json":
+                        size += path.stat().st_size
+                except OSError:
+                    pass
+        return min(size, self.total) if self.total else size
+
+    def render(self, size: int, now: float) -> str:
+        from .i18n import tr
+        if self._last is not None and now > self._last[1]:
+            rate = max(0.0, (size-self._last[0])/(now-self._last[1]))
+            self._rate = rate if self._rate is None else 0.3*rate + 0.7*self._rate
+        self._last = (size, now)
+        speed = f" · {_fmt_bytes(self._rate)}/s" if self._rate else ""
+        if self.total:
+            return tr("Downloaded {done} of {total} ({pct:.1f}%){speed}", "Скачано {done} из {total} ({pct:.1f}%){speed}",
+                      done=_fmt_bytes(size), total=_fmt_bytes(self.total), pct=100*size/self.total, speed=speed)
+        return tr("Downloaded {done}{speed}", "Скачано {done}{speed}", done=_fmt_bytes(size), speed=speed)
+
+    def _emit(self) -> None:
+        import time
+        line = self.render(self.on_disk(), time.monotonic())
+        padding = " "*max(0, self._width-len(line))
+        self._width = len(line)
+        self.stream.write(line + padding + "\r")
+        self.stream.flush()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._emit()
+
+    def __enter__(self):
+        try:
+            from huggingface_hub.utils import are_progress_bars_disabled, disable_progress_bars
+            self._bars_were_disabled = are_progress_bars_disabled()
+            disable_progress_bars()  # one progress line instead of two fighting over "\r"
+        except ImportError:
+            pass
+        self._emit()
+        self._thread = threading.Thread(target=self._run, name="hf-download-progress", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self._emit()
+        self.stream.write("\n")  # keeps the final count as an ordinary log line
+        self.stream.flush()
+        if not self._bars_were_disabled:
+            from huggingface_hub.utils import enable_progress_bars
+            enable_progress_bars()
+
+
 def hf_snapshot(repo_id: str, allow_download: bool, *, local_dir=None, filename=None, revision=None) -> Path:
     """Returns a local snapshot of ``repo_id`` (downloads it only when ``allow_download``)."""
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import snapshot_download
     from huggingface_hub.errors import HfHubHTTPError, OfflineModeIsEnabled
     from .model_reference import parse_hf_reference
     try:
@@ -790,27 +943,15 @@ def hf_snapshot(repo_id: str, allow_download: bool, *, local_dir=None, filename=
             raise
     if not allow_download:
         raise ModelNotFoundError(f"Cached snapshot for {repo_id} is incomplete; allow downloading or provide a complete local folder")
-    try:
-        files = HfApi().list_repo_files(repo_id=repo_id, repo_type="model", revision=reference.revision)
-    except (HfHubHTTPError, OfflineModeIsEnabled, OSError) as exc:
-        raise ModelNotFoundError(f"Cannot access Hugging Face model {repo_id}; check the repository, revision, access and network ({type(exc).__name__})") from exc
-    if selected:
-        if missing := set(selected)-set(files):
-            raise ModelNotFoundError(f"Missing GGUF parts in {repo_id}: {sorted(missing)}")
-    elif not any(name.endswith(".safetensors") for name in files):
-        ggufs = [name for name in files if name.lower().endswith(".gguf")]
-        if not ggufs:
-            raise UnsupportedModelError(f"{repo_id}: no supported safetensors or GGUF weights")
-        groups = {tuple(_gguf_download_files(name)) for name in ggufs}
-        if len(groups) != 1:
-            raise ModelNotFoundError(f"Select one GGUF variant with --model {repo_id}::filename.gguf; available: {ggufs[:12]}")
-        selected = list(next(iter(groups)))
-        if set(selected)-set(files):
-            raise ModelNotFoundError(f"Incomplete GGUF split in {repo_id}")
+    files = hf_repo_files(repo_id, reference.revision)
+    selected = select_hf_files(repo_id, files, reference.filename)
     patterns = metadata + (selected or ["*.safetensors"])
     print(f"[Quintessentia] Downloading {repo_id}; runtime adaptation and packing follow automatically on load...", flush=True)
+    progress = DownloadProgress(_download_folder(repo_id, local_dir),
+                                _expected_download_bytes(repo_id, reference.revision, patterns, options.get("ignore_patterns")))
     try:
-        downloaded = Path(snapshot_download(repo_id, allow_patterns=patterns, **options))
+        with progress:
+            downloaded = Path(snapshot_download(repo_id, allow_patterns=patterns, **options))
     except (HfHubHTTPError, OfflineModeIsEnabled, OSError) as exc:
         raise ModelNotFoundError(f"Download of {repo_id} failed ({type(exc).__name__}); completed files were retained for retry") from exc
     if selected:

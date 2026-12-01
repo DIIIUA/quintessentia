@@ -82,6 +82,7 @@ def test_download_directory_ownership_and_external_catalog_registration(tmp_path
         (local_dir/"model.safetensors").write_bytes(b"fixture")
         return local_dir
     monkeypatch.setattr(model_hub,"hf_snapshot",downloaded)
+    monkeypatch.setattr(model_hub,"hf_repo_files",lambda repo, revision=None: ["config.json","model.safetensors"])
     path, marker, receipt = model_hub.download_model("https://huggingface.co/owner/model",root,directory=target)
     assert path == target and receipt["status"] == "downloaded"
     assert local_model_candidates(root) == [target]
@@ -95,6 +96,29 @@ def test_download_directory_ownership_and_external_catalog_registration(tmp_path
     assert (target/"model.safetensors").read_bytes() == b"fixture"
 
 
+def test_unchosen_gguf_variant_or_unreachable_repo_leaves_no_model_folder(tmp_path, monkeypatch):
+    from quintessentia_cli import model_hub
+    from quintessentia_cli.model_source import GGUFVariantRequired
+    root = tmp_path/"app"
+    files = ["README.md", "m-IQ3_XXS.gguf", "m-Q4_K_M.gguf", "BF16/m-BF16-00001-of-00002.gguf", "BF16/m-BF16-00002-of-00002.gguf"]
+    monkeypatch.setattr(model_hub, "hf_repo_files", lambda repo, revision=None: files)
+    def no_download(*args, **kwargs):
+        raise AssertionError("hf_snapshot must not run before a variant is chosen")
+    monkeypatch.setattr(model_hub, "hf_snapshot", no_download)
+    with pytest.raises(GGUFVariantRequired) as caught:
+        model_hub.download_model("https://huggingface.co/owner/model-GGUF", root)
+    assert caught.value.variants == ["BF16/m-BF16-00001-of-00002.gguf", "m-IQ3_XXS.gguf", "m-Q4_K_M.gguf"]
+    assert "GGUF file field" in str(caught.value)
+    def offline(repo, revision=None):
+        raise ModelNotFoundError("Cannot access Hugging Face model owner/missing")
+    monkeypatch.setattr(model_hub, "hf_repo_files", offline)
+    with pytest.raises(ModelNotFoundError, match="Cannot access"):
+        model_hub.download_model("owner/missing", root)
+    from quintessentia_cli.runtime_config import model_storage_dir
+    library = model_storage_dir(root)
+    assert not library.exists() or not any(library.iterdir())
+
+
 def test_download_command_really_verifies_runtime_packing(tmp_path, monkeypatch):
     from quintessentia_cli import cli, model_hub
     from test_cpu_independence import tiny_checkpoint
@@ -104,6 +128,7 @@ def test_download_command_really_verifies_runtime_packing(tmp_path, monkeypatch)
         return local_dir
     monkeypatch.setattr(model_hub,"hf_snapshot",downloaded)
     monkeypatch.setattr(model_hub,"register_model",lambda root,folder: None)
+    monkeypatch.setattr(model_hub,"hf_repo_files",lambda repo, revision=None: ["config.json","model.safetensors"])
     output = tmp_path/"result.json"
     assert cli.main(["download","https://huggingface.co/example/tiny","--directory",str(target),
                      "--device","cpu","--weight-format","q6","--json-out",str(output)]) == 0

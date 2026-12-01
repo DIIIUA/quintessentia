@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from .model_reference import parse_hf_reference
-from .model_source import hf_snapshot, ModelNotFoundError
+from .model_source import hf_repo_files, hf_snapshot, ModelNotFoundError, select_hf_files
 from .runtime_config import model_storage_dir
 
 
@@ -44,6 +44,10 @@ def download_model(reference, root, *, directory=None, filename=None, revision=N
             raise ModelNotFoundError("The destination belongs to another revision; choose a new directory")
     elif target.exists() and any(target.iterdir()):
         raise ModelNotFoundError("The download destination is not empty. Choose an empty directory or load its existing model with --model")
+    else:
+        # A new download first asks the Hub what it would fetch, so an inaccessible
+        # repository or an unchosen GGUF variant leaves no empty model folder behind.
+        select_hf_files(ref.repo_id, hf_repo_files(ref.repo_id, ref.revision), ref.filename)
     target.mkdir(parents=True, exist_ok=True)
     receipt = dict(**identity, requested_revision=requested_revision, status="downloading", runtime_subdir=".",
                    adaptation="on_demand", preparation=None)

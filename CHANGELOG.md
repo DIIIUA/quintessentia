@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.2 — 2026-12-01
+
+- Downloads: a Hugging Face repository with several GGUF quantizations no longer leaves an empty model folder. A new download first lists the repository and stops before creating anything when the repository is unreachable or no GGUF file was chosen; the message names the variants and the GGUF file field.
+- Desktop Models screen: a repository link without a chosen file is checked against the Hub first. When it holds several GGUF variants, the screen lists them with their sizes (split parts counted as one variant) and downloads the one you pick. Direct `.gguf` links and safetensors repositories start as before.
+- Download progress: the engine now writes one live line with the bytes on disk, the total and the speed. The Hub shows its byte bars only on a terminal, so the Desktop job panel used to show only a file counter that stood still on a multi-GB file.
+
 ## 2.4.1 — 2026-12-01
 
 - Desktop (Windows and Linux): the chat, Models, Monitor and Server screens can reach a local engine again. The HTTP permission allowed only `http://**` and `https://**`, which tauri-plugin-http 2.9 matches on the default port only, so `http://127.0.0.1:8787/api/info` was rejected with "url not allowed on the configured scope". Explicit `http://*:*` and `https://*:*` entries are added, with a regression test.

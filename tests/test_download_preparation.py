@@ -148,3 +148,26 @@ def test_unavailable_hub_is_a_concise_model_error(tmp_path, monkeypatch):
     monkeypatch.setattr(huggingface_hub, "HfApi", lambda: SimpleNamespace(list_repo_files=unavailable))
     with pytest.raises(ModelNotFoundError, match="Cannot access Hugging Face model"):
         hf_snapshot("example/model", True)
+
+
+def test_download_progress_counts_incomplete_bytes_and_ends_as_a_log_line(tmp_path):
+    import io
+    from quintessentia_cli.i18n import set_lang
+    from quintessentia_cli.model_source import DownloadProgress
+    set_lang("en")
+    partial = tmp_path/".cache"/"huggingface"/"download"/"weights.incomplete"
+    partial.parent.mkdir(parents=True)
+    (tmp_path/"quintessentia-source.json").write_text("{}")
+    partial.write_bytes(b"x"*(256*2**20))
+    stream = io.StringIO()
+    progress = DownloadProgress(tmp_path, 1024*2**20, interval=60, stream=stream)
+    assert progress.on_disk() == 256*2**20
+    first = progress.render(progress.on_disk(), 10.0)
+    assert first == "Downloaded 256 MiB of 1.00 GiB (25.0%)"
+    with open(partial, "ab") as handle:
+        handle.write(b"x"*(256*2**20))
+    assert progress.render(progress.on_disk(), 12.0) == "Downloaded 512 MiB of 1.00 GiB (50.0%) · 128 MiB/s"
+    with DownloadProgress(tmp_path, None, interval=60, stream=stream):
+        pass
+    text = stream.getvalue()
+    assert text.endswith("\r\n") and "Downloaded 512 MiB" in text

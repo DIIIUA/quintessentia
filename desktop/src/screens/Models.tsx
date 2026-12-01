@@ -5,6 +5,7 @@ import { IconDownload } from "../icons";
 import { useT } from "../i18n";
 import { defaultLaunchMode, isNative, jobStart } from "../native";
 import { fmtGiB, useLocalModels } from "../useLocalModels";
+import { listRepoWeights, parseHfRef, RepoWeights } from "../hfVariants";
 import { JobPanel } from "./JobPanel";
 import { ModelMismatch } from "./ModelMismatch";
 
@@ -20,6 +21,8 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
   const [jobTitle, setJobTitle] = useState("");
   const [jobSequence, setJobSequence] = useState(0);
   const [err, setErr] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [choices, setChoices] = useState<RepoWeights | null>(null);
   const lib = useLocalModels(cfg);
   const loaded = engine.status === "online" ? engine.info : undefined;
   const e = loaded?.engine || {};
@@ -43,17 +46,40 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
     }
   }
 
-  const download = () => {
-    const ref = repo.trim();
-    if (!ref) return;
-    runJob(t("Downloading {r}", { r: ref }), [
+  const startDownload = (ref: string, chosen: string) => {
+    setChoices(null);
+    runJob(t("Downloading {r}", { r: chosen ? `${ref} · ${chosen}` : ref }), [
       "download",
       ref,
       "--lang",
       cfg.language,
-      ...(file.trim() ? ["--file", file.trim()] : []),
+      ...(chosen ? ["--file", chosen] : []),
       ...(verify ? [] : ["--no-verify"]),
     ]);
+  };
+
+  // A repository with several GGUF quantizations needs one chosen file. Ask the Hub first and
+  // offer the variants, instead of starting a download the engine would have to refuse.
+  const download = async () => {
+    const ref = repo.trim();
+    if (!ref || checking) return;
+    const chosen = file.trim();
+    const parsed = parseHfRef(ref);
+    if (chosen || !parsed || parsed.file) return startDownload(ref, chosen);
+    setErr("");
+    setChecking(true);
+    try {
+      const weights = await listRepoWeights(parsed);
+      if (!weights.safetensors && weights.variants.length > 1) {
+        setChoices(weights);
+        return;
+      }
+    } catch {
+      // The Hub listing is only a convenience; the engine checks the repository itself.
+    } finally {
+      setChecking(false);
+    }
+    startDownload(ref, "");
   };
 
   const prepare = (name: string) =>
@@ -137,8 +163,11 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
             className="grow"
             placeholder="Qwen/Qwen3-30B-A3B  ·  https://huggingface.co/…"
             value={repo}
-            onChange={(ev) => setRepo(ev.target.value)}
-            onKeyDown={(ev) => ev.key === "Enter" && download()}
+            onChange={(ev) => {
+              setRepo(ev.target.value);
+              setChoices(null);
+            }}
+            onKeyDown={(ev) => ev.key === "Enter" && void download()}
           />
           <input
             style={{ width: 220 }}
@@ -147,14 +176,45 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
             onChange={(ev) => setFile(ev.target.value)}
             title={t("For repos with several GGUF variants: the one file to fetch (split parts come along)")}
           />
-          <button className="btn primary" disabled={!native || !repo.trim()} onClick={download}>
-            <IconDownload /> {t("Download")}
+          <button className="btn primary" disabled={!native || !repo.trim() || checking} onClick={() => void download()}>
+            <IconDownload /> {checking ? t("Checking the repository…") : t("Download")}
           </button>
         </div>
         <label className="field-inline small" style={{ marginTop: 8 }}>
           <input type="checkbox" checked={verify} onChange={(ev) => setVerify(ev.target.checked)} style={{ width: "auto" }} />
           <span>{t("Check the model after download (loads it once on the GPU; slower, needs free VRAM)")}</span>
         </label>
+        {choices && (
+          <div className="variant-choice">
+            <p className="small" style={{ marginTop: 10 }}>
+              {t("{repo} has {n} GGUF variants. Choose one to download:", { repo: choices.repo, n: choices.variants.length })}
+            </p>
+            <div className="modellist">
+              {choices.variants.map((v) => (
+                <div key={v.file} className="modelrow">
+                  <span className="model-badge">GGUF</span>
+                  <div className="grow">
+                    <b className="mono">{v.file}</b>
+                    <div className="muted small">
+                      {fmtGiB(v.bytes)}
+                      {v.parts > 1 ? ` · ${t("{n} parts", { n: v.parts })}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    className="btn ghost"
+                    disabled={!native}
+                    onClick={() => {
+                      setFile(v.file);
+                      startDownload(repo.trim(), v.file);
+                    }}
+                  >
+                    <IconDownload /> {t("Download")}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         {!native && <p className="muted small">{t("Downloads work in the desktop app, not in a browser preview.")}</p>}
         {err && <p className="err small">{err}</p>}
       </section>

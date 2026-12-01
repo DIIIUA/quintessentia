@@ -272,6 +272,9 @@ const RU: Record<string, string> = {
   "Check the model after download (loads it once on the GPU; slower, needs free VRAM)":
     "Проверить модель после скачивания (один раз загрузит её на GPU; дольше, нужна свободная VRAM)",
   "Downloads work in the desktop app, not in a browser preview.": "Скачивание работает в программе, а не в браузерном предпросмотре.",
+  "Checking the repository…": "Проверяю репозиторий…",
+  "{repo} has {n} GGUF variants. Choose one to download:": "В {repo} вариантов GGUF: {n}. Выберите, какой скачать:",
+  "{n} parts": "частей: {n}",
   "Last job": "Последнее задание",
   "Downloads and preparations show their progress here.": "Здесь виден ход скачивания и подготовки.",
   Edit: "Править",

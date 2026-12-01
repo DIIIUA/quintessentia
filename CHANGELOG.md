@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.1 — 2026-12-01
+
+- Desktop (Windows and Linux): the chat, Models, Monitor and Server screens can reach a local engine again. The HTTP permission allowed only `http://**` and `https://**`, which tauri-plugin-http 2.9 matches on the default port only, so `http://127.0.0.1:8787/api/info` was rejected with "url not allowed on the configured scope". Explicit `http://*:*` and `https://*:*` entries are added, with a regression test.
+
 ## 2.4.0 — 2026-11-30
 
 - Preserve the original checked Linux bootstrap inside a non-ELF resource envelope: AppImage's bundler must not patch its bytes. The native supervisor verifies and restores the executable before first launch.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.3 — 2026-12-01
+
+- Desktop on Windows: a Windows engine installed on First launch is now the engine every tab uses. Installing did not change the launch target; only the separate "Use this engine" button did, and the "auto" target meant WSL on Windows. So after a Windows installation the Models tab, the model list and the server could still run through WSL (the job ended with exit code 1 on a laptop without a working WSL).
+- A finished installation started on First launch is adopted at once. "Auto" on Windows now picks a configured Windows engine and WSL only when no Windows engine is configured or a WSL interpreter is; an explicit Server → Advanced → Run in choice still wins.
+- All tabs (Server, Models, Doctor, LAN access, First launch, model list) use one launch rule. First launch no longer sends a Windows Python path to WSL. The Models tab shows where its jobs run.
+
 ## 2.4.2 — 2026-12-01
 
 - Downloads: a Hugging Face repository with several GGUF quantizations no longer leaves an empty model folder. A new download first lists the repository and stops before creating anything when the repository is unreachable or no GGUF file was chosen; the message names the variants and the GGUF file field.

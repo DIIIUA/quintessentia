@@ -1,16 +1,10 @@
 // Engine start / restart shared by the Server and Models tabs.
 import { setEngineUrl } from "./api";
 import { EngineConfig, buildArgv } from "./config";
-import { defaultLaunchMode, engineRunOnce, engineStart, engineStatus, engineStop, networkInfo } from "./native";
+import { engineRunOnce, engineStart, engineStatus, engineStop, networkInfo } from "./native";
+import { engineRoute, launchMode } from "./setupConfig";
 
-const baseArgs = (cfg: EngineConfig, argv: string[]) => ({
-  argv,
-  mode: (cfg.launch_mode || defaultLaunchMode()) as "wsl" | "native",
-  wslDistro: cfg.wsl_distro,
-  wslRepo: cfg.wsl_repo,
-  root: cfg.quintessentia_root,
-  python: (cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_python : cfg.python_path,
-});
+const baseArgs = (cfg: EngineConfig, argv: string[]) => ({ argv, ...engineRoute(cfg) });
 
 let advertiseSupported: boolean | null = null;
 
@@ -33,7 +27,7 @@ async function engineKnowsAdvertise(cfg: EngineConfig): Promise<boolean> {
  */
 export async function launchArgs(cfg: EngineConfig) {
   const argv = buildArgv(cfg, "serve");
-  const mode = cfg.launch_mode || defaultLaunchMode();
+  const mode = launchMode(cfg);
   if (mode === "wsl" && cfg.host === "0.0.0.0" && (await engineKnowsAdvertise(cfg))) {
     try {
       const net = await networkInfo(cfg.port, cfg.wsl_distro);

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Json } from "../api";
 import { EngineConfig, buildArgv, previewCommand } from "../config";
-import { defaultLaunchMode, engineRunOnce, isNative } from "../native";
+import { engineRunOnce, isNative } from "../native";
+import { engineRoute } from "../setupConfig";
 import { EngineState } from "../useEngine";
 import { useT } from "../i18n";
 
@@ -17,7 +18,6 @@ export function Doctor({ engine, cfg }: { engine: EngineState; cfg: EngineConfig
   const [report, setReport] = useState<Json | null>(null);
   const [text, setText] = useState("");
   const [err, setErr] = useState("");
-  const mode = cfg.launch_mode || defaultLaunchMode();
 
   async function runDoctor() {
     setRunning(true);
@@ -26,7 +26,7 @@ export function Doctor({ engine, cfg }: { engine: EngineState; cfg: EngineConfig
       // The report is "  Key : value" lines (JSON to /dev/stdout is refused through the WSL pipe).
       const argv = buildArgv(cfg, "doctor");
       const r = await engineRunOnce(
-        { argv, mode, wslDistro: cfg.wsl_distro, wslRepo: cfg.wsl_repo, root: cfg.quintessentia_root, python: mode === "wsl" ? cfg.wsl_python : cfg.python_path },
+        { argv, ...engineRoute(cfg) },
         240,
       );
       const out = r.stdout || "";

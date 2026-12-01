@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { EngineConfig } from "../config";
-import { NetInfo, defaultLaunchMode, fixPortproxy, isNative, networkInfo } from "../native";
+import { NetInfo, fixPortproxy, isNative, networkInfo } from "../native";
+import { launchMode } from "../setupConfig";
 import { EngineState } from "../useEngine";
 import { useT } from "../i18n";
 
@@ -13,7 +14,7 @@ import { useT } from "../i18n";
 export function LanAccess({ engine, cfg }: { engine: EngineState; cfg: EngineConfig }) {
   const t = useT();
   const native = isNative();
-  const mode = cfg.launch_mode || defaultLaunchMode();
+  const mode = launchMode(cfg);
   const inWsl = mode === "wsl";
   const port = engine.info?.http_port ?? cfg.port;
   const [net, setNet] = useState<NetInfo | null>(null);

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { EngineConfig, previewCommand } from "../config";
 import { connectToLaunched, launchArgs } from "../engineActions";
-import { EngineStatus, defaultLaunchMode, engineLogs, engineStart, engineStatus, engineStop, isNative, portStatus } from "../native";
+import { launchMode } from "../setupConfig";
+import { EngineStatus, engineLogs, engineStart, engineStatus, engineStop, isNative, portStatus } from "../native";
 import { fmtGiB, useLocalModels, useWslDistros } from "../useLocalModels";
 import { useT } from "../i18n";
 
@@ -22,7 +23,7 @@ export function EngineControl({ cfg, onChange }: { cfg: EngineConfig; onChange: 
   const next = useRef(0);
   const logBox = useRef<HTMLPreElement>(null);
   const native = isNative();
-  const mode = cfg.launch_mode || defaultLaunchMode();
+  const mode = launchMode(cfg);
   const models = useLocalModels(cfg);
   const distros = useWslDistros();
 
@@ -238,7 +239,7 @@ export function EngineControl({ cfg, onChange }: { cfg: EngineConfig; onChange: 
           <label className="field-inline">
             <span>{t("Run in")}</span>
             <select value={cfg.launch_mode} onChange={(e) => onChange({ ...cfg, launch_mode: e.target.value as EngineConfig["launch_mode"] })}>
-              <option value="">{t("auto ({m})", { m: defaultLaunchMode() === "wsl" ? "WSL" : t("directly") })}</option>
+              <option value="">{t("auto ({m})", { m: launchMode({ ...cfg, launch_mode: "" }) === "wsl" ? "WSL" : t("directly") })}</option>
               <option value="wsl">WSL</option>
               <option value="native">{t("directly")}</option>
             </select>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { EngineConfig } from "./config";
-import { defaultLaunchMode, engineRunOnce, isNative, wslDistros } from "./native";
+import { engineRunOnce, isNative, wslDistros } from "./native";
+import { engineRoute } from "./setupConfig";
 
 /** One row of `quintessentia.py models --json`. */
 export interface LocalModel {
@@ -19,7 +20,7 @@ type ModelsState = { status: "idle" | "loading" | "ok" | "error"; list: LocalMod
 let cache: ModelsState = { status: "idle", list: [] };
 let activeRoute = "";
 let requestEpoch = 0;
-const routeKey = (cfg: EngineConfig) => JSON.stringify([cfg.launch_mode || defaultLaunchMode(), cfg.wsl_distro, cfg.wsl_repo, cfg.wsl_python, cfg.quintessentia_root, cfg.python_path]);
+const routeKey = (cfg: EngineConfig) => JSON.stringify(engineRoute(cfg));
 export const localModelsSnapshot = () => cache;
 const listeners = new Set<(s: ModelsState) => void>();
 const publish = (s: ModelsState) => {
@@ -36,14 +37,7 @@ export async function loadModels(cfg: EngineConfig) {
   publish({ status: "loading", list: sameRoute ? cache.list : [] });
   try {
     const r = await engineRunOnce(
-      {
-        argv: ["models", "--json", "--lang", cfg.language],
-        mode: cfg.launch_mode || defaultLaunchMode(),
-        wslDistro: cfg.wsl_distro,
-        wslRepo: cfg.wsl_repo,
-        root: cfg.quintessentia_root,
-        python: (cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_python : cfg.python_path,
-      },
+      { argv: ["models", "--json", "--lang", cfg.language], ...engineRoute(cfg) },
       120,
     );
     const start = r.stdout.indexOf("[");

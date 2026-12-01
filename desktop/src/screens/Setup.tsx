@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { EngineConfig } from "../config";
 import { useT } from "../i18n";
-import { defaultLaunchMode, gpuStats, isNative, jobStart, setupCancel, setupLogs, setupStart, setupStatus, SetupResult } from "../native";
-import { adoptSetup } from "../setupConfig";
+import { gpuStats, isNative, jobStart, setupCancel, setupLogs, setupStart, setupStatus, SetupResult } from "../native";
+import { adoptSetup, engineRoute, launchMode } from "../setupConfig";
 import { loadModels, useLocalModels, useWslDistros } from "../useLocalModels";
 import { JobPanel } from "./JobPanel";
 
 export function Setup({ cfg, onChange, onServer }: { cfg: EngineConfig; onChange: (cfg: EngineConfig) => void; onServer: () => void }) {
   const t = useT();
-  const [mode, setMode] = useState<"native" | "wsl">(cfg.launch_mode || defaultLaunchMode());
+  const [mode, setMode] = useState<"native" | "wsl">(launchMode(cfg));
   const [distro, setDistro] = useState(cfg.wsl_distro);
   const [backend, setBackend] = useState<"cpu" | "cuda">(cfg.device === "cpu" ? "cpu" : "cuda");
-  const [modelsDir, setModelsDir] = useState((cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_models_dir : cfg.native_models_dir);
+  const [modelsDir, setModelsDir] = useState(launchMode(cfg) === "wsl" ? cfg.wsl_models_dir : cfg.native_models_dir);
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
@@ -28,6 +28,7 @@ export function Setup({ cfg, onChange, onServer }: { cfg: EngineConfig; onChange
   const [pickTestModel, setPickTestModel] = useState(false);
   const [gpuName, setGpuName] = useState<string | null>(null);
   const next = useRef(0);
+  const installedHere = useRef(false);
   const log = useRef<HTMLPreElement>(null);
   const distros = useWslDistros();
   const models = useLocalModels(cfg, applied);
@@ -66,10 +67,16 @@ export function Setup({ cfg, onChange, onServer }: { cfg: EngineConfig; onChange
 
   async function install() {
     setStarting(true); setError(""); setResult(null); setApplied(false); setVerifiedFor(null);
-    try { await setupStart({ mode, backend, wslDistro: distro, modelsDir }); setRunning(true); }
+    try { await setupStart({ mode, backend, wslDistro: distro, modelsDir }); installedHere.current = true; setRunning(true); }
     catch (e) { setError(String(e)); }
     finally { setStarting(false); }
   }
+  // An installation started here becomes the engine every tab uses as soon as it is verified.
+  // Before, only the "Use this engine" button changed the launch target, so a finished Windows
+  // installation could leave "auto" in place, which on Windows meant WSL for every command.
+  useEffect(() => {
+    if (result && installedHere.current && !applied) { installedHere.current = false; useInstalled(); }
+  }, [result]);
   function useInstalled() {
     if (!result) return;
     const changed = adoptSetup(cfg, result, result.mode, result.wslDistro);
@@ -79,8 +86,7 @@ export function Setup({ cfg, onChange, onServer }: { cfg: EngineConfig; onChange
   async function run(kind: "download" | "verify", title: string, argv: string[]) {
     setError(""); setVerifiedFor(null);
     try {
-      await jobStart({ argv, mode: cfg.launch_mode || defaultLaunchMode(), wslDistro: cfg.wsl_distro, wslRepo: cfg.wsl_repo,
-        root: cfg.quintessentia_root, python: cfg.launch_mode === "wsl" ? cfg.wsl_python : cfg.python_path });
+      await jobStart({ argv, ...engineRoute(cfg) });
       setJob(title); setJobKind(kind); setJobModel(cfg.model); setJobActive(true); setJobId(i => i + 1);
     } catch (e) { setError(String(e)); }
   }

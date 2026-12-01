@@ -3,7 +3,8 @@ import { EngineConfig } from "../config";
 import { EngineState } from "../useEngine";
 import { IconDownload } from "../icons";
 import { useT } from "../i18n";
-import { defaultLaunchMode, isNative, jobStart } from "../native";
+import { isNative, jobStart } from "../native";
+import { engineRoute } from "../setupConfig";
 import { fmtGiB, useLocalModels } from "../useLocalModels";
 import { listRepoWeights, parseHfRef, RepoWeights } from "../hfVariants";
 import { JobPanel } from "./JobPanel";
@@ -27,13 +28,11 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
   const loaded = engine.status === "online" ? engine.info : undefined;
   const e = loaded?.engine || {};
   const native = isNative();
-  const base = {
-    mode: (cfg.launch_mode || defaultLaunchMode()) as "wsl" | "native",
-    wslDistro: cfg.wsl_distro,
-    wslRepo: cfg.wsl_repo,
-    root: cfg.quintessentia_root,
-    python: (cfg.launch_mode || defaultLaunchMode()) === "wsl" ? cfg.wsl_python : cfg.python_path,
-  };
+  const base = engineRoute(cfg);
+  const target =
+    base.mode === "wsl"
+      ? `WSL ${base.wslDistro || t("default distribution")}: ${base.wslRepo}`
+      : `${/Windows/i.test(navigator.userAgent) ? "Windows" : "Linux"}: ${base.root || t("engine folder next to the app")}`;
 
   async function runJob(title: string, argv: string[]) {
     setErr("");
@@ -158,6 +157,7 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
       <section className="card">
         <h2>{t("Download from Hugging Face")}</h2>
         <p className="muted small">{t("Repo as owner/name, a model page or a GGUF file link. Files go to the engine's models/ folder.")}</p>
+        <p className="muted small mono">{t("Runs in {target}", { target })}</p>
         <div className="row gap wrap" style={{ marginTop: 10 }}>
           <input
             className="grow"

@@ -18,8 +18,8 @@ export function ApprovalDialog({ pending }: { pending: PendingApproval | null })
 export function AgentPanel({ run, busy, resume, review }: { run: AgentRun; busy: boolean; resume: () => void; review: (id: string, result: string) => void }) {
   const t = useT();
   return <details className="agent-panel" open={run.status !== "done"}>
-    <summary>{t("Agent")}: {t(run.status)} · {run.steps} {t("steps")} · {run.toolCalls} {t("tools")} · {run.estimatedTokens ? "≈" : ""}{run.tokens} {t("tokens")}</summary>
-    <p>{run.goal}</p>{run.reason && <p className="warn">{run.reason}</p>}
+    <summary>{t("Agent")}: {t(run.status)} · {t("steps: {n}", { n: run.steps })} · {t("tool calls: {n}", { n: run.toolCalls })} · {t("tokens: {n}", { n: (run.estimatedTokens ? "≈" : "") + run.tokens })}</summary>
+    <p>{run.goal}</p>{run.reason && <p className="warn">{t(run.reason)}</p>}
     {run.plan.length > 0 && <ol>{run.plan.map((step, i) => <li key={i}>{step.status === "completed" ? "✓" : step.status === "in_progress" ? "◉" : "○"} {step.title}</li>)}</ol>}
     <div className="tool-journal">{run.journal.map(record => <details key={record.id}><summary>{record.tool} · {t(record.status)} · {new Date(record.at).toLocaleTimeString()}</summary>
       <pre>{JSON.stringify(record.arguments, null, 2)}</pre><pre>{record.result}</pre>

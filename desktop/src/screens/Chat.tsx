@@ -11,7 +11,8 @@ import { GpuState } from "../useGpu";
 import { LiveRun, LiveStats, idleRun } from "./LiveStats";
 
 import { Attachment, ChatMeta, SUMMARY_ACK, SUMMARY_USER, Turn, Variant, loadChat, saveChat, uid, withAttachments } from "../chats";
-import { HarmonySplitter, Piece } from "../harmony";
+import { Piece } from "../harmony";
+import { AnswerSplitter, splitThinkTags } from "../thinkTags";
 import { invoke } from "@tauri-apps/api/core";
 import { useOptions } from "../options";
 import { AgentRun, createRun, runAgentTurn, runContext } from "../agent";
@@ -53,7 +54,13 @@ function chatToMarkdown(title: string, turns: Turn[], t: (s: string) => string):
   return out.join("\n");
 }
 
-const variantOf = (t: Turn): Variant => t.variants?.[t.cur ?? 0] ?? { text: t.text, thinking: "" };
+const variantOf = (t: Turn): Variant => {
+  const v = t.variants?.[t.cur ?? 0] ?? { text: t.text, thinking: "" };
+  // Chats saved from engines before 2.4.5 may hold SmolLM3's `<think>` block inside the answer.
+  if (v.thinking || !v.text.trimStart().startsWith("<think>")) return v;
+  const { thinking, answer } = splitThinkTags(v.text);
+  return { ...v, thinking, text: answer };
+};
 
 export function Chat({
   engine,
@@ -363,8 +370,8 @@ export function Chat({
     setBusy(true);
     const c = new AbortController();
     ctrl.current = c;
-    // GPT-OSS (Harmony) puts its reasoning into the answer text; route it where it belongs.
-    const harmony = new HarmonySplitter();
+    // A model-opened `<think>` block and GPT-OSS (Harmony) put reasoning into the answer text; route it where it belongs.
+    const harmony = new AnswerSplitter();
     const route = (pieces: Piece[]) => {
       for (const p of pieces) {
         if (p.kind === "thinking") {
@@ -633,7 +640,7 @@ export function Chat({
     setBusy(true);
     const c = new AbortController();
     ctrl.current = c;
-    const harmony = new HarmonySplitter();
+    const harmony = new AnswerSplitter();
     let summary = "";
     try {
       const sys = [globalInstructions, meta.instructions].map((s) => (s || "").trim()).filter(Boolean).join("\n\n");
@@ -768,7 +775,7 @@ export function Chat({
         </div>
         <label className="row small"><input type="checkbox" checked={options.agentEnabled} disabled={busy} onChange={e => setOptions({ ...options, agentEnabled: e.target.checked })} />{t("Agent")}</label>
         <input className="in-chat-search" aria-label={t("Search this chat")} placeholder={t("Search this chat")} value={chatQuery} onChange={e => setChatQuery(e.target.value)} />
-        <button className="iconbtn" title={t("Quote selection")} onMouseDown={e => e.preventDefault()} onClick={() => { const text = window.getSelection()?.toString(); if (text) { setInput(previous => previous + "\n" + text.split("\n").map(line => "> " + line).join("\n") + "\n\n"); composerRef.current?.focus(); } }}>{t("Quote")}</button>
+        <button className="btn ghost" title={t("Quote selection")} onMouseDown={e => e.preventDefault()} onClick={() => { const text = window.getSelection()?.toString(); if (text) { setInput(previous => previous + "\n" + text.split("\n").map(line => "> " + line).join("\n") + "\n\n"); composerRef.current?.focus(); } }}>{t("Quote")}</button>
         <div className="menuwrap">
           <button className="iconbtn" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen} aria-label={t("Chat menu")} title={t("Chat menu")}>
             ⋯
@@ -897,8 +904,8 @@ export function Chat({
                     return { ...value, agent: state, toolMessages: runContext(state) };
                   })} />}
                 {x.role === "assistant" && v.thinking ? (
-                  <details className="thinking" open={!!streamingHere && !v.text}>
-                    <summary>{t("Reasoning")}</summary>
+                  <details className="thinking">
+                    <summary>{streamingHere && !v.text ? t("Reasoning") + " · " + t("thinking") + "…" : t("Reasoning")}</summary>
                     <pre>{v.thinking}</pre>
                   </details>
                 ) : null}

@@ -12,7 +12,7 @@ type PortState = "checking" | "free" | "forwarded" | "busy" | "unknown";
  * Start / stop the engine and show its log. Polls only while this card is on screen.
  * The engine runs in WSL (Windows) or directly (Linux).
  */
-export function EngineControl({ cfg, onChange }: { cfg: EngineConfig; onChange: (c: EngineConfig) => void }) {
+export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: EngineConfig; onChange: (c: EngineConfig) => void; externalOnline?: boolean }) {
   const t = useT();
   const [status, setStatus] = useState<EngineStatus>({ running: false });
   const [lines, setLines] = useState<string[]>([]);
@@ -155,13 +155,15 @@ export function EngineControl({ cfg, onChange }: { cfg: EngineConfig; onChange: 
     <section className="card">
       <div className="row between">
         <h2>{t("Engine")}</h2>
-        <span className={`pill ${status.running ? "ok" : exited ? "bad" : ""}`}>
+        <span className={`pill ${status.running || externalOnline ? "ok" : exited ? "bad" : ""}`}>
           <i />
           {status.running
             ? t("running") + (status.pid ? ` · PID ${status.pid}` : "")
-            : exited
-              ? t("exited with code {c}", { c: status.exitCode ?? "?" })
-              : t("not running")}
+            : externalOnline
+              ? t("running outside the app")
+              : exited
+                ? t("exited with code {c}", { c: status.exitCode ?? "?" })
+                : t("not running")}
         </span>
       </div>
 

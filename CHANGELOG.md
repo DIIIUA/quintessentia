@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.4.5 — 2026-12-02
+
+- Reasoning stays out of the answer for models whose chat template leaves `<think>` to the model (SmolLM3 with `/think`: the prompt ends at `assistant\n` and the model opens the block itself). The engine expected the block to be opened by the prompt, so the whole reasoning, tags included, arrived as the answer. The engine's stream splitter now moves a leading model-opened `<think>…</think>` block into `reasoning_content`, also when the tag is split across tokens; `<think>` later in an answer stays ordinary text. This applies to the Desktop chat, the LAN web chat and `ask`.
+- Desktop chat: the Reasoning block is folded by default and shows "Reasoning · thinking…" while the model thinks, so only the answer is in view. The app also splits a leading `<think>` block itself, so older engines and chats saved before this release show the answer only.
+- Small interface fixes:
+  - **Workbench agent limits:** fields no longer overlap (a 220 px field minimum overflowed 180 px grid columns).
+  - **Chat header:** at the minimum window width the controls wrap instead of shrinking the chat title to two letters. The Quote button uses the regular button style.
+  - **Server tab:** the engine card says "running outside the app" when an external engine answers, instead of "not running".
+  - **Agent panel:** step, tool-call and token counts read correctly in Russian, and stop reasons are translated.
+  - **Russian interface:** it consistently uses the formal «вы».
+  - **Models tab:** the "Runs in" line reads cleanly.
+
 ## 2.4.4 — 2026-12-01
 
 - Desktop on Windows: the WSL and Windows engines keep separate model libraries, so a model downloaded by one was invisible to the other and the Models tab showed "No models found". The Models tab now has a section for the other engine's models: on request it lists them, and **Copy here** copies a model folder into this engine's library with live progress, leaving the original in place. The list is asked only on request, so a Windows session does not boot WSL by itself.

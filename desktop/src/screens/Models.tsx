@@ -31,8 +31,8 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
   const base = engineRoute(cfg);
   const target =
     base.mode === "wsl"
-      ? `WSL ${base.wslDistro || t("default distribution")}: ${base.wslRepo}`
-      : `${/Windows/i.test(navigator.userAgent) ? "Windows" : "Linux"}: ${base.root || t("engine folder next to the app")}`;
+      ? `WSL (${base.wslDistro || t("default distribution")}) · ${base.wslRepo}`
+      : `${/Windows/i.test(navigator.userAgent) ? "Windows" : "Linux"} · ${base.root || t("engine folder next to the app")}`;
   const other = otherRoute(cfg);
   const otherName = other?.mode === "wsl" ? "WSL" : "Windows";
   const distros = useWslDistros();

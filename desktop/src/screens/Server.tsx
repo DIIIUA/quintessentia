@@ -77,7 +77,7 @@ export function Server({ engine, cfg, onChange }: { engine: EngineState; cfg: En
 
       <ModelMismatch engine={engine} cfg={cfg} />
 
-      <EngineControl cfg={cfg} onChange={onChange} />
+      <EngineControl cfg={cfg} onChange={onChange} externalOnline={running} />
 
       <LanAccess engine={engine} cfg={cfg} />
 

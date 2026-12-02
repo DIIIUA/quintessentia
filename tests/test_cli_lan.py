@@ -36,6 +36,17 @@ def test_think_splitter_without_thinking_phase():
     assert answer == "Direct answer"
 
 
+def test_think_splitter_moves_a_model_opened_think_block_out_of_the_answer():
+    # SmolLM3 with /think: the prompt ends at `assistant\n`, the model writes `<think>` itself.
+    thinking, answer = _run_splitter(["\n<th", "ink>\nPlan", " it.\n</think>\n", "\nDone."], start_in_thinking=False)
+    assert thinking == "Plan it.\n"
+    assert answer == "Done."
+    # An answer that merely starts like the tag, or mentions it later, stays an answer.
+    assert _run_splitter(["<", "b>bold</b>"], start_in_thinking=False) == ("", "<b>bold</b>")
+    assert _run_splitter(["Use <think> tags"], start_in_thinking=False) == ("", "Use <think> tags")
+    assert _run_splitter(["<th"], start_in_thinking=False) == ("", "<th")
+
+
 def test_spec_lookup_proposes_tokens_after_repeated_suffix():
     history = [1, 2, 3, 4, 9, 9, 1, 2, 3]
     assert quintessentia_spec_lookup(history, max_drafts=2) == [4, 9]

@@ -1829,18 +1829,41 @@ class QuintessentiaKVPrefixSession:
 class _IncrementalThinkSplitter:
     """UTF-8 & tag-boundary-safe splitter emitting `("thinking"|"answer", text_delta)`."""
 
+    OPEN_TAG = "<think>"
     CLOSE_TAG = "</think>"
 
     def __init__(self, start_in_thinking: bool):
         self.phase = "thinking" if start_in_thinking else "answer"
         self.buf = ""
         self._strip_leading_newlines = False
+        # Templates such as SmolLM3's leave `<think>` to the model: the prompt ends at
+        # `assistant\n` and the reasoning block opens in the generated text itself.
+        self._may_open = not start_in_thinking
+        self._strip_think_newlines = False
 
     def push(self, new_text: str, final: bool = False) -> list[tuple[str, str]]:
         if not new_text and not final:
             return []
         self.buf += new_text
         out: list[tuple[str, str]] = []
+
+        if self._may_open:
+            head = self.buf.lstrip()
+            if head.startswith(self.OPEN_TAG):
+                self.buf = head[len(self.OPEN_TAG) :]
+                self.phase = "thinking"
+                self._may_open = False
+                self._strip_think_newlines = True
+            elif self.OPEN_TAG.startswith(head) and not final:
+                return out  # still may become `<think>`
+            else:
+                self._may_open = False
+
+        if self.phase == "thinking" and self._strip_think_newlines:
+            self.buf = self.buf.lstrip("\r\n")
+            if not self.buf and not final:
+                return out
+            self._strip_think_newlines = False
 
         if self.phase == "thinking":
             idx = self.buf.find(self.CLOSE_TAG)

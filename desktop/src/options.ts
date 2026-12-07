@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import type { EngineConfig } from "./config";
+import { isNative } from "./native";
 
 export interface McpServer {
   id: string; name: string; transport: "stdio" | "http"; command?: string; args?: string[];
@@ -31,17 +33,62 @@ export const DEFAULT_OPTIONS: DesktopOptions = {
   notifications: false, closeToTray: false, highContrast: false,
   autoBackup: true, backupEveryMinutes: 5, backupKeep: 7, presets: [],
 };
+let overflowOptions: DesktopOptions | null = null;
+let nativeHydrated = false;
+
 export function loadOptions(): DesktopOptions {
-  try { return { ...DEFAULT_OPTIONS, ...JSON.parse(localStorage.getItem("q.options.v1") || "{}") }; }
-  catch { return { ...DEFAULT_OPTIONS }; }
+  try {
+    const raw = localStorage.getItem("q.options.v1");
+    if (raw) return { ...DEFAULT_OPTIONS, ...JSON.parse(raw) };
+  } catch {
+    /* localStorage unavailable or corrupted */
+  }
+  return overflowOptions ? { ...DEFAULT_OPTIONS, ...overflowOptions } : { ...DEFAULT_OPTIONS };
 }
+
 export function saveOptions(options: DesktopOptions) {
-  localStorage.setItem("q.options.v1", JSON.stringify(options));
+  const raw = JSON.stringify(options);
+  try {
+    localStorage.setItem("q.options.v1", raw);
+    overflowOptions = null;
+  } catch {
+    // Large skills or ComfyUI workflow graphs (>5 MiB) exceed WebView localStorage quota; clear stale entry and rely on overflow + native store.
+    overflowOptions = options;
+    try { localStorage.removeItem("q.options.v1"); } catch { /* ignore */ }
+  }
+  if (isNative()) {
+    void invoke("store_write", { name: "workbench-options.json", content: raw }).catch(() => {});
+  }
   if (typeof window !== "undefined") window.dispatchEvent(new Event("q.options"));
 }
+
 export function useOptions(): [DesktopOptions, (next: DesktopOptions) => void] {
   const [options, setOptions] = useState(loadOptions);
-  useEffect(() => { const change = () => setOptions(loadOptions()); window.addEventListener("q.options", change); return () => window.removeEventListener("q.options", change); }, []);
+  useEffect(() => {
+    const change = () => setOptions(loadOptions());
+    window.addEventListener("q.options", change);
+    if (isNative() && !nativeHydrated) {
+      nativeHydrated = true;
+      void invoke<string | null>("store_read", { name: "workbench-options.json" })
+        .then((raw) => {
+          if (!raw) return;
+          let hasLocal = false;
+          try { hasLocal = Boolean(localStorage.getItem("q.options.v1")); } catch { /* ignore */ }
+          if (!hasLocal) {
+            const parsed = { ...DEFAULT_OPTIONS, ...JSON.parse(raw) };
+            try {
+              localStorage.setItem("q.options.v1", raw);
+              overflowOptions = null;
+            } catch {
+              overflowOptions = parsed;
+            }
+            window.dispatchEvent(new Event("q.options"));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => window.removeEventListener("q.options", change);
+  }, []);
   return [options, saveOptions];
 }
 export const uid = () => globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);

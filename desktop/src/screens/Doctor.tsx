@@ -5,6 +5,7 @@ import { engineRunOnce, isNative } from "../native";
 import { engineRoute } from "../setupConfig";
 import { EngineState } from "../useEngine";
 import { useT } from "../i18n";
+import { IconCheck, IconCopy } from "../icons";
 
 
 /** Diagnostics: the pre-launch `doctor` (no model loaded), the engine's calibration, plan and limits. */
@@ -14,9 +15,11 @@ export function Doctor({ engine, cfg }: { engine: EngineState; cfg: EngineConfig
   const lim = engine.info?.limits || {};
   const plan = e.vram_plan || {};
   const calib: Json | undefined = (engine.info as Json | undefined)?.calibration;
+  const preflight: Json | undefined = engine.info?.doctor_preflight || undefined;
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<Json | null>(null);
   const [text, setText] = useState("");
+  const [copiedReport, setCopiedReport] = useState(false);
   const [err, setErr] = useState("");
 
   async function runDoctor() {
@@ -78,10 +81,85 @@ export function Doctor({ engine, cfg }: { engine: EngineState; cfg: EngineConfig
         {text && (
           <details className="advanced">
             <summary>{t("Full report")}</summary>
+            <div className="row" style={{ marginBottom: 6 }}>
+              <button
+                className="btn ghost sm"
+                onClick={() => {
+                  void navigator.clipboard.writeText(text).then(() => {
+                    setCopiedReport(true);
+                    window.setTimeout(() => setCopiedReport(false), 1500);
+                  }).catch(() => {});
+                }}
+              >
+                {copiedReport ? <><IconCheck small /> {t("Copied")}</> : <><IconCopy small /> {t("Copy report")}</>}
+              </button>
+            </div>
             <pre className="enginelog" style={{ height: 260 }}>{text}</pre>
           </details>
         )}
       </section>
+
+      {preflight && (
+        <section className="card">
+          <div className="row between wrap gap">
+            <h2>{t("Server startup preflight (automatic)")}</h2>
+            <span className={`pill ${preflight.ok ? "ok" : "warn"}`}>
+              <i />
+              {preflight.ok ? t("advisory baseline ready") : t("advisory with notes")}
+            </span>
+          </div>
+          <p className="muted small">
+            {t("Updated automatically by doctor right before server launch as approximate, non-mandatory starting data.")}
+            {preflight.generated_at ? ` · ${new Date(Number(preflight.generated_at) * 1000).toLocaleTimeString()}` : ""}
+          </p>
+          <dl className="kv cols-2" style={{ marginTop: 8 }}>
+            <dt>{t("GPU / execution")}</dt>
+            <dd>{preflight.gpu_name || "NONE"} ({preflight.execution_device || "auto"})</dd>
+            {preflight.comparison?.predicted_ram_requested_mib != null && (
+              <>
+                <dt>{t("RAM pool (est. → live)")}</dt>
+                <dd>
+                  {(Number(preflight.comparison.predicted_ram_requested_mib) / 1024).toFixed(2)} GiB →{" "}
+                  {preflight.comparison.actual_ram_locked_mib != null
+                    ? `${(Number(preflight.comparison.actual_ram_locked_mib) / 1024).toFixed(2)} GiB`
+                    : "—"}
+                </dd>
+              </>
+            )}
+            {preflight.comparison?.predicted_resident_layers != null && (
+              <>
+                <dt>{t("Resident layers (est. → live)")}</dt>
+                <dd>
+                  {preflight.comparison.predicted_resident_layers}/{preflight.comparison.layers_total ?? "?"} →{" "}
+                  {preflight.comparison.actual_resident_layers ?? "—"}/{preflight.comparison.layers_total ?? "?"}
+                </dd>
+              </>
+            )}
+            {preflight.comparison?.predicted_q1_planes != null && (
+              <>
+                <dt>{t("Q1 planes (est. → live)")}</dt>
+                <dd>
+                  k={preflight.comparison.predicted_q1_planes} →{" "}
+                  {preflight.comparison.actual_q1_planes != null ? `k=${preflight.comparison.actual_q1_planes}` : "—"}
+                </dd>
+              </>
+            )}
+            {preflight.mtp_diagnostics_line && (
+              <>
+                <dt>{t("MTP diagnosis")}</dt>
+                <dd>{preflight.mtp_diagnostics_line}</dd>
+              </>
+            )}
+          </dl>
+          {Array.isArray(preflight.warnings) && preflight.warnings.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              {preflight.warnings.map((w: string, idx: number) => (
+                <p key={idx} className="warn-text small">{w}</p>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       <div className="cols">
         <section className="card">

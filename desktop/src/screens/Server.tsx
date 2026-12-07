@@ -6,6 +6,7 @@ import { LanAccess } from "./LanAccess";
 import { ModelMismatch } from "./ModelMismatch";
 import { EngineState } from "../useEngine";
 import { useT } from "../i18n";
+import { toast } from "../toast";
 
 function readKey(): string {
   try {
@@ -60,9 +61,16 @@ export function Server({ engine, cfg, onChange }: { engine: EngineState; cfg: En
   const saveConn = () => {
     setEngineUrl(url.trim() || "http://127.0.0.1:8787");
     writeKey(connKey.trim());
+    toast(t("Connection settings saved."), "ok");
   };
 
   const running = engine.status === "online";
+  const engSnap = info?.engine;
+  const engineFailed = Boolean(running && engSnap?.failed);
+  const vp = engSnap?.vram_plan;
+  const partialLayers = Boolean(
+    running && vp && !vp.full_residency && Number(vp.resident_layers) > 0 && Number(vp.resident_layers) < Number(vp.layers_total),
+  );
   const restartNeeded = running && !!info && info.require_auth !== cfg.require_auth;
 
   return (
@@ -77,7 +85,15 @@ export function Server({ engine, cfg, onChange }: { engine: EngineState; cfg: En
 
       <ModelMismatch engine={engine} cfg={cfg} />
 
-      <EngineControl cfg={cfg} onChange={onChange} externalOnline={running} />
+      <EngineControl
+        cfg={cfg}
+        onChange={onChange}
+        externalOnline={running}
+        preflight={info?.doctor_preflight ?? null}
+        engineFailed={engineFailed}
+        failureReason={typeof engSnap?.failure_reason === "string" ? engSnap.failure_reason : undefined}
+        partialLayers={partialLayers}
+      />
 
       <LanAccess engine={engine} cfg={cfg} />
 
@@ -181,8 +197,15 @@ export function Server({ engine, cfg, onChange }: { engine: EngineState; cfg: En
 
 export function StatusPill({ engine }: { engine: EngineState }) {
   const t = useT();
-  const cls = engine.status === "online" ? "ok" : engine.status === "connecting" ? "wait" : "bad";
-  const txt = engine.status === "online" ? t("engine running") : engine.status === "connecting" ? t("connecting…") : t("engine not responding");
+  const failed = engine.status === "online" && Boolean(engine.info?.engine?.failed);
+  const cls = failed ? "bad" : engine.status === "online" ? "ok" : engine.status === "connecting" ? "wait" : "bad";
+  const txt = failed
+    ? t("engine error")
+    : engine.status === "online"
+      ? t("engine running")
+      : engine.status === "connecting"
+        ? t("connecting…")
+        : t("engine not responding");
   return (
     <span className={`pill ${cls}`}>
       <i />

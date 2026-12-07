@@ -134,10 +134,18 @@ export function useTelemetry(chatGenerating: boolean, engineOnline: boolean, fas
           s.history = [...s.history, Number(d.tok_s)].slice(-60);
         }
         if (!liveNow && s.endedAt == null) s.endedAt = now;
-        if (turn > 0 && key !== s.baseline && !s.warmup.has(key) && phase !== "READY") {
+        const tokCount = Number(d.tokens) || 0;
+        if (
+          turn > 0 &&
+          key !== s.baseline &&
+          !s.warmup.has(key) &&
+          phase !== "READY" &&
+          phase !== "IDLE" &&
+          (liveNow || tokCount > 0 || s.turns.has(key))
+        ) {
           const prev = s.turns.get(key);
           s.turns.set(key, {
-            tokens: Math.max(prev?.tokens ?? 0, Number(d.tokens) || 0),
+            tokens: Math.max(prev?.tokens ?? 0, tokCount),
             prompt: Number(d.prompt_tokens) || prev?.prompt || 0,
             external,
           });

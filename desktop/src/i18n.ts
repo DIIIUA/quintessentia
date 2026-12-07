@@ -503,6 +503,107 @@ const RU: Record<string, string> = {
   "No data: the engine is not connected.": "Нет данных: движок не подключён.",
   "Engine VRAM plan": "План VRAM движка",
   "No data: the engine is not connected or the plan is not built.": "Нет данных: движок не подключён или план не построен.",
+
+  // WSL memory advisor
+  "{g} GB (Windows 50% default)": "{g} ГБ (по умолчанию Windows 50%)",
+  "auto for {h} GB PC: {r} GB": "авто для ПК {h} ГБ: {r} ГБ",
+  "Saving…": "Сохранение…",
+  "Set {r} GB in .wslconfig": "Поставить {r} ГБ в .wslconfig",
+  "Restarting WSL…": "Перезапуск WSL…",
+  "Restart WSL": "Перезапустить WSL",
+  "WSL limit ({c} GB) is higher than recommended ({r} GB) for {h} GB RAM. Together with 90% VRAM this can exhaust Windows commit and cause OOM or a black screen.":
+    "Лимит WSL ({c} ГБ) выше рекомендованного ({r} ГБ) для ПК с {h} ГБ RAM. Вместе с 90% VRAM это может исчерпать Windows commit и вызвать OOM или чёрный экран.",
+  "WSL is limited to {c} GB. Recommended for this PC: {r} GB (Windows will page out idle apps when the engine starts).":
+    "WSL ограничен {c} ГБ. Рекомендуемо для этого ПК: {r} ГБ (Windows выгрузит фоновые приложения при старте движка).",
+  "Windows commit limit ({l} GB) is tight for WSL + 90% VRAM (recommended at least {m} GB). Keep the Windows pagefile enabled.":
+    "Лимит коммита Windows ({l} ГБ) впритык для WSL + 90% VRAM (рекомендуется от {m} ГБ). Не отключай файл подкачки Windows.",
+  "Saved memory={g}GB to {p}. Restart WSL so Linux sees the new limit.":
+    "Записано memory={g}GB в {p}. Перезапусти WSL, чтобы Linux увидел новый лимит.",
+  "WSL restarted. The new memory limit will take effect on the next engine start.":
+    "WSL перезапущен. Новый лимит памяти применится при следующем запуске движка.",
+
+  // Doctor preflight -> server handoff
+  "Server startup preflight (automatic)": "Предпусковая проверка сервера (автоматически)",
+  "advisory baseline ready": "ориентир готов",
+  "advisory with notes": "ориентир с заметками",
+  "Updated automatically by doctor right before server launch as approximate, non-mandatory starting data.":
+    "Обновлено доктором прямо перед запуском сервера как примерные, необязательные отправные данные.",
+  "GPU / execution": "GPU / режим запуска",
+  "RAM pool (est. → live)": "RAM-пул (прогноз → факт)",
+  "Resident layers (est. → live)": "Резидентные слои (прогноз → факт)",
+  "Q1 planes (est. → live)": "Плоскости Q1 (прогноз → факт)",
+  "MTP diagnosis": "Диагностика MTP",
+  "Doctor preflight (advisory)": "Предпусковой doctor (ориентир)",
+  ready: "готово",
+  notes: "есть заметки",
+  layers: "слоёв",
+
+  // IDE UX polish
+  "auto: WSL memory or host RAM (commit-safe)": "авто: память WSL или RAM Windows (с защитой коммита)",
+  "Agent & workspace": "Агент и папка",
+  "MCP & skills": "MCP и навыки",
+  "Media & voice": "Медиа и голос",
+  "Presets & appearance": "Профили и вид",
+  "Logs & terminal": "Журнал и терминал",
+  "Copy command": "Копировать команду",
+  "Copy log": "Копировать лог",
+  "Clear log": "Очистить лог",
+  "Select chats": "Выбрать чаты",
+  "Done": "Готово",
+  "Open Server": "Открыть Сервер",
+  "No model": "Нет модели",
+  "New preset name…": "Название профиля…",
+  "Folder name…": "Имя папки…",
+  "No requests recorded yet.": "Запросов в этом сеансе пока нет.",
+  "Terminal output appears here.": "Вывод терминала появится здесь.",
+
+  // Wave 2: SSD swap editor, log folder, model deletion, inline confirms
+  "Swap size must be between 0 and 128 GB.": "Размер swap должен быть от 0 до 128 ГБ.",
+  "Saved WSL swap settings to {p}. Restart WSL to apply.": "Настройки swap WSL сохранены в {p}. Перезапусти WSL, чтобы применить.",
+  "free {g} GB": "свободно {g} ГБ",
+  "Linux swap on fast SSD (.wslconfig)": "Swap Linux на быстром SSD (.wslconfig)",
+  "Put swap.vhdx on your fastest NVMe SSD so Linux paging gets full SSD speed while Windows pagefile can stay on a secondary drive.":
+    "Размести swap.vhdx на самом быстром NVMe SSD, чтобы файл подкачки Linux получал всю скорость SSD, пока pagefile Windows остаётся на втором диске.",
+  "Swap (GB)": "Swap (ГБ)",
+  "Swap file": "Файл swap",
+  "Save swap": "Сохранить swap",
+  "Open log folder": "Открыть папку логов",
+  "Open folder": "Открыть папку",
+  "Deleted model: {m}": "Модель удалена: {m}",
+  "Deleting…": "Удаляю…",
+  "Confirm delete": "Подтвердить удаление",
+  "Stop the engine before deleting a model": "Останови движок перед удалением модели",
+  "Delete model from disk": "Удалить модель с диска",
+  "Confirm restore": "Подтвердить откат",
+  "Observed result…": "Фактический результат…",
+  "Connection settings saved.": "Настройки подключения сохранены.",
+  "Copy report": "Копировать отчёт",
+  "Waiting for GPU data…": "Ожидание данных GPU…",
+
+  // Wave 3: Functional & mechanism audit additions
+  "Running on CPU": "Работает на CPU",
+  "Applies immediately to new messages": "Действует сразу для новых сообщений",
+  "Free VRAM: {f} GB": "Свободно VRAM: {f} ГБ",
+  Think: "Думать",
+  "Clears the engine's parked KV session cache without restarting the model.":
+    "Очищает припаркованный KV-кэш сессии движка без перезапуска модели.",
+  "Engine KV session cache cleared.": "KV-кэш сессии движка очищен.",
+  "Reset KV cache": "Сбросить KV-кэш",
+  "Max tokens (0 = auto)": "Макс. токенов (0 = авто)",
+  "Active Q1 depth: K={k}": "Активная глубина Q1: K={k}",
+  "Pick active depth K dynamically by KL accuracy target": "Подобрать активную глубину K динамически по порогу точности KL",
+  "Auto-KL selected K={k}": "Auto-KL выбрал K={k}",
+  "Stopped at token limit.": "Остановлено по лимиту токенов.",
+  "Continue from where you stopped.": "Продолжи с того места, где остановился.",
+  Continue: "Продолжить",
+  "Resume queue": "Продолжить очередь",
+  "VRAM used by other apps": "VRAM занята другими программами",
+  Speculation: "Спекуляция",
+  "Disk streaming": "Чтение с диска",
+  "Trash emptied ({n} KB freed).": "Корзина очищена (освобождено {n} КБ).",
+  "Empty trash": "Очистить корзину",
+  "engine error": "сбой движка",
+  "Engine runtime hit an internal error. Restart the engine.": "В рантайме движка произошла внутренняя ошибка. Перезапусти движок.",
 };
 
 import { WORKBENCH_RU } from "./workbenchRU";

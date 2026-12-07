@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import { Json } from "../api";
 import { EngineConfig, previewCommand } from "../config";
 import { connectToLaunched, launchArgs } from "../engineActions";
+import { IconCheck, IconCopy, IconFolder } from "../icons";
 import { launchMode } from "../setupConfig";
-import { EngineStatus, engineLogs, engineStart, engineStatus, engineStop, isNative, portStatus } from "../native";
+import { EngineStatus, GpuProcess, engineLogs, engineStart, engineStatus, engineStop, gpuProcesses, isNative, openLogsDir, portStatus } from "../native";
 import { fmtGiB, useLocalModels, useWslDistros } from "../useLocalModels";
 import { useT } from "../i18n";
+import { WslMemoryCard } from "./WslMemoryCard";
 
 type PortState = "checking" | "free" | "forwarded" | "busy" | "unknown";
 
@@ -12,14 +15,32 @@ type PortState = "checking" | "free" | "forwarded" | "busy" | "unknown";
  * Start / stop the engine and show its log. Polls only while this card is on screen.
  * The engine runs in WSL (Windows) or directly (Linux).
  */
-export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: EngineConfig; onChange: (c: EngineConfig) => void; externalOnline?: boolean }) {
+export function EngineControl({
+  cfg,
+  onChange,
+  externalOnline = false,
+  preflight = null,
+  engineFailed = false,
+  failureReason,
+  partialLayers = false,
+}: {
+  cfg: EngineConfig;
+  onChange: (c: EngineConfig) => void;
+  externalOnline?: boolean;
+  preflight?: Json | null;
+  engineFailed?: boolean;
+  failureReason?: string;
+  partialLayers?: boolean;
+}) {
   const t = useT();
   const [status, setStatus] = useState<EngineStatus>({ running: false });
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState<"" | "starting" | "stopping">("");
   const [note, setNote] = useState<{ kind: "err" | "warn" | "ok"; text: string } | null>(null);
   const [follow, setFollow] = useState(true);
+  const [copiedWhat, setCopiedWhat] = useState<"" | "cmd" | "log">("");
   const [port, setPort] = useState<PortState>("unknown");
+  const [vramHogs, setVramHogs] = useState<GpuProcess[]>([]);
   const next = useRef(0);
   const logBox = useRef<HTMLPreElement>(null);
   const native = isNative();
@@ -140,7 +161,28 @@ export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: 
     }
   }
 
+  const refreshVramHogs = () => {
+    if (!native) return;
+    void gpuProcesses().then(setVramHogs).catch(() => setVramHogs([]));
+  };
+
+  useEffect(() => {
+    if (!native || (status.running && !partialLayers)) {
+      setVramHogs([]);
+      return;
+    }
+    refreshVramHogs();
+  }, [native, status.running, status.exitCode, partialLayers]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const exited = !status.running && status.exitCode != null;
+  const hogTotalMib = vramHogs.reduce((s, p) => s + p.used_mib, 0);
+  const vramLowWarn =
+    vramHogs.length > 0 &&
+    ((!status.running &&
+      (hogTotalMib >= 1024 ||
+        lines.slice(-15).some((l) => /Not enough free VRAM/i.test(l)) ||
+        (Array.isArray(preflight?.warnings) && preflight.warnings.some((w: unknown) => /Not enough free VRAM/i.test(String(w)))))) ||
+      (partialLayers && hogTotalMib >= 1024));
   const portLabel: Record<PortState, string> = {
     checking: t("checking…"),
     free: t("free"),
@@ -155,15 +197,17 @@ export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: 
     <section className="card">
       <div className="row between">
         <h2>{t("Engine")}</h2>
-        <span className={`pill ${status.running || externalOnline ? "ok" : exited ? "bad" : ""}`}>
+        <span className={`pill ${engineFailed ? "bad" : status.running || externalOnline ? "ok" : exited ? "bad" : ""}`}>
           <i />
-          {status.running
-            ? t("running") + (status.pid ? ` · PID ${status.pid}` : "")
-            : externalOnline
-              ? t("running outside the app")
-              : exited
-                ? t("exited with code {c}", { c: status.exitCode ?? "?" })
-                : t("not running")}
+          {engineFailed
+            ? t("engine error") + (status.pid ? ` · PID ${status.pid}` : "")
+            : status.running
+              ? t("running") + (status.pid ? ` · PID ${status.pid}` : "")
+              : externalOnline
+                ? t("running outside the app")
+                : exited
+                  ? t("exited with code {c}", { c: status.exitCode ?? "?" })
+                  : t("not running")}
         </span>
       </div>
 
@@ -188,15 +232,13 @@ export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: 
             {cfg.model && !modelKnown && <option value={cfg.model}>{cfg.model}</option>}
           </select>
         </label>
-        <button className="btn ghost" onClick={models.reload} disabled={models.status === "loading"} title={t("Refresh the list")}>
+        <button className="btn ghost" onClick={models.reload} disabled={models.status === "loading"} title={t("Refresh the list")} aria-label={t("Refresh the list")}>
           ⟳
         </button>
       </div>
       {models.status === "error" && <p className="err small">{t("Could not read the model list: {e}", { e: models.error || "" })}</p>}
 
-      <pre className="cmd">{previewCommand(cfg, "serve")}</pre>
-
-      <div className="row gap wrap">
+      <div className="row gap wrap" style={{ marginTop: 12 }}>
         <label className="field-inline">
           <span>{t("Port")}</span>
           <input type="number" value={cfg.port} disabled={status.running} onChange={(e) => onChange({ ...cfg, port: Number(e.target.value) || 8787 })} />
@@ -221,6 +263,22 @@ export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: 
         )}
       </div>
 
+      <details className="advanced">
+        <summary>{t("Launch command")}</summary>
+        <pre className="cmd">{previewCommand(cfg, "serve")}</pre>
+        <button
+          className="btn ghost sm"
+          onClick={() => {
+            void navigator.clipboard.writeText(previewCommand(cfg, "serve")).then(() => {
+              setCopiedWhat("cmd");
+              window.setTimeout(() => setCopiedWhat(""), 1500);
+            }).catch(() => {});
+          }}
+        >
+          {copiedWhat === "cmd" ? <><IconCheck small /> {t("Copied")}</> : <><IconCopy small /> {t("Copy command")}</>}
+        </button>
+      </details>
+
       {showDistroPicker && (
         <div className="row gap wrap" style={{ marginTop: 10 }}>
           <label className="field-inline">
@@ -232,6 +290,48 @@ export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: 
               ))}
             </select>
           </label>
+        </div>
+      )}
+
+      {mode === "wsl" && <WslMemoryCard disabled={status.running} />}
+
+      {engineFailed && (
+        <p className="err small" style={{ marginTop: 8 }}>
+          {t("Engine runtime hit an internal error. Restart the engine.")}
+          {failureReason ? ` (${failureReason})` : ""}
+        </p>
+      )}
+
+      {vramLowWarn && (
+        <div className="row wrap gap small warn-text" style={{ marginTop: 8 }}>
+          <span>
+            <b>{t("VRAM used by other apps")}:</b>{" "}
+            {vramHogs
+              .slice(0, 4)
+              .map((p) => `${p.name} (${p.used_mib} MiB)`)
+              .join(", ")}
+          </span>
+          <button className="btn ghost sm" onClick={refreshVramHogs} title={t("Refresh the list")} aria-label={t("Refresh the list")}>
+            ⟳
+          </button>
+        </div>
+      )}
+
+      {preflight && (
+        <div className="small muted" style={{ marginTop: 8 }}>
+          <span>
+            {t("Doctor preflight (advisory)")}:{" "}
+            <b className={preflight.warnings?.length ? "warn-text" : ""}>
+              {preflight.ok ? t("ready") : t("notes")}
+            </b>
+            {preflight.comparison?.predicted_ram_requested_mib != null &&
+              ` · RAM ~${(Number(preflight.comparison.predicted_ram_requested_mib) / 1024).toFixed(1)} GiB`}
+            {preflight.comparison?.predicted_resident_layers != null &&
+              ` · ${preflight.comparison.predicted_resident_layers}/${preflight.comparison.layers_total ?? "?"} ${t("layers")}`}
+          </span>
+          {Array.isArray(preflight.warnings) && preflight.warnings.length > 0 && (
+            <p className="warn-text small" style={{ marginTop: 4 }}>{preflight.warnings[0]}</p>
+          )}
         </div>
       )}
 
@@ -263,12 +363,41 @@ export function EngineControl({ cfg, onChange, externalOnline = false }: { cfg: 
 
       {note && <p className={`small ${note.kind === "err" ? "err" : note.kind === "warn" ? "warn-text" : "muted"}`} style={{ marginTop: 10 }}>{note.text}</p>}
 
-      <div className="row between" style={{ marginTop: 12 }}>
-        <span className="muted small">{t("Engine log")}</span>
-        <label className="field-inline small">
-          <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} style={{ width: "auto" }} />
-          <span>{t("follow")}</span>
-        </label>
+      <div className="row between wrap gap" style={{ marginTop: 12 }}>
+        <span className="muted small" title={status.logPath || undefined}>
+          {t("Engine log")}
+          {status.logPath ? ` · ${status.logPath}` : ""}
+        </span>
+        <div className="row gap">
+          {native && (
+            <button
+              className="btn ghost sm"
+              onClick={() => void openLogsDir().catch((e) => setNote({ kind: "err", text: String(e) }))}
+              title={status.logPath || t("Open log folder")}
+            >
+              <IconFolder small /> {t("Open folder")}
+            </button>
+          )}
+          <button
+            className="btn ghost sm"
+            disabled={!lines.length}
+            onClick={() => {
+              void navigator.clipboard.writeText(lines.join("\n")).then(() => {
+                setCopiedWhat("log");
+                window.setTimeout(() => setCopiedWhat(""), 1500);
+              }).catch(() => {});
+            }}
+          >
+            {copiedWhat === "log" ? <><IconCheck small /> {t("Copied")}</> : <><IconCopy small /> {t("Copy log")}</>}
+          </button>
+          <button className="btn ghost sm" disabled={!lines.length} onClick={() => setLines([])}>
+            {t("Clear log")}
+          </button>
+          <label className="field-inline small">
+            <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} style={{ width: "auto" }} />
+            <span>{t("follow")}</span>
+          </label>
+        </div>
       </div>
       <pre className="enginelog" ref={logBox}>{lines.length ? lines.join("\n") : t("No output yet.")}</pre>
     </section>

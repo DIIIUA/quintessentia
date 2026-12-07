@@ -94,14 +94,44 @@ def capture_cache_snapshot(past_key_values: Any) -> CacheStateSnapshot:
     for l_idx, l_cache in enumerate(past_key_values.layers):
         if not (hasattr(l_cache, "keys") or hasattr(l_cache, "conv_states")):
             raise NotImplementedError(f"Unsupported thought-buffer cache layer: {type(l_cache).__name__}")
-        if getattr(l_cache, "is_quintessentia_pinned_layer", False) or getattr(
-            l_cache, "is_quintessentia_prealloc_layer", False
-        ):
+        is_pinned = bool(getattr(l_cache, "is_quintessentia_pinned_layer", False))
+        is_prealloc = bool(getattr(l_cache, "is_quintessentia_prealloc_layer", False))
+        if is_pinned or is_prealloc:
             seq_len = int(l_cache.get_seq_length())
             if seq_len > 0:
                 snap.kv_lengths[l_idx] = seq_len
             snap.append_only_kv.add(l_idx)
-            snap.layer_states.append({"_quintessentia_pinned_seq_len": seq_len})
+            # Keep the full instance dict so RowwiseVerification.restore()
+            # (`vars(layer).clear(); vars(layer).update(state)`) preserves all
+            # layer fields while rewinding `_seq_len` and KV views; also retain
+            # `_quintessentia_pinned_seq_len` for restore_cache_snapshot()'s fast crop.
+            state = dict(vars(l_cache))
+            state["_seq_len"] = seq_len
+            state["_quintessentia_pinned_seq_len"] = seq_len
+            if is_pinned:
+                state["_gpu_k_buf"] = None
+                state["_gpu_v_buf"] = None
+                state["_prefetched_len"] = 0
+                ck = getattr(l_cache, "_cpu_k", None)
+                cv = getattr(l_cache, "_cpu_v", None)
+                if ck is not None and cv is not None and seq_len > 0:
+                    state["keys"] = ck[:, :seq_len, :, :].transpose(1, 2)
+                    state["values"] = cv[:, :seq_len, :, :].transpose(1, 2)
+                else:
+                    state["keys"] = None
+                    state["values"] = None
+            else:
+                gk = getattr(l_cache, "_gpu_k", None)
+                gv = getattr(l_cache, "_gpu_v", None)
+                if gk is not None and gv is not None and seq_len > 0:
+                    state["keys"] = gk[:, :seq_len, :, :].transpose(1, 2)
+                    state["values"] = gv[:, :seq_len, :, :].transpose(1, 2)
+                else:
+                    state["keys"] = None
+                    state["values"] = None
+            if seq_len == 0:
+                state["is_initialized"] = False
+            snap.layer_states.append(state)
             continue
         # Fast direct-clone path for Qwen3.5 / Mamba / LFM2 LinearAttentionLayer (avoids slow copy.deepcopy
         # while keeping flat `vars(layer)` shape so RowwiseVerification.restore() works seamlessly too).

@@ -6,7 +6,7 @@
 //! and only then a hard kill.
 
 use std::collections::VecDeque;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,13 @@ for c in "$QUINTESSENTIA_PYTHON" "$QUINTESSENTIA_VENV/bin/python" ./.venv/bin/py
 done
 [ -z "$PY" ] && PY="$(command -v python3 || command -v python)"
 [ -z "$PY" ] && { echo "[desktop] python not found"; exit 3; }
-echo "[desktop] $PY quintessentia.py $*"
+shown=""; mask=0
+for a in "$@"; do
+  if [ "$mask" = 1 ]; then shown="$shown <api-key>"; mask=0
+  elif [ "$a" = "--api-key" ]; then shown="$shown $a"; mask=1
+  else shown="$shown $a"; fi
+done
+echo "[desktop] $PY quintessentia.py$shown"
 echo "QDESKTOP_PID:$$"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
 exec "$PY" -X utf8 -u quintessentia.py "$@"
@@ -49,11 +55,15 @@ struct Log {
     /// The line a progress bar keeps rewriting with "\r" (download %, etc.); shown live, not stored.
     progress: String,
     file: Option<std::fs::File>,
+    path: Option<String>,
 }
 
 impl Log {
     fn push(&mut self, line: String) {
-        if let Some(file) = self.file.as_mut() { let _ = writeln!(file, "{line}"); }
+        if let Some(file) = self.file.as_mut() {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
         self.lines.push_back(line);
         while self.lines.len() > MAX_LINES {
             self.lines.pop_front();
@@ -64,7 +74,34 @@ impl Log {
 
 pub(crate) fn proc_log_file(state: &Proc, path: &std::path::Path) -> Result<(), String> {
     let file = std::fs::OpenOptions::new().create_new(true).write(true).open(path).map_err(|e| e.to_string())?;
-    state.log.lock().map_err(|e| e.to_string())?.file = Some(file);
+    let mut l = state.log.lock().map_err(|e| e.to_string())?;
+    l.file = Some(file);
+    l.path = Some(path.display().to_string());
+    Ok(())
+}
+
+pub(crate) fn proc_log_file_rotate(state: &Proc, path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Close any previous handle before rotating so Windows allows rename.
+    if let Ok(mut l) = state.log.lock() {
+        l.file = None;
+    }
+    if path.exists() {
+        let prev = path.with_file_name("engine-prev.log");
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(path, &prev);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut l = state.log.lock().map_err(|e| e.to_string())?;
+    l.file = Some(file);
+    l.path = Some(path.display().to_string());
     Ok(())
 }
 
@@ -118,6 +155,7 @@ pub struct EngineStatus {
     started_at: Option<u64>,
     run_id: Option<String>,
     log_start: Option<u64>,
+    log_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -306,13 +344,48 @@ fn read_all<R: Read + Send + 'static>(src: Option<R>) -> thread::JoinHandle<Vec<
 }
 
 /// Runs a short CLI command (`models --json`, `doctor`, …) and returns its output.
-/// Async so the window stays responsive; killed after `timeout_s`.
+/// Async so the window stays responsive; killed after `timeout_s` (including its Linux PID inside WSL).
 #[tauri::command]
 pub async fn engine_run_once(args: StartArgs, timeout_s: Option<u64>) -> Result<RunOnce, String> {
-    let (mut cmd, _distro, _) = build_command(&args)?;
+    tauri::async_runtime::spawn_blocking(move || run_once_blocking(args, timeout_s))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn run_once_blocking(args: StartArgs, timeout_s: Option<u64>) -> Result<RunOnce, String> {
+    let (mut cmd, distro, _) = build_command(&args)?;
     let mut child = cmd.spawn().map_err(|e| format!("cannot start: {e}"))?;
-    // Read both pipes on threads so a large output never blocks the process.
-    let out = read_all(child.stdout.take());
+    let linux_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let pid_slot = linux_pid.clone();
+    let out_stream = child.stdout.take();
+    let out = thread::spawn(move || {
+        let mut kept: Vec<String> = Vec::new();
+        if let Some(s) = out_stream {
+            let mut reader = BufReader::new(s);
+            let mut line_buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut line_buf) {
+                if n == 0 {
+                    break;
+                }
+                while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+                    line_buf.pop();
+                }
+                let line = String::from_utf8_lossy(&line_buf).to_string();
+                line_buf.clear();
+                if let Some(rest) = line.strip_prefix(PID_MARK) {
+                    if let (Ok(p), Ok(mut slot)) = (rest.trim().parse::<u32>(), pid_slot.lock()) {
+                        *slot = Some(p);
+                    }
+                    continue;
+                }
+                if line.starts_with("[desktop] ") {
+                    continue;
+                }
+                kept.push(line);
+            }
+        }
+        kept.join("\n")
+    });
     let err = read_all(child.stderr.take());
     let limit = Duration::from_secs(timeout_s.unwrap_or(60));
     let t0 = Instant::now();
@@ -322,6 +395,17 @@ pub async fn engine_run_once(args: StartArgs, timeout_s: Option<u64>) -> Result<
             Ok(Some(s)) => break s.code(),
             Ok(None) if t0.elapsed() > limit => {
                 timed_out = true;
+                if let Some(d) = &distro {
+                    if let Some(pid) = linux_pid.lock().ok().and_then(|p| *p) {
+                        let mut k = wsl(d);
+                        k.args(["--exec", "kill", "-KILL", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        no_window(&mut k);
+                        let _ = k.status();
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -330,18 +414,143 @@ pub async fn engine_run_once(args: StartArgs, timeout_s: Option<u64>) -> Result<
             Err(e) => return Err(e.to_string()),
         }
     };
-    // Drop the launcher's own service lines; keep the command's output exactly.
-    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default())
-        .lines()
-        .filter(|l| !l.starts_with(PID_MARK) && !l.starts_with("[desktop] "))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let stdout = out.join().unwrap_or_default();
     let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).to_string();
     Ok(RunOnce { code, stdout, stderr, timed_out })
 }
 
+/// Opens the Desktop's engine log folder in the system file manager.
 #[tauri::command]
-pub fn engine_start(state: State<'_, EngineProc>, args: StartArgs) -> Result<String, String> {
+pub fn open_logs_dir(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("logs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let shown = dir.display().to_string();
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    }
+    Ok(shown)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteModelArgs {
+    model_name: String,
+    mode: String,
+    wsl_distro: Option<String>,
+    wsl_repo: Option<String>,
+    root: Option<String>,
+    models_dir: Option<String>,
+}
+
+fn validate_model_folder_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid model folder name".into());
+    }
+    Ok(trimmed)
+}
+
+fn resolve_native_models_root(root: &std::path::Path, explicit_models_dir: Option<&str>) -> PathBuf {
+    if let Some(m) = explicit_models_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(m);
+    }
+    if let Ok(raw) = std::fs::read_to_string(root.join("quintessentia.install.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(m) = val.get("models_dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                return PathBuf::from(m);
+            }
+        }
+    }
+    root.join("models")
+}
+
+fn delete_native_model_dir(models_root: &std::path::Path, model_name: &str) -> Result<String, String> {
+    let safe_name = validate_model_folder_name(model_name)?;
+    let canon_root = std::fs::canonicalize(models_root).map_err(|e| format!("Models folder unavailable: {e}"))?;
+    let target = canon_root.join(safe_name);
+    let canon_target = std::fs::canonicalize(&target).map_err(|e| format!("Model folder not found: {e}"))?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root || !canon_target.is_dir() {
+        return Err("Refusing to delete path outside the model library".into());
+    }
+    std::fs::remove_dir_all(&canon_target).map_err(|e| format!("Cannot delete model folder: {e}"))?;
+    Ok(canon_target.display().to_string())
+}
+
+const WSL_DELETE_MODEL_SCRIPT: &str = r#"
+set -eu
+repo="${1/#\~/$HOME}"; explicit_models="$2"; name="$3"
+models="$explicit_models"
+if [ -z "$models" ] && [ -f "$repo/quintessentia.install.json" ]; then
+  models="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("models_dir",""))' "$repo/quintessentia.install.json" 2>/dev/null || true)"
+fi
+if [ -z "$models" ]; then models="$repo/models"; fi
+models="${models/#\~/$HOME}"
+root_real="$(realpath -e -- "$models")"
+target_real="$(realpath -e -- "$root_real/$name")"
+case "$target_real" in
+  "$root_real"/*) ;;
+  *) echo "Refusing to delete outside models dir" >&2; exit 2 ;;
+esac
+[ -d "$target_real" ] || { echo "Model folder not found" >&2; exit 3; }
+rm -rf -- "$target_real"
+printf '%s\n' "$target_real"
+"#;
+
+/// Safely deletes one local model folder inside the active engine's model library.
+#[tauri::command]
+pub async fn model_delete(state: State<'_, EngineProc>, args: DeleteModelArgs) -> Result<String, String> {
+    let safe_name = validate_model_folder_name(&args.model_name)?.to_string();
+    if proc_status(&state.0)?.running {
+        return Err("Stop the engine before deleting a model".into());
+    }
+    if args.mode == "wsl" {
+        if !cfg!(windows) {
+            return Err("WSL is only available on Windows".into());
+        }
+        let distro = args.wsl_distro.unwrap_or_default();
+        let repo = args.wsl_repo.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "~/quintessentia".into());
+        let models = args.models_dir.unwrap_or_default();
+        let mut cmd = wsl(&distro);
+        cmd.args(["--exec", "bash", "-c", WSL_DELETE_MODEL_SCRIPT, "bash", &repo, &models, &safe_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        no_window(&mut cmd);
+        let out = cmd.output().map_err(|e| format!("Cannot run WSL delete: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+    let root = find_native_root(args.root.as_deref())?;
+    let models_root = resolve_native_models_root(&root, args.models_dir.as_deref());
+    delete_native_model_dir(&models_root, &safe_name)
+}
+
+#[tauri::command]
+pub fn engine_start(app: tauri::AppHandle, state: State<'_, EngineProc>, args: StartArgs) -> Result<String, String> {
+    use tauri::Manager;
+    if let Ok(base) = app.path().app_local_data_dir() {
+        let log_path = base.join("logs").join("engine-last.log");
+        let _ = proc_log_file_rotate(&state.0, &log_path);
+    }
     proc_start(&state.0, args, "the engine is already running")
 }
 
@@ -486,8 +695,9 @@ pub fn engine_status(state: State<'_, EngineProc>) -> Result<EngineStatus, Strin
 
 pub(crate) fn proc_status(state: &Proc) -> Result<EngineStatus, String> {
     let mut guard = state.running.lock().map_err(|e| e.to_string())?;
+    let log_path = state.log.lock().ok().and_then(|l| l.path.clone());
     Ok(match guard.as_mut() {
-        None => EngineStatus { running: false, pid: None, exit_code: None, started_at: None, run_id: None, log_start: None },
+        None => EngineStatus { running: false, pid: None, exit_code: None, started_at: None, run_id: None, log_start: None, log_path },
         Some(r) => {
             let exited = r.child.try_wait().ok().flatten();
             EngineStatus {
@@ -497,6 +707,7 @@ pub(crate) fn proc_status(state: &Proc) -> Result<EngineStatus, String> {
                 started_at: Some(r.started_at),
                 run_id: Some(r.run_id.clone()),
                 log_start: Some(r.log_start),
+                log_path,
             }
         }
     })
@@ -529,6 +740,48 @@ fn wsl_default_from_listing(list: &[String], verbose: &str) -> Option<String> {
         .max_by_key(|name| name.len()).cloned()
 }
 
+fn decode_wsl_utf16_lines(bytes: &[u8]) -> Vec<String> {
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+    String::from_utf16_lossy(&units)
+        .lines()
+        .map(|l| l.trim().trim_matches('\u{feff}').to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with("docker-desktop"))
+        .collect()
+}
+
+/// Checks host metadata (`wsl.exe --list --running`) without booting a stopped WSL2 VM.
+pub(crate) fn wsl_distro_is_running(distro: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let run = |args: &[&str]| -> Option<Vec<u8>> {
+        let mut c = Command::new("wsl.exe");
+        c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+        no_window(&mut c);
+        c.output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    };
+    let running = run(&["--list", "--running", "-q"])
+        .map(|b| decode_wsl_utf16_lines(&b))
+        .unwrap_or_default();
+    if running.is_empty() {
+        return false;
+    }
+    let wanted = distro.trim();
+    if !wanted.is_empty() {
+        return running.iter().any(|r| r.eq_ignore_ascii_case(wanted));
+    }
+    // Empty name = default distro: resolve its name from metadata without starting the VM.
+    let all = run(&["-l", "-q"]).map(|b| decode_wsl_utf16_lines(&b)).unwrap_or_default();
+    let default_name = run(&["--list", "--verbose"]).and_then(|b| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+        wsl_default_from_listing(&all, &String::from_utf16_lossy(&units))
+    });
+    match default_name {
+        Some(def) => running.iter().any(|r| r.eq_ignore_ascii_case(&def)),
+        None => false,
+    }
+}
+
 /// Installed WSL distributions (Docker's internal ones left out) and the default one.
 /// Empty on Linux or when WSL is not installed.
 #[tauri::command]
@@ -544,14 +797,7 @@ pub async fn wsl_distros() -> WslDistros {
     };
     // `wsl -l -q` answers in UTF-16LE.
     let list: Vec<String> = run(&["-l", "-q"])
-        .map(|b| {
-            let units: Vec<u16> = b.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-            String::from_utf16_lossy(&units)
-                .lines()
-                .map(|l| l.trim().trim_matches('\u{feff}').to_string())
-                .filter(|l| !l.is_empty() && !l.starts_with("docker-desktop"))
-                .collect()
-        })
+        .map(|b| decode_wsl_utf16_lines(&b))
         .unwrap_or_default();
     // Listing metadata must never boot WSL while the user is running native Windows.
     let default = run(&["--list", "--verbose"]).and_then(|b| {
@@ -571,20 +817,27 @@ pub struct PortStatus {
 
 /// Where a port is taken. On Windows a `netsh portproxy` may hold the port forever while
 /// nobody listens in WSL: that is not a conflict for an engine started inside WSL.
+/// Never boots a stopped WSL2 VM just to probe a port.
 #[tauri::command]
 pub async fn port_status(port: u16, wsl_distro: Option<String>) -> PortStatus {
     let host_free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
     // Some("") = the default distro; None = do not look inside WSL.
-    let wsl_free = wsl_distro.map(|d| {
+    let wsl_free = wsl_distro.and_then(|d| {
+        if !cfg!(windows) {
+            return None;
+        }
+        if !wsl_distro_is_running(&d) {
+            return Some(true);
+        }
         let mut c = wsl(&d);
         // `ss` prints a line only if something listens on that TCP port.
         c.args(["--exec", "sh", "-c", &format!("ss -Hltn 'sport = :{port}' | grep -q . && echo busy || echo free")]);
         c.stdin(Stdio::null()).stderr(Stdio::null());
         no_window(&mut c);
-        match c.output() {
+        Some(match c.output() {
             Ok(o) => !String::from_utf8_lossy(&o.stdout).contains("busy"),
             Err(_) => true,
-        }
+        })
     });
     PortStatus { host_free, wsl_free }
 }
@@ -678,5 +931,39 @@ mod launch_tests {
     fn explicit_missing_interpreter_never_falls_back_to_system_python() {
         assert!(find_native_python(Some("missing-interpreter-folder/python"), Path::new(".")).unwrap_err().contains("configured Python"));
         assert_eq!(find_native_python(Some("python3"), Path::new(".")).unwrap(), PathBuf::from("python3"));
+    }
+    #[test]
+    fn engine_log_rotates_and_flushes_to_disk() {
+        let dir = std::env::temp_dir().join(format!("q-engine-log-{}", uuid::Uuid::new_v4()));
+        let last = dir.join("engine-last.log");
+        let prev = dir.join("engine-prev.log");
+        let state = Proc::default();
+        proc_log_file_rotate(&state, &last).unwrap();
+        state.log.lock().unwrap().push("first run line".into());
+        assert_eq!(proc_status(&state).unwrap().log_path.as_deref(), Some(last.to_string_lossy().as_ref()));
+        assert!(std::fs::read_to_string(&last).unwrap().contains("first run line"));
+        proc_log_file_rotate(&state, &last).unwrap();
+        state.log.lock().unwrap().push("second run line".into());
+        assert!(std::fs::read_to_string(&prev).unwrap().contains("first run line"));
+        assert!(std::fs::read_to_string(&last).unwrap().contains("second run line"));
+        // Drop handle before removing temp directory on Windows.
+        state.log.lock().unwrap().file = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn model_delete_rejects_traversal_and_deletes_only_direct_model_folder() {
+        for bad in ["", ".", "..", "../escape", "a/b", r"a\b", ".hidden"] {
+            assert!(validate_model_folder_name(bad).is_err(), "expected reject for {bad:?}");
+        }
+        let dir = std::env::temp_dir().join(format!("q-models-del-{}", uuid::Uuid::new_v4()));
+        let victim = dir.join("TinyModel-135M");
+        let keep = dir.join("OtherModel");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(victim.join("weights.bin"), b"abc").unwrap();
+        delete_native_model_dir(&dir, "TinyModel-135M").unwrap();
+        assert!(!victim.exists());
+        assert!(keep.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

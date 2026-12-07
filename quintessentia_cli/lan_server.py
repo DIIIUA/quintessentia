@@ -812,8 +812,10 @@ class QuintessentiaLANServer:
         preempt: bool = True,
         body_timeout_s: float = 30.0,
         advertise_host: str | None = None,
+        doctor_preflight: dict[str, Any] | None = None,
     ):
         self.engine = engine
+        self.doctor_preflight = doctor_preflight if doctor_preflight is not None else getattr(engine, "doctor_preflight", None)
         self.host = host
         self.http_port = int(http_port)
         self.beacon_port = int(beacon_port)
@@ -911,8 +913,64 @@ class QuintessentiaLANServer:
     def runtime_limits(self) -> dict[str, Any]:
         busy = bool(self.coordinator.snapshot().get("busy", False))
         limits = compute_runtime_limits(self.engine, busy=busy)
+        # Advisory fallback only when live engine metrics couldn't resolve a field;
+        # never overrides measured runtime limits.
+        if isinstance(self.doctor_preflight, dict):
+            hints = self.doctor_preflight.get("advisory_hints") or {}
+            if limits.get("effective_context_length") is None and hints.get("max_context_tokens"):
+                limits["effective_context_length"] = int(hints["max_context_tokens"])
+                limits["context_limit_source"] = "doctor_preflight_advisory"
+            if not limits.get("prefill_chunk_tokens") and hints.get("prefill_chunk_tokens"):
+                limits["prefill_chunk_tokens"] = int(hints["prefill_chunk_tokens"])
         limits["max_request_bytes"] = self.max_request_bytes
         return limits
+
+    def doctor_preflight_payload(self, *, snapshot: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Return advisory pre-launch doctor data paired with live server reality."""
+        pf = self.doctor_preflight
+        if not isinstance(pf, dict):
+            return None
+        st = snapshot if snapshot is not None else self.engine.status_snapshot()
+        vp_est = pf.get("vram_plan") or {}
+        rp_est = pf.get("ram_pool_plan") or {}
+        vp_live = (st.get("vram_plan") or {}) if isinstance(st, dict) else {}
+        rp_live = (st.get("ram_pool") or {}) if isinstance(st, dict) else {}
+        mib = 1024 ** 2
+        comparison = {
+            "advisory": True,
+            "predicted_ram_requested_mib": round(int(rp_est.get("requested_bytes") or 0) / mib, 1) if rp_est.get("requested_bytes") else None,
+            "actual_ram_locked_mib": round(int(rp_live.get("physically_locked_bytes") or 0) / mib, 1) if rp_live else None,
+            "predicted_vram_weights_mib": vp_est.get("weights_mib"),
+            "actual_vram_weights_mib": vp_live.get("weights_mib"),
+            "predicted_resident_layers": vp_est.get("resident_layers"),
+            "actual_resident_layers": vp_live.get("resident_layers"),
+            "layers_total": vp_live.get("layers_total") or vp_est.get("layers_total"),
+            "predicted_q1_planes": (pf.get("advisory_hints") or {}).get("q1_planes"),
+            "actual_q1_planes": st.get("q1_planes") if isinstance(st, dict) else None,
+        }
+        return {
+            "advisory": True,
+            "ok": bool(pf.get("ok", False)),
+            "source": pf.get("source", "serve_preflight"),
+            "generated_at": pf.get("generated_at"),
+            "gpu_name": pf.get("gpu_name"),
+            "cuda_available": pf.get("cuda_available"),
+            "execution_device": pf.get("execution_device"),
+            "model_dir": pf.get("model_dir"),
+            "model_format": pf.get("model_format"),
+            "warnings": list(pf.get("warnings") or []),
+            "error": pf.get("error"),
+            "mtp_diagnostics_line": pf.get("mtp_diagnostics_line"),
+            "vram_plan": vp_est or None,
+            "ram_pool_plan": {
+                k: rp_est.get(k)
+                for k in ("mode", "operator_ceiling_bytes", "requested_bytes", "budget_authority", "error")
+                if k in rp_est
+            } or None,
+            "advisory_hints": pf.get("advisory_hints"),
+            "snapshot_file": pf.get("snapshot_file"),
+            "comparison": comparison,
+        }
 
     def full_passport_for_console(self) -> dict[str, Any]:
         st = self.engine.status_snapshot()
@@ -1039,6 +1097,7 @@ class QuintessentiaLANServer:
                         info["limits"] = srv.runtime_limits()
                         info["gpu"] = srv.gpu_sample()
                         info["calibration"] = getattr(srv.engine, "calibration", None)
+                        info["doctor_preflight"] = srv.doctor_preflight_payload(snapshot=st)
                         info["capabilities"] = {"tool_calling": True, "reasoning": True, "streaming": True}
                         info["max_request_bytes"] = srv.max_request_bytes
                         if srv.beacon is not None:
@@ -1063,6 +1122,7 @@ class QuintessentiaLANServer:
                         info["limits"] = srv.runtime_limits()
                         info["gpu"] = srv.gpu_sample()
                         info["calibration"] = getattr(srv.engine, "calibration", None)
+                        info["doctor_preflight"] = srv.doctor_preflight_payload(snapshot=st)
                         info["capabilities"] = {"tool_calling": True, "reasoning": True, "streaming": True}
                         info["max_request_bytes"] = srv.max_request_bytes
                         if srv.beacon is not None:
@@ -1553,6 +1613,9 @@ class QuintessentiaLANServer:
                 gen = None
                 try:
                     with srv.coordinator.gpu(ticket):
+                        hb = getattr(srv.engine, "_hud_beacon", None)
+                        if hb is not None and callable(getattr(hb, "set_request_context", None)):
+                            hb.set_request_context(req_id, ticket.client_id, warmup=False)
                         gen = srv.engine.stream_chat(
                             clean_messages,
                             max_new_tokens=max_tokens,

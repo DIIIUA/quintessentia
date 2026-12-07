@@ -1,6 +1,6 @@
 [package]
 name = "quintessentia-desktop"
-version = "2.4.5"
+version = "2.4.6"
 description = "Quintessentia desktop app"
 authors = ["SilentFish"]
 edition = "2024"

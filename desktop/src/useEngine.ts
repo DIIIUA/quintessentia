@@ -47,13 +47,29 @@ export function useEngine(intervalMs = 2000) {
         });
       } finally {
         window.clearTimeout(to);
-        if (alive) timer = window.setTimeout(tick, intervalMs);
+        const hidden = typeof document !== "undefined" && document.hidden;
+        if (alive) timer = window.setTimeout(tick, hidden ? Math.max(intervalMs, 10000) : intervalMs);
       }
     };
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden && alive) {
+        if (timer) window.clearTimeout(timer);
+        void tick();
+      }
+    };
+    const onRefresh = () => {
+      if (!alive) return;
+      if (timer) window.clearTimeout(timer);
+      void tick();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    if (typeof window !== "undefined") window.addEventListener("q.engine-refresh", onRefresh);
     tick();
     return () => {
       alive = false;
       if (timer) window.clearTimeout(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+      if (typeof window !== "undefined") window.removeEventListener("q.engine-refresh", onRefresh);
     };
   }, [intervalMs, endpoint]);
 

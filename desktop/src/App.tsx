@@ -5,7 +5,8 @@ import { Json } from "./api";
 import { GPU_REFRESH_CHOICES, loadGpuRefresh, saveGpuRefresh, useGpu } from "./useGpu";
 import { EngineConfig, loadConfig, saveConfig } from "./config";
 import { LangContext, translate } from "./i18n";
-import { IconChat, IconDoctor, IconModels, IconMonitor, IconServer, IconSettings } from "./icons";
+import { IconChat, IconDoctor, IconLock, IconModels, IconMonitor, IconServer, IconSettings, IconSetup, IconWorkbench } from "./icons";
+import { ToastHost } from "./toast";
 import { ChatWorkspace } from "./screens/ChatWorkspace";
 import { Models } from "./screens/Models";
 import { Settings } from "./screens/Settings";
@@ -24,27 +25,30 @@ import { Setup } from "./screens/Setup";
 
 type Tab = "chat" | "models" | "settings" | "monitor" | "server" | "doctor" | "workbench" | "setup";
 
-const NAV: { id: Tab; label: string; icon: ReactNode }[] = [
-  { id: "setup", label: "First launch", icon: <IconServer /> },
+const NAV: { id: Tab; label: string; icon: ReactNode; sepBefore?: boolean }[] = [
   { id: "chat", label: "Chat", icon: <IconChat /> },
   { id: "models", label: "Models", icon: <IconModels /> },
-  { id: "settings", label: "Settings", icon: <IconSettings /> },
+  { id: "workbench", label: "Workbench", icon: <IconWorkbench /> },
+  { id: "server", label: "Server", icon: <IconServer />, sepBefore: true },
   { id: "monitor", label: "Monitor", icon: <IconMonitor /> },
-  { id: "server", label: "Server", icon: <IconServer /> },
   { id: "doctor", label: "Diagnostics", icon: <IconDoctor /> },
-  { id: "workbench", label: "Workbench", icon: <IconSettings /> },
+  { id: "settings", label: "Settings", icon: <IconSettings /> },
+  { id: "setup", label: "First launch", icon: <IconSetup />, sepBefore: true },
 ];
 
 export default function App() {
   const [options] = useOptions();
+  const [cfg, setCfg] = useState<EngineConfig>(loadConfig);
   const [tab, setTab] = useState<Tab>(() => {
     try {
-      return (localStorage.getItem("q.tab") as Tab) || "setup";
+      const saved = localStorage.getItem("q.tab") as Tab | null;
+      if (saved) return saved;
     } catch {
-      return "setup";
+      /* ignore */
     }
+    const configured = Boolean(cfg.model || cfg.wsl_python.trim() || cfg.python_path.trim());
+    return configured ? "chat" : "setup";
   });
-  const [cfg, setCfg] = useState<EngineConfig>(loadConfig);
   const { state, history } = useEngine();
   const [generating, setGenerating] = useState(false);
   // GPU is read only when someone looks at it: the chat's bottom line or the Monitor tab.
@@ -58,7 +62,7 @@ export default function App() {
   // An engine on this PC: NVML here is the same GPU and can be read faster than /api/info is polled.
   const localEngine = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(engineUrl());
   const engineGpu = (state.info as Json | undefined)?.gpu ?? state.info?.engine?.gpu;
-  const gpu = useGpu(true, busy, localEngine ? undefined : engineGpu, gpuRefresh);
+  const gpu = useGpu(true, busy, localEngine ? undefined : engineGpu, gpuRefresh, tab === "monitor");
   const cycleGpuRefresh = () => {
     const i = (GPU_REFRESH_CHOICES as readonly number[]).indexOf(gpuRefresh);
     const next = GPU_REFRESH_CHOICES[(i + 1) % GPU_REFRESH_CHOICES.length];
@@ -158,10 +162,13 @@ export default function App() {
           </div>
           <nav>
             {NAV.map((n) => (
-              <button key={n.id} className={tab === n.id ? "on" : ""} onClick={() => setTab(n.id)} title={t(n.label)}>
-                {n.icon}
-                <span>{t(n.label)}</span>
-              </button>
+              <div key={n.id}>
+                {n.sepBefore && <div className="nav-sep" />}
+                <button className={tab === n.id ? "on" : ""} style={{ width: "100%" }} onClick={() => setTab(n.id)} title={t(n.label)}>
+                  {n.icon}
+                  <span>{t(n.label)}</span>
+                </button>
+              </div>
             ))}
           </nav>
           <div className="side-foot">
@@ -185,6 +192,7 @@ export default function App() {
                 onBusy={setGenerating}
                 gpuRefresh={gpuRefresh}
                 onCycleGpuRefresh={cycleGpuRefresh}
+                onOpenServer={() => setTab("server")}
               />
             </div>
             {tab === "models" && <Models engine={state} cfg={cfg} onPick={(m) => updateCfg({ ...cfg, model: m || null })} />}
@@ -197,9 +205,21 @@ export default function App() {
           </div>
           <footer className="statusbar">
             <span className="sb-model" title={state.info?.model_id || ""}>{state.info?.model_id || t("no model loaded")}</span>
+            {state.status === "online" && state.info?.engine?.execution_device && (
+              <span
+                className={`sb-dev ${String(state.info.engine.execution_device).startsWith("cpu") ? "warn" : ""}`}
+                title={
+                  String(state.info.engine.execution_device).startsWith("cpu")
+                    ? t("Running on CPU")
+                    : `${t("Runs on")}: ${state.info.engine.execution_device}`
+                }
+              >
+                {String(state.info.engine.execution_device).startsWith("cpu") ? "CPU" : "CUDA"}
+              </span>
+            )}
             {/* The chat (always mounted) puts its generation + GPU stats here; shown on every tab. */}
             <span id="statusbar-live" className="sb-live" hidden={tab === "setup" && state.status !== "online"} />
-            {cfg.require_auth && <span>🔒</span>}
+            {cfg.require_auth && <span className="row" title={t("Key protection")} aria-label={t("Key protection")}><IconLock small /></span>}
             <span className="grow" />
             <span>
               {state.status === "online"
@@ -211,6 +231,7 @@ export default function App() {
           </footer>
         </main>
       </div>
+      <ToastHost />
     </TelemetryCtx.Provider>
     </LangContext.Provider>
   );

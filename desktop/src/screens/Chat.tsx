@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { exportMarkdown, isNative } from "../native";
+import { toast } from "../toast";
 import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
 import { Markdown } from "../markdown";
-import { ChatMessage, compactSession, stopGeneration, streamChat } from "../api";
+import { ChatMessage, compactSession, resetSession, stopGeneration, streamChat, switchQ1 } from "../api";
 import { EngineState } from "../useEngine";
-import { IconClip, IconSend, IconStop } from "../icons";
+import { IconClip, IconMenu, IconMic, IconSend, IconStop, IconVolumeOff } from "../icons";
 import { useT } from "../i18n";
 import { GpuState } from "../useGpu";
 import { LiveRun, LiveStats, idleRun } from "./LiveStats";
@@ -74,6 +75,7 @@ export function Chat({
   globalInstructions,
   onTurns,
   onOpenInstructions,
+  onOpenServer,
   sidebar,
   cfg,
   onCfg,
@@ -92,6 +94,7 @@ export function Chat({
   /** Called after messages change (for the title and the "updated" time in the list). */
   onTurns: (chatId: string, turns: Turn[]) => void;
   onOpenInstructions: () => void;
+  onOpenServer?: () => void;
   /** Chat list, drawn by the parent. */
   sidebar: React.ReactNode;
   cfg: EngineConfig;
@@ -107,6 +110,7 @@ export function Chat({
   const library = useLocalModels(cfg, catalogActive);
   const [modelPicker, setModelPicker] = useState(false);
   const [changingModel, setChangingModel] = useState(false);
+  const [switchingK, setSwitchingK] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const recorder = useRef<MediaRecorder | null>(null);
   const [recording, setRecording] = useState(false);
@@ -146,6 +150,7 @@ export function Chat({
   const [input, setInput] = useState("");
   const [loadedId, setLoadedId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   // Latest versions of actions for the window-level key handler (it is installed once).
   const jumpRef = useRef<(d: -1 | 1) => void>(() => {});
@@ -177,11 +182,49 @@ export function Chat({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+  useEffect(() => {
+    if (!menuOpen && !modelPicker) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuOpen && menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (menuOpen) setMenuOpen(false);
+        if (modelPicker) setModelPicker(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen, modelPicker]);
   const [statusSlot, setStatusSlot] = useState<HTMLElement | null>(null);
   useEffect(() => setStatusSlot(document.getElementById("statusbar-live")), []);
   const savedTurns = useRef("");
   const [busy, setBusy] = useState(false);
-  const [maxTokens, setMaxTokens] = useState(1024);
+  const [maxTokens, setMaxTokens] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem("q.chat.maxTokens");
+      if (raw != null) {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n >= 0) return Math.min(32768, Math.floor(n));
+      }
+    } catch {
+      /* ignore */
+    }
+    return 0;
+  });
+  const updateMaxTokens = (raw: number) => {
+    const next = !Number.isFinite(raw) || raw <= 0 ? 0 : Math.min(32768, Math.max(16, Math.floor(raw)));
+    setMaxTokens(next);
+    try {
+      localStorage.setItem("q.chat.maxTokens", String(next));
+    } catch {
+      /* ignore */
+    }
+  };
   const [atBottom, setAtBottom] = useState(true);
   const [copied, setCopied] = useState<string | null>(null);
   const ctrl = useRef<AbortController | null>(null);
@@ -190,15 +233,31 @@ export function Chat({
   const online = engine.status === "online";
   const model = engine.info?.model_id;
 
+  const latestChatRef = useRef<{ id: string; loaded: boolean; turns: Turn[]; draft: string; busy: boolean }>({
+    id: "",
+    loaded: false,
+    turns: [],
+    draft: "",
+    busy: false,
+  });
+  latestChatRef.current = { id: meta.id, loaded: loadedId === meta.id, turns, draft: input, busy };
+  const dirtyDraftRef = useRef(false);
+  const savedSnapshotRef = useRef("");
+
   // Open a chat: load its file (messages + its own draft).
   useEffect(() => {
     let alive = true;
+    dirtyDraftRef.current = false;
     setLoadedId(null);
     loadChat(meta.id).then((c) => {
       if (!alive) return;
-      savedTurns.current = JSON.stringify(c.turns || []);
-      setTurns(c.turns || []);
-      setInput(c.draft || "");
+      const loadedTurns = c.turns || [];
+      const loadedDraft = c.draft || "";
+      savedTurns.current = JSON.stringify(loadedTurns);
+      savedSnapshotRef.current = JSON.stringify({ turns: loadedTurns, draft: loadedDraft });
+      dirtyDraftRef.current = false;
+      setTurns(loadedTurns);
+      setInput(loadedDraft);
       setLoadedId(meta.id);
       requestAnimationFrame(() => {
         const box = scroller.current;
@@ -207,14 +266,27 @@ export function Chat({
     });
     return () => {
       alive = false;
+      const snap = latestChatRef.current;
+      if (dirtyDraftRef.current && snap.loaded && snap.id === meta.id && !snap.busy) {
+        dirtyDraftRef.current = false;
+        saveChat({ id: snap.id, turns: snap.turns, draft: snap.draft }).catch(() => {});
+      }
     };
   }, [meta.id]);
 
-  // Data is never lost: messages and the draft are saved shortly after every change
-  // (not on every streamed chunk: during an answer the file is written when it ends).
+  // Data is never lost: messages and the draft are saved shortly after every real change
+  // (browsing chats without editing never writes to disk; rapid chat switches flush in cleanup above).
   useEffect(() => {
     if (loadedId !== meta.id || busy) return;
+    const snapNow = JSON.stringify({ turns, draft: input });
+    if (snapNow === savedSnapshotRef.current) {
+      dirtyDraftRef.current = false;
+      return;
+    }
+    dirtyDraftRef.current = true;
     const id = window.setTimeout(() => {
+      dirtyDraftRef.current = false;
+      savedSnapshotRef.current = snapNow;
       saveChat({ id: meta.id, turns, draft: input }).catch(() => {});
       // Only real changes of messages touch the list (opening a chat must not move it up).
       const now = JSON.stringify(turns);
@@ -401,8 +473,12 @@ export function Chat({
         };
       const hasImages = history.some(message => Array.isArray(message.content) && message.content.some(p => p.type === "image_url"));
       if (hasImages && !options.visionUrl.trim()) throw new Error(t("Configure a vision provider in Workbench before sending images."));
-      const completion = { maxTokens, timeoutS: options.requestTimeoutS,
-        ...(hasImages ? { endpoint: options.visionUrl, apiKey: options.visionKey, model: options.visionModel } : {}) };
+      const completion = {
+        ...(maxTokens > 0 ? { maxTokens } : {}),
+        enableThinking: cfg.thinking,
+        timeoutS: options.requestTimeoutS,
+        ...(hasImages ? { endpoint: options.visionUrl, apiKey: options.visionKey, model: options.visionModel } : {}),
+      };
       if (options.agentEnabled || resume) {
         if (!isNative()) throw new Error(t("Agent tools require the desktop application."));
         const root = await invoke<{ path: string }>("workspace_info", { path: resume?.workspace || options.workspace });
@@ -423,14 +499,19 @@ export function Chat({
           onAnswerReset: () => patchVariant(assistantId, v => ({ ...v, text: "", thinking: "" })),
         }, c.signal);
         if (result.status !== "done") { finishRun("stopped"); return; }
-      } else await streamChat(withInstructions(history), completion, handlers, c.signal);
+      } else {
+        const res = await streamChat(withInstructions(history), completion, handlers, c.signal);
+        if (res.finishReason) patchVariant(assistantId, (v) => ({ ...v, finishReason: res.finishReason }));
+      }
       route(harmony.flush());
       finishRun("done");
     } catch (e: any) {
       if (e?.name === "AbortError") {
+        if (!sendNowStopping.current) setQueuePaused(true);
         patchVariant(assistantId, (v) => ({ ...v, stopped: true }));
         finishRun("stopped");
       } else {
+        setQueuePaused(true);
         patchVariant(assistantId, (v) => ({ ...v, error: String(e?.message || e) }));
         finishRun("error");
       }
@@ -443,6 +524,8 @@ export function Chat({
 
   // Messages typed while the model answers wait here and go out one by one.
   const [queue, setQueue] = useState<string[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const sendNowStopping = useRef(false);
 
   // ---------- attachments (text files) ----------
   const [pending, setPending] = useState<Attachment[]>([]);
@@ -508,23 +591,36 @@ export function Chat({
       setQueue((q) => [...q, text + (atts.length ? `\u0000${JSON.stringify(atts)}` : "")]);
       return;
     }
+    setQueuePaused(false);
     await sendText(text, atts);
   }
 
-  // When an answer ends, the next queued message goes out by itself.
+  // When an answer ends cleanly, the next queued message goes out by itself (paused on manual Stop or error).
   useEffect(() => {
-    if (busy || !online || !queue.length || compacting != null) return;
+    if (!queue.length) {
+      if (queuePaused) setQueuePaused(false);
+      return;
+    }
+    if (busy || queuePaused || !online || compacting != null) return;
     const [first, ...rest] = queue;
     setQueue(rest);
     const [text, atts] = splitQueued(first);
     sendText(text, atts);
-  }, [busy, queue, online]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [busy, queue, online, queuePaused]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** "Now": stop the current answer and send this queued message right away. */
   async function sendNow(index: number) {
     const text = queue[index];
+    setQueuePaused(false);
     setQueue((q) => [text, ...q.filter((_, i) => i !== index)]);
-    await stop();
+    if (busy) {
+      sendNowStopping.current = true;
+      try {
+        await stop();
+      } finally {
+        sendNowStopping.current = false;
+      }
+    }
   }
 
   async function regenerate(index: number) {
@@ -650,7 +746,7 @@ export function Chat({
           ...historyUpTo(turns, upTo),
           { role: "user", content: t(COMPACT_PROMPT) },
         ]),
-        { maxTokens: 900, temperature: 0.2 },
+        { maxTokens: 900, temperature: 0.2, enableThinking: false },
         {
           onAnswer: (s) => {
             for (const p of harmony.feed(s)) if (p.kind === "answer") summary += p.text;
@@ -671,7 +767,7 @@ export function Chat({
         return [...next.slice(0, insertAt), sumTurn, ...next.slice(insertAt)];
       });
     } catch (e: any) {
-      if (e?.name !== "AbortError") window.alert(t("Compaction failed: {e}", { e: String(e?.message || e) }));
+      if (e?.name !== "AbortError") toast(t("Compaction failed: {e}", { e: String(e?.message || e) }), "err");
     } finally {
       ctrl.current = null;
       setBusy(false);
@@ -694,6 +790,7 @@ export function Chat({
   }
 
   async function stop() {
+    if (!sendNowStopping.current) setQueuePaused(true);
     ctrl.current?.abort();
     if (activeAgent.current) await invoke("agent_cancel", { runId: activeAgent.current }).catch(() => {});
     try {
@@ -729,9 +826,9 @@ export function Chat({
     if (!turns.length) return;
     try {
       const path = await exportMarkdown(meta.title || "chat", chatToMarkdown(meta.title, turns, t));
-      window.alert(t("Saved: {p}", { p: path }));
+      toast(t("Saved: {p}", { p: path }), "ok");
     } catch (e) {
-      window.alert(String(e));
+      toast(String(e), "err");
     }
   }
   jumpRef.current = jump;
@@ -766,22 +863,36 @@ export function Chat({
       }}
     >
       <header className="chat-head">
-        <button className="btn ghost" disabled={busy || changingModel} onClick={() => setModelPicker(!modelPicker)}>{t("Model")}</button>
         <button className="iconbtn" onClick={onToggleList} title={listOpen ? t("Hide chat list") : t("Show chat list")} aria-label={t("Chat list")}>
-          ☰
+          <IconMenu />
         </button>
         <div className="chat-title">
           <h1 title={meta.title || t("New chat")}>{meta.title || t("New chat")}</h1>
         </div>
-        <label className="row small"><input type="checkbox" checked={options.agentEnabled} disabled={busy} onChange={e => setOptions({ ...options, agentEnabled: e.target.checked })} />{t("Agent")}</label>
+        <button
+          className="chat-model-pill"
+          disabled={busy || changingModel}
+          onClick={() => setModelPicker(!modelPicker)}
+          title={engine.info?.model_id || cfg.model || t("Model")}
+        >
+          <span>{engine.info?.model_id || cfg.model || t("Model")}</span>
+        </button>
+        <label className={`agent-pill ${cfg.thinking ? "on" : ""}`} title={t("<think> mode")}>
+          <input type="checkbox" checked={cfg.thinking} disabled={busy} onChange={(e) => onCfg({ ...cfg, thinking: e.target.checked })} />
+          {t("Think")}
+        </label>
+        <label className={`agent-pill ${options.agentEnabled ? "on" : ""}`}>
+          <input type="checkbox" checked={options.agentEnabled} disabled={busy} onChange={e => setOptions({ ...options, agentEnabled: e.target.checked })} />
+          {t("Agent")}
+        </label>
         <input className="in-chat-search" aria-label={t("Search this chat")} placeholder={t("Search this chat")} value={chatQuery} onChange={e => setChatQuery(e.target.value)} />
-        <button className="btn ghost" title={t("Quote selection")} onMouseDown={e => e.preventDefault()} onClick={() => { const text = window.getSelection()?.toString(); if (text) { setInput(previous => previous + "\n" + text.split("\n").map(line => "> " + line).join("\n") + "\n\n"); composerRef.current?.focus(); } }}>{t("Quote")}</button>
-        <div className="menuwrap">
+        <button className="btn ghost sm" title={t("Quote selection")} onMouseDown={e => e.preventDefault()} onClick={() => { const text = window.getSelection()?.toString(); if (text) { setInput(previous => previous + "\n" + text.split("\n").map(line => "> " + line).join("\n") + "\n\n"); composerRef.current?.focus(); } }}>{t("Quote")}</button>
+        <div className="menuwrap" ref={menuRef}>
           <button className="iconbtn" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen} aria-label={t("Chat menu")} title={t("Chat menu")}>
             ⋯
           </button>
           {menuOpen && (
-            <div className="menu" onMouseLeave={() => setMenuOpen(false)}>
+            <div className="menu">
               <button
                 className={hasInstructions ? "on" : ""}
                 onClick={() => {
@@ -803,6 +914,18 @@ export function Chat({
                 {t("Compact chat")}
               </button>
               <button
+                disabled={!online || busy}
+                title={t("Clears the engine's parked KV session cache without restarting the model.")}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void resetSession()
+                    .then(() => toast(t("Engine KV session cache cleared."), "ok"))
+                    .catch((e) => toast(String(e), "err"));
+                }}
+              >
+                {t("Reset KV cache")}
+              </button>
+              <button
                 disabled={!turns.length}
                 onClick={() => {
                   setMenuOpen(false);
@@ -813,8 +936,8 @@ export function Chat({
                 {t("Export to .md")}
               </button>
               <label className="menu-field">
-                <span>{t("Max tokens")}</span>
-                <input type="number" min={16} max={32768} value={maxTokens} onChange={(e) => setMaxTokens(Number(e.target.value) || 1024)} />
+                <span>{t("Max tokens (0 = auto)")}</span>
+                <input type="number" min={0} max={32768} value={maxTokens} onChange={(e) => updateMaxTokens(Number(e.target.value))} />
               </label>
             </div>
           )}
@@ -822,9 +945,72 @@ export function Chat({
       </header>
 
       {/* Generation stats live in the window's bottom line, in one row. */}
-      {modelPicker && <div className="banner row wrap"><select aria-label={t("Model")} value={cfg.model || ""} onChange={e => onCfg({ ...cfg, model: e.target.value || null })}><option value="">{t("Select model")}</option>{library.list.map(m => <option key={m.name} value={m.name}>{m.name}</option>)}</select>
-        <select aria-label={t("Preset")} value="" onChange={e => { const preset = options.presets.find(p => p.id === e.target.value); if (preset) onCfg({ ...cfg, ...preset.engine, instructions: preset.instructions }); }}><option value="">{t("Presets")}</option>{options.presets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
-        <button className="btn" disabled={busy || changingModel || !isNative()} onClick={async () => { setChangingModel(true); try { await restartEngine(cfg); setModelPicker(false); } catch (e) { setAttachNote(String(e)); } finally { setChangingModel(false); } }}>{t("Restart with this model")}</button></div>}
+      {modelPicker && (
+        <div className="banner row wrap">
+          <select aria-label={t("Model")} value={cfg.model || ""} onChange={e => onCfg({ ...cfg, model: e.target.value || null })}>
+            <option value="">{t("Select model")}</option>
+            {library.list.map(m => <option key={m.name} value={m.name}>{m.name}</option>)}
+          </select>
+          <select aria-label={t("Preset")} value="" onChange={e => { const preset = options.presets.find(p => p.id === e.target.value); if (preset) onCfg({ ...cfg, ...preset.engine, instructions: preset.instructions }); }}>
+            <option value="">{t("Presets")}</option>
+            {options.presets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <button className="btn" disabled={busy || changingModel || !isNative()} onClick={async () => { setChangingModel(true); try { await restartEngine(cfg); setModelPicker(false); } catch (e) { setAttachNote(String(e)); } finally { setChangingModel(false); } }}>
+            {t("Restart with this model")}
+          </button>
+          {online && engine.info?.weight_format === "q1_cubes" && (engine.info?.q1_planes_loaded ?? 0) > 1 && (
+            <>
+              <label className="field-inline small">
+                <span>Q1 K</span>
+                <select
+                  aria-label="Q1 K"
+                  disabled={busy || switchingK}
+                  value={engine.info?.q1_planes ?? engine.info?.q1_planes_loaded ?? 1}
+                  onChange={async (e) => {
+                    const k = Number(e.target.value);
+                    setSwitchingK(true);
+                    try {
+                      const res = await switchQ1({ q1Planes: k });
+                      toast(t("Active Q1 depth: K={k}", { k: res.q1_planes ?? k }), "ok");
+                    } catch (err) {
+                      toast(String(err), "err");
+                    } finally {
+                      setSwitchingK(false);
+                    }
+                  }}
+                >
+                  {Array.from({ length: engine.info.q1_planes_loaded! }, (_, idx) => idx + 1).map((k) => (
+                    <option key={k} value={k}>
+                      K={k}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="btn ghost sm"
+                disabled={busy || switchingK}
+                title={t("Pick active depth K dynamically by KL accuracy target")}
+                onClick={async () => {
+                  setSwitchingK(true);
+                  try {
+                    const res = await switchQ1({
+                      calibrateKlTarget: cfg.q1_kl_target || 0.01,
+                      minQ1Planes: cfg.min_q1_planes || 1,
+                    });
+                    toast(t("Auto-KL selected K={k}", { k: res.chosen_k ?? res.q1_planes ?? "?" }), "ok");
+                  } catch (err) {
+                    toast(String(err), "err");
+                  } finally {
+                    setSwitchingK(false);
+                  }
+                }}
+              >
+                Auto-KL
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {busy && requestStarted > 0 && options.requestTimeoutS > 0 && <div className="small muted timeout-line">{t("Request timeout")}: {Math.max(0, Math.ceil(options.requestTimeoutS - (Date.now() - requestStarted) / 1000))} s</div>}
       {statusSlot &&
         createPortal(
@@ -858,6 +1044,9 @@ export function Chat({
             <div className="empty">
               <div className="empty-mark">Q</div>
               <p>{online ? t("Type a message and the engine will stream its answer.") : t("Start the engine on the Server tab and the chat will work.")}</p>
+              {!online && onOpenServer && (
+                <button className="btn primary" onClick={onOpenServer}>{t("Open Server")}</button>
+              )}
             </div>
           )}
           {turns.map((x, i) => {
@@ -976,6 +1165,21 @@ export function Chat({
                 </div>
                 )}
 
+                {!streamingHere && x.role === "assistant" && v.finishReason === "length" && (
+                  <div className="limit-note">
+                    <span>{t("Stopped at token limit.")}</span>
+                    {i === lastAssistantIndex && (
+                      <button
+                        className="btn ghost sm"
+                        disabled={busy || !online}
+                        onClick={() => void sendText(t("Continue from where you stopped."))}
+                      >
+                        {t("Continue")}
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {x.role === "assistant" && (v.metrics || v.stopped || v.model) && (
                   <div className="meta">
                     {v.model && <span>{v.model}</span>}
@@ -1045,6 +1249,11 @@ export function Chat({
 
       {queue.length > 0 && (
         <div className="queue">
+          {queuePaused && !busy && (
+            <button className="btn primary sm" disabled={!online} onClick={() => setQueuePaused(false)}>
+              {t("Resume queue")}
+            </button>
+          )}
           {queue.map((q, i) => (
             <span key={i} className="queue-item" title={q}>
               <span className="queue-n">{i + 1}</span>
@@ -1070,51 +1279,75 @@ export function Chat({
         </div>
       )}
       <div className="composer">
-        <button
-          className="iconbtn attach-btn"
-          onClick={() => fileInput.current?.click()}
-          title={t("Attach text or images (or drop them into the chat)")}
-          aria-label={t("Attach text or images (or drop them into the chat)")}
-        >
-          <IconClip />
-        </button>
-        <input
-          ref={fileInput}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => {
-            if (e.target.files) addFiles(e.target.files);
-            e.target.value = "";
-          }}
-        />
-        <textarea
-          ref={composerRef}
-          onPaste={onPaste}
-          placeholder={
-            !online
-              ? t("engine not connected")
-              : busy
-                ? t("Type the next message: it is sent after this answer (Enter)")
-                : t("Message…  (Enter to send, Shift+Enter for a new line)")
-          }
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              send();
+        <div className="composer-box">
+          <button
+            className="iconbtn attach-btn"
+            onClick={() => fileInput.current?.click()}
+            title={t("Attach text or images (or drop them into the chat)")}
+            aria-label={t("Attach text or images (or drop them into the chat)")}
+          >
+            <IconClip />
+          </button>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              if (e.target.files) addFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <textarea
+            ref={composerRef}
+            rows={1}
+            onPaste={onPaste}
+            placeholder={
+              !online
+                ? t("engine not connected")
+                : busy
+                  ? t("Type the next message: it is sent after this answer (Enter)")
+                  : t("Message…  (Enter to send, Shift+Enter for a new line)")
             }
-            if (e.key === "Escape" && busy) stop();
-          }}
-        />
-        <button className="btn ghost" disabled={voiceBusy} onClick={() => void dictate()} title={t("Dictate")}>{recording ? "■" : voiceBusy ? "…" : "🎙"}</button>
-        <button className="btn ghost" onClick={stopSpeaking} title={t("Stop speech")}>◼</button>
-        {busy ? (
-          <button className="btn danger icon" onClick={stop} title={t("Stop") + " (Esc)"}><IconStop /></button>
-        ) : (
-          <button className="btn primary icon" onClick={send} disabled={!online || (!input.trim() && !pending.length)} title={t("Send")}><IconSend /></button>
-        )}
+            value={input}
+            onChange={(e) => {
+              setInput(e.target.value);
+              const el = e.target;
+              el.style.height = "auto";
+              el.style.height = `${Math.min(180, Math.max(40, el.scrollHeight))}px`;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                send();
+                if (composerRef.current) composerRef.current.style.height = "40px";
+              }
+              if (e.key === "Escape" && busy) stop();
+            }}
+          />
+          <button className={`iconbtn ${recording ? "err" : ""}`} disabled={voiceBusy} onClick={() => void dictate()} title={t("Dictate")} aria-label={t("Dictate")}>
+            {recording ? <IconStop /> : <IconMic />}
+          </button>
+          <button className="iconbtn" onClick={stopSpeaking} title={t("Stop speech")} aria-label={t("Stop speech")}>
+            <IconVolumeOff />
+          </button>
+          {busy ? (
+            <button className="btn danger icon" onClick={stop} title={t("Stop") + " (Esc)"} aria-label={t("Stop")}><IconStop /></button>
+          ) : (
+            <button
+              className="btn primary icon"
+              onClick={() => {
+                send();
+                if (composerRef.current) composerRef.current.style.height = "40px";
+              }}
+              disabled={!online || (!input.trim() && !pending.length)}
+              title={t("Send")}
+              aria-label={t("Send")}
+            >
+              <IconSend />
+            </button>
+          )}
+        </div>
       </div>
     </div>
     </div>

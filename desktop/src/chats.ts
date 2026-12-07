@@ -15,6 +15,7 @@ export interface Variant {
   model?: string;
   error?: string;
   stopped?: boolean;
+  finishReason?: string;
   edited?: boolean;
   agent?: AgentRun;
   toolMessages?: ChatMessage[];

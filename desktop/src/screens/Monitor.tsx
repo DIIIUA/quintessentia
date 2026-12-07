@@ -1,8 +1,9 @@
-import { ReactNode } from "react";
-import { Json } from "../api";
+import { ReactNode, useState } from "react";
+import { Json, resetSession } from "../api";
 import { EngineState } from "../useEngine";
 import { GpuState } from "../useGpu";
 import { useT } from "../i18n";
+import { toast } from "../toast";
 
 const MiB = 1048576;
 
@@ -17,15 +18,30 @@ export function Monitor({
   gpu: GpuState;
 }) {
   const t = useT();
+  const [resetting, setResetting] = useState(false);
   const info = engine.info;
   const e = info?.engine || {};
   const m = e.last_metrics || {};
   const pool = e.ram_pool || {};
   const ec = e.expert_cache || {};
+  const spec = e.speculation || {};
+  const pio = e.projection_io || {};
   const poolCap = (Number(pool.allocated_bytes) || 0) / MiB;
   const poolUsed = (Number(pool.used_bytes) || 0) / MiB;
   const mib = (n: number) => t("{n} MiB", { n: Math.round(n) });
   const g = gpu.status === "live" ? gpu.sample : undefined;
+  const specSummary =
+    spec.accepted != null && spec.drafted != null
+      ? `${spec.accepted}/${spec.drafted}${spec.source ? ` (${spec.source})` : ""}`
+      : spec.accepted_tokens != null && spec.drafted_tokens != null
+        ? `${spec.accepted_tokens}/${spec.drafted_tokens}${spec.source ? ` (${spec.source})` : ""}`
+        : spec.source || undefined;
+  const ioBytes = Number(pio.bytes_read ?? pio.read_bytes ?? pio.total_bytes);
+  const ioRate = Number(pio.mib_per_s ?? pio.mb_per_s);
+  const ioSummary =
+    Number.isFinite(ioBytes) && ioBytes > 0
+      ? `${mib(ioBytes / MiB)}${Number.isFinite(ioRate) && ioRate > 0 ? ` · ${num(ioRate, 0)} MB/s` : ""}`
+      : undefined;
 
   return (
     <div className="page">
@@ -44,14 +60,19 @@ export function Monitor({
         <Tile label={t("Generated")} value={m.generated_tokens ?? "—"} unit={t("tok")} />
       </div>
 
-      {gpu.status === "live" && (
+      {gpu.status === "live" ? (
         <div className="charts">
           <Chart title={t("GPU load")} data={gpu.history.util} unit="%" max={100} />
           <Chart title="VRAM" data={gpu.history.vram} unit="MiB" max={g?.vram_total_mib} />
           <Chart title="PCIe" data={gpu.history.pcie} unit="MB/s" />
           <Chart title={t("RAM pool")} data={history.map((h) => h.pool)} unit="MiB" max={poolCap || undefined} />
         </div>
-      )}
+      ) : history.length > 0 ? (
+        <div className="charts">
+          <Chart title={t("Engine VRAM")} data={history.map((h) => h.vram)} unit="MiB" />
+          <Chart title={t("RAM pool")} data={history.map((h) => h.pool)} unit="MiB" max={poolCap || undefined} />
+        </div>
+      ) : null}
 
       <div className="cols3">
         <section className="card">
@@ -70,7 +91,9 @@ export function Monitor({
               </dl>
             </>
           ) : (
-            <p className="muted small">GPU — {gpu.status === "unavailable" ? `(${gpu.reason})` : ""}</p>
+            <p className="muted small">
+              {gpu.status === "unavailable" ? `GPU — ${gpu.reason}` : t("Waiting for GPU data…")}
+            </p>
           )}
         </section>
 
@@ -86,8 +109,37 @@ export function Monitor({
         </section>
 
         <section className="card">
-          <h2>{t("Expert cache and session")}</h2>
+          <div className="row between wrap">
+            <h2>{t("Expert cache and session")}</h2>
+            {engine.status === "online" && (
+              <button
+                className="btn ghost sm"
+                disabled={resetting}
+                title={t("Clears the engine's parked KV session cache without restarting the model.")}
+                onClick={async () => {
+                  setResetting(true);
+                  try {
+                    await resetSession();
+                    toast(t("Engine KV session cache cleared."), "ok");
+                  } catch (err) {
+                    toast(String(err), "err");
+                  } finally {
+                    setResetting(false);
+                  }
+                }}
+              >
+                {t("Reset KV cache")}
+              </button>
+            )}
+          </div>
           <dl className="kv">
+            <dt>{t("Runs on")}</dt><dd>{e.execution_device || "—"}</dd>
+            {e.q1_planes != null && (
+              <>
+                <dt>Q1 K</dt>
+                <dd>{e.q1_planes_loaded ? `${e.q1_planes} / ${e.q1_planes_loaded}` : e.q1_planes}</dd>
+              </>
+            )}
             <dt>{t("Engine VRAM")}</dt><dd>{e.allocated_vram_mib != null ? mib(e.allocated_vram_mib) : "—"}</dd>
             <dt>{t("Hit rate")}</dt><dd>{ec.hit_rate_pct != null ? `${ec.hit_rate_pct}%` : "—"}</dd>
             <dt>{t("Slots")}</dt><dd>{ec.slots ? `${ec.used_slots}/${ec.slots}` : "—"}</dd>
@@ -96,6 +148,18 @@ export function Monitor({
             <dt>{t("Generations")}</dt><dd>{e.generations_started ?? "—"}</dd>
             <dt>{t("Cancelled")}</dt><dd>{e.generations_cancelled ?? "—"}</dd>
             <dt>MTP</dt><dd>{e.mtp_status || (e.mtp_enabled ? t("on") : t("off"))}</dd>
+            {specSummary && (
+              <>
+                <dt>{t("Speculation")}</dt>
+                <dd>{specSummary}</dd>
+              </>
+            )}
+            {ioSummary && (
+              <>
+                <dt>{t("Disk streaming")}</dt>
+                <dd>{ioSummary}</dd>
+              </>
+            )}
           </dl>
         </section>
       </div>
@@ -132,8 +196,9 @@ function Chart({ title, data, unit, max }: { title: string; data: number[]; unit
 
 function Bar({ used, total, label }: { used: number; total: number; label: string }) {
   const p = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  const tone = p >= 95 ? "bad" : p >= 85 ? "warn" : "";
   return (
-    <div className="bar">
+    <div className={`bar ${tone}`}>
       <div className="bar-fill" style={{ width: `${p}%` }} />
       <span>{label}</span>
     </div>
@@ -144,9 +209,11 @@ function Spark({ data, max, empty }: { data: number[]; max?: number; empty: stri
   if (data.length < 2) return <div className="spark empty-spark">{empty}</div>;
   const hi = max || Math.max(...data, 1);
   const pts = data.map((v, i) => `${(i / (data.length - 1)) * 100},${30 - (Math.min(v, hi) / hi) * 28}`).join(" ");
+  const area = `0,30 ${pts} 100,30`;
   return (
     <svg className="spark" viewBox="0 0 100 30" preserveAspectRatio="none">
-      <polyline points={pts} fill="none" stroke="var(--accent)" strokeWidth="1.4" vectorEffect="non-scaling-stroke" />
+      <polygon points={area} fill="var(--accent-soft)" />
+      <polyline points={pts} fill="none" stroke="var(--accent)" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }

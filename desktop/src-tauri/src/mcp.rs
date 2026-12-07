@@ -18,7 +18,7 @@ pub struct Config {
     #[serde(default)] pub env:HashMap<String,String>,#[serde(default)] pub headers:HashMap<String,String>,
     pub cwd:Option<String>,pub protocol:Option<String>,
 }
-struct Pipe {child:Arc<Mutex<Child>>,input:ChildStdin,replies:mpsc::Receiver<Value>}
+struct Pipe {child:Arc<Mutex<Child>>,input:ChildStdin,replies:mpsc::Receiver<Value>,stderr_tail:Arc<Mutex<String>>}
 struct Connection {config:Config,pipe:Option<Pipe>,version:String,session:Option<String>,next:u64,tools:Vec<Value>}
 #[derive(Default)]
 pub struct McpState(Mutex<HashMap<String,Arc<Mutex<Connection>>>>,Mutex<HashMap<String,Arc<Mutex<Child>>>>);
@@ -46,15 +46,19 @@ impl Connection {
         if self.version==MODERN {params["_meta"]=json!({"io.modelcontextprotocol/protocolVersion":MODERN,"io.modelcontextprotocol/clientInfo":{"name":"Quintessentia","version":env!("CARGO_PKG_VERSION")},"io.modelcontextprotocol/clientCapabilities":{}});}
         let message=json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let reply=if let Some(pipe)=&mut self.pipe {
-            writeln!(pipe.input,"{message}").map_err(|e|e.to_string())?;pipe.input.flush().map_err(|e|e.to_string())?;
+            let err_with_stderr=|msg:&str|->String{
+                let tail=pipe.stderr_tail.lock().ok().map(|s|s.trim().to_string()).unwrap_or_default();
+                if tail.is_empty(){msg.to_string()}else{format!("{msg} ({tail})")}
+            };
+            writeln!(pipe.input,"{message}").map_err(|e|err_with_stderr(&e.to_string()))?;pipe.input.flush().map_err(|e|err_with_stderr(&e.to_string()))?;
             let deadline=std::time::Instant::now()+Duration::from_secs(if method=="server/discover"{5}else{120});
             loop {
                 let left=deadline.saturating_duration_since(std::time::Instant::now());
-                let reply=pipe.replies.recv_timeout(left).map_err(|_|"MCP server did not respond before timeout")?;
+                let reply=pipe.replies.recv_timeout(left).map_err(|_|err_with_stderr("MCP server did not respond before timeout"))?;
                 if reply.get("id")==Some(&json!(id)){break reply;}
                 // No sampling or elicitation is advertised; never execute unsolicited requests.
                 if reply.get("method").is_some() && reply.get("id").is_some(){
-                    writeln!(pipe.input,"{}",json!({"jsonrpc":"2.0","id":reply["id"],"error":{"code":-32601,"message":"Client capability not enabled"}})).map_err(|e|e.to_string())?;
+                    writeln!(pipe.input,"{}",json!({"jsonrpc":"2.0","id":reply["id"],"error":{"code":-32601,"message":"Client capability not enabled"}})).map_err(|e|err_with_stderr(&e.to_string()))?;
                 }
             }
         } else {
@@ -128,14 +132,32 @@ fn validate_tool(tool:&Value)->Result<(),String>{
 }
 fn connect(config:Config)->Result<(Connection,Value),String>{
         let pipe=if config.transport=="stdio"{
-            let mut cmd=Command::new(config.command.as_deref().filter(|s|!s.is_empty()).ok_or("MCP command required")?);cmd.args(&config.args).envs(&config.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut cmd=Command::new(config.command.as_deref().filter(|s|!s.is_empty()).ok_or("MCP command required")?);cmd.args(&config.args).envs(&config.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             if let Some(cwd)=config.cwd.as_deref().filter(|s|!s.is_empty()){cmd.current_dir(crate::agent::workspace(cwd)?);}
             #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
             #[cfg(unix)]{use std::os::unix::process::CommandExt;cmd.process_group(0);}
             let mut child=cmd.spawn().map_err(|e|e.to_string())?;let input=child.stdin.take().ok_or("MCP stdin unavailable")?;
-            let output=child.stdout.take().ok_or("MCP stdout unavailable")?;let(tx,rx)=mpsc::sync_channel(32);
+            let output=child.stdout.take().ok_or("MCP stdout unavailable")?;
+            let err_pipe=child.stderr.take();
+            let stderr_tail=Arc::new(Mutex::new(String::new()));
+            if let Some(mut ep)=err_pipe{
+                let tail=stderr_tail.clone();
+                std::thread::spawn(move||{
+                    let mut buf=[0u8;1024];
+                    while let Ok(n)=ep.read(&mut buf){
+                        if n==0{break;}
+                        if let Ok(mut s)=tail.lock(){
+                            if s.len()<4096{
+                                let room=4096-s.len();
+                                s.push_str(&String::from_utf8_lossy(&buf[..n.min(room)]));
+                            }
+                        }
+                    }
+                });
+            }
+            let(tx,rx)=mpsc::sync_channel(32);
             std::thread::spawn(move||{let mut reader=BufReader::new(output);loop{let mut line=String::new();let n=reader.by_ref().take(LIMIT+1).read_line(&mut line);if !matches!(n,Ok(n) if n>0 && n as u64<=LIMIT){break;}if let Ok(value)=serde_json::from_str(&line){if tx.send(value).is_err(){break;}}}});
-            Some(Pipe{child:Arc::new(Mutex::new(child)),input,replies:rx})
+            Some(Pipe{child:Arc::new(Mutex::new(child)),input,replies:rx,stderr_tail})
         }else if config.transport=="http"{None}else{return Err("Choose stdio or HTTP".into());};
         let force=config.protocol.as_deref().unwrap_or("auto").to_string();
         let mut c=Connection{config,pipe,version:if force==LEGACY{LEGACY}else{MODERN}.into(),session:None,next:0,tools:Vec::new()};
@@ -163,7 +185,18 @@ fn connect(config:Config)->Result<(Connection,Value),String>{
 #[tauri::command]
 pub async fn mcp_connect(config:Config,state:tauri::State<'_,McpState>)->Result<Value,String>{
     let config_id=config.id.clone();
-    if state.0.lock().map_err(|e|e.to_string())?.contains_key(&config_id){return Err("Disconnect this server before reconnecting".into());}
+    {
+        let mut conns=state.0.lock().map_err(|e|e.to_string())?;
+        if conns.contains_key(&config_id){
+            let dead=state.1.lock().ok().and_then(|m|m.get(&config_id).cloned()).and_then(|ch|ch.lock().ok().and_then(|mut c|c.try_wait().ok().flatten())).is_some();
+            if dead{
+                conns.remove(&config_id);
+                if let Ok(mut ch)=state.1.lock(){ch.remove(&config_id);}
+            } else {
+                return Err("Disconnect this server before reconnecting".into());
+            }
+        }
+    }
     let (connection,info)=tauri::async_runtime::spawn_blocking(move||connect(config)).await.map_err(|e|e.to_string())??;
     let mut connections=state.0.lock().map_err(|e|e.to_string())?;
     if connections.contains_key(&config_id){return Err("Concurrent connection already exists".into());}

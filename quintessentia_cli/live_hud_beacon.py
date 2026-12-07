@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -150,6 +151,42 @@ class LiveTelemetryBeacon:
             self._dirty = True
         self._event.set()
 
+    def set_request_context(
+        self,
+        request_id: str = "",
+        client_id: str = "",
+        *,
+        warmup: bool | None = None,
+    ) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            self._state["request_id"] = str(request_id or "")
+            self._state["client_id"] = str(client_id or "")
+            if warmup is not None:
+                self._state["warmup"] = bool(warmup)
+
+    @contextmanager
+    def calibration_scope(self, engine: Any):
+        if not self.enabled:
+            yield
+            return
+        with self._lock:
+            prev_turn = self._turn_count
+            prev_warmup = bool(self._state.get("warmup", False))
+            self._state["warmup"] = True
+            self._state["request_id"] = ""
+            self._state["client_id"] = ""
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._turn_count = prev_turn
+                self._state["warmup"] = prev_warmup
+                self._state["request_id"] = ""
+                self._state["client_id"] = ""
+            self.publish_engine_ready(engine)
+
     def snapshot(self, *, include_previews: bool = False) -> dict[str, Any]:
         """Memory-only telemetry for authenticated remote clients; no disk polling."""
         with self._lock:
@@ -216,7 +253,7 @@ class LiveTelemetryBeacon:
         with self._lock:
             self._state.update(
                 {
-                    "active": True,
+                    "active": False,
                     "phase": "READY",
                     "model": str(getattr(engine, "model_id", "Quintessentia")),
                     "model_type": str(prof.get("model_type") or ""),

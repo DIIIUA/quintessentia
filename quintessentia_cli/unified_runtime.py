@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from .host_memory_pool import with_host_pool, close_engine_pool, engine_pool_stats, active_pool, optional_cache_bytes, pooled_cpu, PoolExhausted, cleanup_resources
 
+import contextlib
 import copy
 import functools
 import inspect
@@ -4324,42 +4325,45 @@ class QuintessentiaUnifiedEngine:
 
         # Warm up lazy Q1 cube carving / CUDA kernels with a tiny 12-token pass so the 512-token
         # measurement reflects steady-state chunk workspace and speed (and keeps first user turn instant).
+        hb = getattr(self, "_hud_beacon", None)
+        cal_ctx = hb.calibration_scope(self) if (hb is not None and hasattr(hb, "calibration_scope")) else contextlib.nullcontext()
         try:
-            for _ in self.stream_chat(
-                [{"role": "user", "content": "OK"}],
-                max_new_tokens=2,
-                enable_thinking=False,
-                use_session_cache=False,
-                stop_on_eos=True,
-                temperature=0.0,
-            ):
-                pass
-            self.reset_session(clear_ledger=False)
-            if is_cuda:
-                torch.cuda.synchronize(dev)
-                torch.cuda.empty_cache()
+            with cal_ctx:
+                for _ in self.stream_chat(
+                    [{"role": "user", "content": "OK"}],
+                    max_new_tokens=2,
+                    enable_thinking=False,
+                    use_session_cache=False,
+                    stop_on_eos=True,
+                    temperature=0.0,
+                ):
+                    pass
+                self.reset_session(clear_ledger=False)
+                if is_cuda:
+                    torch.cuda.synchronize(dev)
+                    torch.cuda.empty_cache()
 
-            base_alloc_mib = (
-                round(torch.cuda.memory_allocated(dev) / MiB, 2) if is_cuda else 0.0
-            )
-            target_probe = max(64, min(int(probe_tokens), int(self.prefill_chunk_tokens or 512)))
-            # Build a deterministic ~target_probe-token prompt without exceeding 1 chunk.
-            unit = "Quintessentia hardware probe: measure chunk workspace, prefill throughput, and memory headroom. "
-            u_ids = self.tokenizer.encode(unit, add_special_tokens=False) or [1]
-            reps = max(1, (target_probe - 24) // max(1, len(u_ids)))
-            probe_text = (unit * reps).strip()
+                base_alloc_mib = (
+                    round(torch.cuda.memory_allocated(dev) / MiB, 2) if is_cuda else 0.0
+                )
+                target_probe = max(64, min(int(probe_tokens), int(self.prefill_chunk_tokens or 512)))
+                # Build a deterministic ~target_probe-token prompt without exceeding 1 chunk.
+                unit = "Quintessentia hardware probe: measure chunk workspace, prefill throughput, and memory headroom. "
+                u_ids = self.tokenizer.encode(unit, add_special_tokens=False) or [1]
+                reps = max(1, (target_probe - 24) // max(1, len(u_ids)))
+                probe_text = (unit * reps).strip()
 
-            done_metrics: dict[str, Any] = {}
-            for ev in self.stream_chat(
-                [{"role": "user", "content": probe_text}],
-                max_new_tokens=6,
-                enable_thinking=False,
-                use_session_cache=False,
-                stop_on_eos=False,
-                temperature=0.0,
-            ):
-                if ev.get("type") == "done":
-                    done_metrics = dict(ev.get("metrics") or {})
+                done_metrics: dict[str, Any] = {}
+                for ev in self.stream_chat(
+                    [{"role": "user", "content": probe_text}],
+                    max_new_tokens=6,
+                    enable_thinking=False,
+                    use_session_cache=False,
+                    stop_on_eos=False,
+                    temperature=0.0,
+                ):
+                    if ev.get("type") == "done":
+                        done_metrics = dict(ev.get("metrics") or {})
 
             self.reset_session(clear_ledger=False)
             if is_cuda:
@@ -4438,8 +4442,10 @@ class QuintessentiaUnifiedEngine:
             metric_device = self._gpu_metric_device()
             alloc_mib = round(torch.cuda.memory_allocated(metric_device) / MiB, 2) if metric_device is not None else 0.0
             plan_obj = getattr(self, "plan", None)
+            eng_failed = bool(getattr(eng, "_failed", False) or getattr(eng, "model", True) is None)
             snap = {
                 "closed": False,
+                "failed": eng_failed,
                 "model_id": self.model_id,
                 "model_dir": str(self.model_dir),
                 "model_format": self.model_format,
@@ -4540,6 +4546,8 @@ class QuintessentiaUnifiedEngine:
                 if "moe_cudagraph_fallback_reason" in diag_map:
                     snap["moe_cudagraph_fallback_reason"] = diag_map["moe_cudagraph_fallback_reason"]
             snap["limits"] = self.runtime_limits()
+            if eng_failed and getattr(self, "_last_runtime_error", None):
+                snap["failure_reason"] = self._last_runtime_error
             return snap
         finally:
             if lock is not None:
@@ -5784,6 +5792,8 @@ class QuintessentiaUnifiedEngine:
         except BaseException as exc:
             if isinstance(exc, GenerationCancelled):
                 self.generations_cancelled += 1
+            else:
+                self._last_runtime_error = f"{type(exc).__name__}: {exc}"
             # The traceback keeps the finished generator frames alive, and with them the partial
             # KV cache / GatedDeltaNet states of the aborted request. Drop those frame locals now.
             traceback.clear_frames(exc.__traceback__)

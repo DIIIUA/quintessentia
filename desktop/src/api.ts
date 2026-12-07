@@ -7,7 +7,7 @@ export interface EngineInfo {
   model_id?: string; backend?: string; weight_format?: string; q1_planes?: number; q1_planes_loaded?: number;
   gpu_name?: string; vram_mode?: string; mtp_enabled?: boolean; require_auth?: boolean; started_at?: number | string;
   language?: string; engine?: Json; generation?: Json; limits?: Json; beacon_stats?: Json;
-  gpu?: Json; calibration?: Json; telemetry?: Json; capabilities?: Json;
+  gpu?: Json; calibration?: Json; telemetry?: Json; capabilities?: Json; doctor_preflight?: Json | null;
 }
 export interface ToolCall { id: string; type: "function"; function: { name: string; arguments: string } }
 export interface ToolDefinition { type: "function"; function: { name: string; description: string; parameters: Json } }
@@ -26,7 +26,7 @@ export interface StreamHandlers {
 }
 export interface CompletionOptions {
   maxTokens?: number; temperature?: number; model?: string; tools?: ToolDefinition[];
-  endpoint?: string; apiKey?: string; timeoutS?: number; preempt?: boolean;
+  endpoint?: string; apiKey?: string; timeoutS?: number; preempt?: boolean; enableThinking?: boolean;
 }
 export interface CompletionResult { answer: string; thinking: string; toolCalls: ToolCall[]; finishReason?: string; usage?: Json; metrics?: Json }
 const DEFAULT_URL = "http://127.0.0.1:8787";
@@ -60,6 +60,7 @@ export async function post(path: string, body: Json = {}): Promise<Json> {
   const text = await response.text(); let data: Json;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
   if (!response.ok) throw new Error(data?.error?.message || data?.error || `HTTP ${response.status}`);
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("q.engine-refresh"));
   return data;
 }
 export const stopGeneration = () => post("/api/stop");
@@ -67,6 +68,13 @@ export const resetSession = () => post("/api/reset");
 export const compactSession = (summary: string, keepLastTurns = 0, systemPrompt?: string) =>
   post("/api/compact", { summary, keep_last_turns: keepLastTurns,
     ...(systemPrompt?.trim() ? { system_prompt: systemPrompt.trim() } : {}) });
+export const switchQ1 = (opts: { q1Planes?: number; lmHeadPlanes?: number | null; calibrateKlTarget?: number; minQ1Planes?: number }) =>
+  post("/api/q1", {
+    ...(opts.q1Planes != null ? { q1_planes: opts.q1Planes } : {}),
+    ...(opts.lmHeadPlanes != null ? { lm_head_planes: opts.lmHeadPlanes } : {}),
+    ...(opts.calibrateKlTarget != null ? { calibrate_kl_target: opts.calibrateKlTarget } : {}),
+    ...(opts.minQ1Planes != null ? { min_q1_planes: opts.minQ1Planes } : {}),
+  });
 export function completionUrl(endpoint = engineUrl()): string {
   const url = new URL(endpoint.trim()); url.hash = "";
   const path = url.pathname.replace(/\/+$/, "");
@@ -84,7 +92,9 @@ export async function streamChat(messages: ChatMessage[], opts: CompletionOption
   try {
     const response = await httpFetch(url, { method: "POST", headers: headers(true, opts.apiKey ?? apiKey(), !opts.endpoint),
       body: JSON.stringify({ model: opts.model || "quintessentia", messages, stream: true, stream_options: { include_usage: true },
-        max_tokens: opts.maxTokens, temperature: opts.temperature,
+        ...(opts.maxTokens && opts.maxTokens > 0 ? { max_tokens: opts.maxTokens } : {}),
+        temperature: opts.temperature,
+        ...(opts.enableThinking !== undefined ? { enable_thinking: opts.enableThinking } : {}),
         ...(opts.tools?.length ? { tools: opts.tools, tool_choice: "auto" } : {}),
         ...(opts.preempt === false ? { preempt: false } : {}) }), signal: timeout.signal });
     status = response.status;

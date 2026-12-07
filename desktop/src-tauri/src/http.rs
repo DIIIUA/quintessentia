@@ -32,8 +32,73 @@ pub fn url(value:&str) -> Result<reqwest::Url,String> {
     Ok(result)
 }
 
+fn check_public_ip(ip: std::net::IpAddr) -> Result<(), String> {
+    let blocked = match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return check_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let s0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
+        }
+    };
+    if blocked {
+        Err("fetch_url blocks private and loopback addresses".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn public_url(value: &str) -> Result<reqwest::Url, String> {
+    let u = url(value)?;
+    let raw_host = u.host_str().ok_or_else(|| "URL host is required".to_string())?;
+    let host = raw_host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return Err("fetch_url blocks local network hosts".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        check_public_ip(ip)?;
+    }
+    Ok(u)
+}
+
 pub fn fetch_text(value:&str) -> Result<Value,String> {
-    let response=client()?.get(url(value)?).timeout(Duration::from_secs(30)).send().map_err(|e|e.without_url().to_string())?;
+    use std::net::ToSocketAddrs;
+    let target = public_url(value)?;
+    let host = target.host_str().ok_or("URL host is required")?.trim_matches(|c| c == '[' || c == ']');
+    let port = target.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            check_public_ip(addr.ip())?;
+        }
+    }
+    let safe_client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("Too many redirects")
+            } else if let Err(msg) = public_url(attempt.url().as_str()) {
+                attempt.error(msg)
+            } else {
+                attempt.follow()
+            }
+        }))
+        .user_agent(concat!("Quintessentia/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response=safe_client.get(target).timeout(Duration::from_secs(30)).send().map_err(|e|e.without_url().to_string())?;
     let status=response.status().as_u16();
     let mut bytes=Vec::new();response.take(1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     let truncated=bytes.len()>1024*1024;bytes.truncate(1024*1024);
@@ -128,5 +193,22 @@ pub fn stop_all(state:&HttpState){if let Ok(mut transfers)=state.0.lock(){for tr
         let task=tokio::spawn(download_to(root.clone(),url,HashMap::new(),Arc::new(Transfer::new())));
         for _ in 0..15{if root.exists()&&fs::read_dir(&root).unwrap().count()>0{break;}tokio::time::sleep(Duration::from_millis(5)).await;}
         assert!(root.exists());task.abort();assert!(task.await.is_err());assert_eq!(fs::read_dir(&root).unwrap().count(),0);fs::remove_dir(root).unwrap();server.join().unwrap();
+    }
+    #[test]
+    fn public_url_blocks_loopback_private_and_metadata_endpoints() {
+        for blocked in [
+            "http://127.0.0.1:8787/api/info",
+            "http://localhost:8787/",
+            "http://[::1]:8787/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/",
+            "http://10.0.0.5/",
+            "http://172.20.0.1/",
+            "http://box.local/api",
+        ] {
+            assert!(public_url(blocked).is_err(), "expected blocked: {blocked}");
+        }
+        assert!(public_url("https://huggingface.co/models").is_ok());
+        assert!(public_url("https://8.8.8.8/").is_ok());
     }
 }

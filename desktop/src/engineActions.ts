@@ -6,18 +6,26 @@ import { engineRoute, launchMode } from "./setupConfig";
 
 const baseArgs = (cfg: EngineConfig, argv: string[]) => ({ argv, ...engineRoute(cfg) });
 
-let advertiseSupported: boolean | null = null;
+const advertiseByRoute = new Map<string, boolean>();
 
-/** Does the installed engine know `serve --advertise-host`? Asked once per app session. */
+/** Does the installed engine know `serve --advertise-host`? Cached per engine route; managed installs >=2.4 always do. */
 async function engineKnowsAdvertise(cfg: EngineConfig): Promise<boolean> {
-  if (advertiseSupported != null) return advertiseSupported;
+  const route = engineRoute(cfg);
+  const targetRoot = route.mode === "wsl" ? route.wslRepo : route.root;
+  if (/[\\/]envs[\\/]2\./.test(targetRoot || "") || /[\\/]envs[\\/]2\./.test(route.python || "")) {
+    return true;
+  }
+  const key = JSON.stringify(route);
+  const cached = advertiseByRoute.get(key);
+  if (cached != null) return cached;
   try {
     const r = await engineRunOnce(baseArgs(cfg, ["serve", "--help"]), 60);
-    advertiseSupported = r.stdout.includes("--advertise-host");
+    const ok = r.stdout.includes("--advertise-host");
+    advertiseByRoute.set(key, ok);
+    return ok;
   } catch {
-    advertiseSupported = false;
+    return false;
   }
-  return advertiseSupported;
 }
 
 /**

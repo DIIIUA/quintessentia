@@ -5,6 +5,7 @@ import { streamChat } from "../api";
 import { EngineState } from "../useEngine";
 import { GpuState } from "../useGpu";
 import { useT } from "../i18n";
+import { toast } from "../toast";
 import { Chat } from "./Chat";
 
 /** Chat list + the open chat + the instructions panel. */
@@ -17,6 +18,7 @@ export function ChatWorkspace(props: {
   onBusy: (b: boolean) => void;
   gpuRefresh: number;
   onCycleGpuRefresh: () => void;
+  onOpenServer?: () => void;
 }) {
   const t = useT();
   const [list, setList] = useState<ChatMeta[] | null>(null);
@@ -26,7 +28,10 @@ export function ChatWorkspace(props: {
   const [hits, setHits] = useState<{ id: string; turnId: string; snippet: string }[]>([]);
   const [folder, setFolder] = useState("*");
   const [archived, setArchived] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
+  const [movingFolder, setMovingFolder] = useState(false);
+  const [folderDraft, setFolderDraft] = useState("");
   const [titleBusy, setTitleBusy] = useState("");
   const listRef = useRef<ChatMeta[]>([]); listRef.current = list || [];
   const busyState = useRef(false); busyState.current = busy;
@@ -43,12 +48,20 @@ export function ChatWorkspace(props: {
       await saveChat({ id: meta.id, turns: structuredClone(chat.turns.slice(0, index + 1)) });
       const items = [meta, ...listRef.current]; await saveIndex(items); setList(items); setOpenId(meta.id);
     };
-    const listener = (event: Event) => { if (branchInFlight.current) return; branchInFlight.current = true; void branch(event).catch(error => window.alert(String(error))).finally(() => { branchInFlight.current = false; }); };
+    const listener = (event: Event) => { if (branchInFlight.current) return; branchInFlight.current = true; void branch(event).catch(error => toast(String(error), "err")).finally(() => { branchInFlight.current = false; }); };
     window.addEventListener("q.branch", listener); return () => window.removeEventListener("q.branch", listener);
   }, []);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [undo, setUndo] = useState<{ meta: ChatMeta; index: number } | null>(null);
   const [showInstr, setShowInstr] = useState(false);
+  useEffect(() => {
+    if (!showInstr) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowInstr(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showInstr]);
   const [listOpen, setListOpen] = useState(() => {
     try {
       return localStorage.getItem("q.chat.list") !== "0";
@@ -138,8 +151,16 @@ export function ChatWorkspace(props: {
       setHits([]);
       return;
     }
-    const id = window.setTimeout(() => searchChats(list, query).then(setHits), 250);
-    return () => window.clearTimeout(id);
+    let alive = true;
+    const id = window.setTimeout(() => {
+      void searchChats(list, query).then((res) => {
+        if (alive) setHits(res);
+      });
+    }, 250);
+    return () => {
+      alive = false;
+      window.clearTimeout(id);
+    };
   }, [query, list]);
 
   if (!list || !openId) return <div className="page muted">{t("loading list…")}</div>;
@@ -199,10 +220,17 @@ export function ChatWorkspace(props: {
   const q = query.trim().toLowerCase();
   const filtered = sorted.filter(m => !!m.archived === archived && (folder === "*" || (m.folder || "") === folder));
   const shown = q.length >= 2 ? filtered.filter((m) => m.title.toLowerCase().includes(q) || hitIds.has(m.id)) : filtered;
-  const moveSelected = () => { const destination = window.prompt(t("Folder name (empty = no folder)")); if (destination !== null) { update(items => items.map(item => selected.includes(item.id) ? { ...item, folder: destination.trim() } : item)); setSelected([]); } };
+  const applyMoveSelected = () => {
+    const dest = folderDraft.trim();
+    update(items => items.map(item => (selected.includes(item.id) ? { ...item, folder: dest } : item)));
+    setSelected([]);
+    setMovingFolder(false);
+    setFolderDraft("");
+    setSelectMode(false);
+  };
 
   const sidebar = (
-    <aside className="chatlist">
+    <aside className={`chatlist ${selectMode ? "selecting" : ""}`}>
       <div className="chatlist-top">
         <button className="btn primary grow" onClick={create} disabled={busy} title="Ctrl+N">+ {t("New chat")}</button>
       </div>
@@ -215,9 +243,72 @@ export function ChatWorkspace(props: {
         onKeyDown={(e) => e.key === "Escape" && setQuery("")}
       />
       <div className="chatlist-items">
-        <select className="chat-folder" aria-label={t("Folder")} value={folder} onChange={e => setFolder(e.target.value)}><option value="*">{t("All folders")}</option><option value="">{t("No folder")}</option>{[...new Set(list.map(m => m.folder).filter(Boolean))].sort().map(name => <option key={name} value={name}>{name}</option>)}</select>
-        <div className="row wrap"><label><input type="checkbox" checked={archived} onChange={e => setArchived(e.target.checked)} />{t("Archive")}</label><button className="btn ghost" disabled={busy} onClick={() => setSelected(selected.length ? [] : shown.map(m => m.id))}>{selected.length ? t("Clear selection") : t("Select all")}</button></div>
-        {selected.length > 0 && <div className="row wrap"><button className="btn ghost" disabled={busy} onClick={moveSelected}>{t("Move to folder")}</button><button className="btn ghost" disabled={busy} onClick={() => { update(items => items.map(item => selected.includes(item.id) ? { ...item, archived: !archived } : item)); setSelected([]); }}>{archived ? t("Unarchive") : t("Archive")}</button></div>}
+        <select className="chat-folder" aria-label={t("Folder")} value={folder} onChange={e => setFolder(e.target.value)}>
+          <option value="*">{t("All folders")}</option>
+          <option value="">{t("No folder")}</option>
+          {[...new Set(list.map(m => m.folder).filter(Boolean))].sort().map(name => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </select>
+        <div className="row between wrap small" style={{ padding: "2px 2px 4px" }}>
+          <label className="row" style={{ gap: 5, cursor: "pointer" }}>
+            <input type="checkbox" checked={archived} onChange={e => setArchived(e.target.checked)} />
+            <span>{t("Archive")}</span>
+          </label>
+          <button
+            className="btn ghost sm"
+            disabled={busy}
+            onClick={() => {
+              if (selectMode) {
+                setSelectMode(false);
+                setSelected([]);
+                setMovingFolder(false);
+              } else {
+                setSelectMode(true);
+              }
+            }}
+          >
+            {selectMode ? t("Done") : t("Select chats")}
+          </button>
+        </div>
+        {selectMode && (
+          <div className="row wrap" style={{ gap: 4, paddingBottom: 4 }}>
+            <button className="btn ghost sm" disabled={busy} onClick={() => setSelected(selected.length === shown.length ? [] : shown.map(m => m.id))}>
+              {selected.length ? t("Clear selection") : t("Select all")}
+            </button>
+            {selected.length > 0 && (
+              <>
+                <button className="btn ghost sm" disabled={busy} onClick={() => setMovingFolder(v => !v)}>{t("Move to folder")}</button>
+                <button
+                  className="btn ghost sm"
+                  disabled={busy}
+                  onClick={() => {
+                    update(items => items.map(item => (selected.includes(item.id) ? { ...item, archived: !archived } : item)));
+                    setSelected([]);
+                    setSelectMode(false);
+                  }}
+                >
+                  {archived ? t("Unarchive") : t("Archive")}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {movingFolder && selected.length > 0 && (
+          <div className="inline-form">
+            <input
+              autoFocus
+              placeholder={t("Folder name…")}
+              value={folderDraft}
+              onChange={e => setFolderDraft(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter") applyMoveSelected();
+                if (e.key === "Escape") setMovingFolder(false);
+              }}
+            />
+            <button className="btn primary sm" onClick={applyMoveSelected}>{t("Apply")}</button>
+          </div>
+        )}
         {shown.map((m) => {
           const snippet = hits.find((h) => h.id === m.id)?.snippet;
           const on = m.id === openId;
@@ -225,10 +316,26 @@ export function ChatWorkspace(props: {
             <div
               key={m.id}
               className={`chatitem ${on ? "on" : ""} ${busy && !on ? "locked" : ""}`}
-              onClick={() => { if (!busy) { const hit = hits.find(h => h.id === m.id); if (hit) localStorage.setItem(`q.jump.${m.id}`, hit.turnId); setOpenId(m.id); window.dispatchEvent(new Event("q.jump")); } }}
+              onClick={() => {
+                if (!busy) {
+                  const hit = hits.find(h => h.id === m.id);
+                  if (hit) localStorage.setItem(`q.jump.${m.id}`, hit.turnId);
+                  setOpenId(m.id);
+                  window.dispatchEvent(new Event("q.jump"));
+                }
+              }}
               title={busy && !on ? t("Wait for the answer or stop it to switch chats") : undefined}
             >
-              <input type="checkbox" aria-label={`${t("Select")} ${m.title || t("New chat")}`} checked={selected.includes(m.id)} disabled={busy} onClick={e => e.stopPropagation()} onChange={e => setSelected(previous => e.target.checked ? [...previous, m.id] : previous.filter(id => id !== m.id))} />
+              {selectMode && (
+                <input
+                  type="checkbox"
+                  aria-label={`${t("Select")} ${m.title || t("New chat")}`}
+                  checked={selected.includes(m.id)}
+                  disabled={busy}
+                  onClick={e => e.stopPropagation()}
+                  onChange={e => setSelected(previous => (e.target.checked ? [...previous, m.id] : previous.filter(id => id !== m.id)))}
+                />
+              )}
               {renaming === m.id ? (
                 <input
                   autoFocus
@@ -247,7 +354,7 @@ export function ChatWorkspace(props: {
               ) : (
                 <div className="grow chatitem-text">
                   <span className="chatitem-title">
-                    {m.pinned ? "📌 " : ""}
+                    {m.pinned ? "★ " : ""}
                     {m.title || t("New chat")}
                   </span>
                   {snippet && <small className="muted">{snippet}</small>}
@@ -258,11 +365,11 @@ export function ChatWorkspace(props: {
                   {m.pinned ? "★" : "☆"}
                 </button>
                 <button title={t("Rename")} aria-label={t("Rename")} onClick={() => setRenaming(m.id)}>✎</button>
-                <button title={t("AI title")} disabled={busy || !!titleBusy || props.engine.status !== "online"} onClick={async () => {
+                <button title={t("AI title")} aria-label={t("AI title")} disabled={busy || !!titleBusy || props.engine.status !== "online"} onClick={async () => {
                   setTitleBusy(m.id); try { const chat = await loadChat(m.id); const text = chat.turns.slice(0, 6).map(turn => `${turn.role}: ${turn.text}`).join("\n").slice(0, 12000);
-                    const result = await streamChat([{ role: "user", content: `Write a short title for this conversation, in its language. Output only the title.\n\n${text}` }], { maxTokens: 50, temperature: 0, preempt: false }, {}, AbortSignal.timeout(120000));
+                    const result = await streamChat([{ role: "user", content: `Write a short title for this conversation, in its language. Output only the title.\n\n${text}` }], { maxTokens: 60, temperature: 0, preempt: false, enableThinking: false }, {}, AbortSignal.timeout(120000));
                     const title = result.answer.replace(/^['\"]|['\"]$/g, "").trim().split("\n")[0].slice(0, 120); if (title) patch(m.id, { title });
-                  } catch (error) { window.alert(String(error)); } finally { setTitleBusy(""); }
+                  } catch (error) { toast(String(error), "err"); } finally { setTitleBusy(""); }
                 }}>✦</button>
                 <button title={t("Delete")} aria-label={t("Delete")} disabled={busy && m.id === openId} onClick={() => remove(m.id)}>✕</button>
               </span>
@@ -300,6 +407,7 @@ export function ChatWorkspace(props: {
         globalInstructions={props.cfg.instructions || ""}
         onTurns={onTurns}
         onOpenInstructions={() => setShowInstr(true)}
+        onOpenServer={props.onOpenServer}
         sidebar={listOpen ? sidebar : null}
       />
       {showInstr && (

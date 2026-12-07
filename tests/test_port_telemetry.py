@@ -90,3 +90,33 @@ def test_text_runtime_rejects_images_before_loading_or_generating(tmp_path):
         assert 'vision provider' in payload['error']['message']
         connection.close()
     finally:server.stop()
+
+
+def test_beacon_persists_client_id_and_resets_after_calibration(tmp_path, monkeypatch):
+    from quintessentia_cli import live_hud_beacon as module
+    monkeypatch.delenv('QUINTESSENTIA_HUD_TELEMETRY', raising=False)
+    monkeypatch.setattr(module.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(module, '_detect_is_wsl', lambda: False)
+    beacon = LiveTelemetryBeacon(enabled=False)
+    beacon.enabled = True
+    beacon.bind_server(8787, ready=False)
+    fake_eng = SimpleNamespace(model_id='Qwythos-9B', profile={}, plan=None, vram_mode='normal')
+    with beacon.calibration_scope(fake_eng):
+        beacon.begin_turn(483, 0)
+        mid = beacon.snapshot()
+        assert mid['warmup'] is True and mid['phase'] == 'PREFILL'
+    post_cal = json.loads((tmp_path / '.quintessentia/live_telemetry_8787.json').read_text())
+    assert post_cal['phase'] == 'READY' and post_cal['active'] is False and post_cal['turn'] == 0
+
+    beacon.bind_server(8787, ready=True)
+    beacon.set_request_context('chatcmpl-123', 'desktop-uuid-1', warmup=False)
+    beacon.begin_turn(44, 0)
+    beacon._flush_once()
+    on_disk = json.loads((tmp_path / '.quintessentia/live_telemetry_8787.json').read_text())
+    assert on_disk['request_id'] == 'chatcmpl-123'
+    assert on_disk['client_id'] == 'desktop-uuid-1'
+    assert on_disk['warmup'] is False
+    beacon.cancel_turn()
+    after_err = json.loads((tmp_path / '.quintessentia/live_telemetry_8787.json').read_text())
+    assert after_err['client_id'] == 'desktop-uuid-1'
+    assert after_err['active'] is False and after_err['phase'] == 'READY'

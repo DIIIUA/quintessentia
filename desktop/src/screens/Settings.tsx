@@ -15,6 +15,7 @@ import {
   previewCommand,
 } from "../config";
 import { useT } from "../i18n";
+import { IconCheck, IconCopy } from "../icons";
 
 const PRESET_LABEL: Record<string, [string, string]> = {
   auto: ["Auto", "smart fit to VRAM"],
@@ -27,11 +28,12 @@ const PRESET_LABEL: Record<string, [string, string]> = {
 };
 
 // Changing these does not turn the preset into "custom", the same as in the TUI.
-const NON_PRESET_KEYS: (keyof EngineConfig)[] = ["language", "port", "host", "require_auth", "api_key", "model", "session_id", "hud", "ui_scale", "theme"];
+const NON_PRESET_KEYS: (keyof EngineConfig)[] = ["language", "port", "host", "require_auth", "api_key", "model", "session_id", "hud", "ui_scale", "theme", "thinking"];
 
 export function Settings({ cfg, onChange }: { cfg: EngineConfig; onChange: (c: EngineConfig) => void }) {
   const t = useT();
   const [query, setQuery] = useState("");
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const set = <K extends keyof EngineConfig>(k: K, v: EngineConfig[K]) =>
     onChange({ ...cfg, [k]: v, preset: NON_PRESET_KEYS.includes(k) ? cfg.preset : "custom" });
   const q1 = ["auto", "q1_cubes", "q1"].includes(cfg.weight_format);
@@ -46,7 +48,13 @@ export function Settings({ cfg, onChange }: { cfg: EngineConfig; onChange: (c: E
           <p className="muted">{t("Same parameters as the TUI. They apply the next time the engine starts.")}</p>
         </div>
         <div className="row gap wrap">
-          <input className="settings-search" placeholder={t("Search settings…")} value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input
+            className="settings-search"
+            placeholder={t("Search settings…")}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+          />
           <div className="seg" title={t("Interface size")}>
             {[0.9, 1, 1.1, 1.25].map((s) => (
               <button key={s} className={(cfg.ui_scale || 1) === s ? "on" : ""} onClick={() => set("ui_scale", s)}>
@@ -131,7 +139,7 @@ export function Settings({ cfg, onChange }: { cfg: EngineConfig; onChange: (c: E
           <Row label={t("VRAM mode")}>
             <Seg value={cfg.vram_mode} options={VRAM_CHOICES} onPick={(v) => set("vram_mode", v)} />
           </Row>
-          <Row label={t("RAM pool")} hint={t("auto: up to 75% of physical RAM")}>
+          <Row label={t("RAM pool")} hint={t("auto: WSL memory or host RAM (commit-safe)")}>
             <Seg value={cfg.ram_pool} options={RAM_POOL_CHOICES} onPick={(v) => set("ram_pool", v)} />
           </Row>
           <Row label={t("Expert relay (ABC)")} disabled={!q1}>
@@ -146,14 +154,27 @@ export function Settings({ cfg, onChange }: { cfg: EngineConfig; onChange: (c: E
           <Row label={t("Disk token ledger")} hint={t("retokenization + archive")}>
             <Toggle on={cfg.token_ledger} onChange={(v) => set("token_ledger", v)} />
           </Row>
-          <Row label={t("<think> mode")}>
+          <Row label={t("<think> mode")} hint={t("Applies immediately to new messages")}>
             <Toggle on={cfg.thinking} onChange={(v) => set("thinking", v)} />
           </Row>
         </section>
       </div>
 
       <section className="card">
-        <h2>{t("Launch command")}</h2>
+        <div className="row between wrap">
+          <h2>{t("Launch command")}</h2>
+          <button
+            className="btn ghost sm"
+            onClick={() => {
+              void navigator.clipboard.writeText(previewCommand(cfg, "serve")).then(() => {
+                setCopiedCmd(true);
+                window.setTimeout(() => setCopiedCmd(false), 1500);
+              }).catch(() => {});
+            }}
+          >
+            {copiedCmd ? <><IconCheck small /> {t("Copied")}</> : <><IconCopy small /> {t("Copy command")}</>}
+          </button>
+        </div>
         <p className="muted small">{t("Exactly what the app will run (same as build_argv in the TUI).")}</p>
         <pre className="cmd">{previewCommand(cfg, "serve")}</pre>
       </section>

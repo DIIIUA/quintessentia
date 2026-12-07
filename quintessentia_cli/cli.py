@@ -470,8 +470,9 @@ def _validate_explicit_engine_args(args: argparse.Namespace) -> None:
         raise ValueError("Conflicting options: --speculation native cannot be combined with --no-mtp")
 
 
-def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
+def _engine_from_args(args: argparse.Namespace, *, doctor_preflight: dict | None = None) -> QuintessentiaUnifiedEngine:
     _validate_explicit_engine_args(args)
+    from quintessentia_cli.host_memory_pool import advisory_preflight_context
     from quintessentia_cli.unified_runtime import QuintessentiaUnifiedEngine
     if getattr(args, "hud", False):
         launch_desktop_hud(quiet=True, bind_to_console=True)
@@ -499,7 +500,16 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
     )
     resolved_dir: Path | None = None
     if needs_local_probe:
-        resolved_dir = resolve_model_dir(model, root, allow_download=False)
+        preflight_dir = (doctor_preflight or {}).get("model_dir")
+        if preflight_dir and Path(preflight_dir).exists():
+            resolved_dir = Path(preflight_dir)
+        else:
+            resolved_dir = resolve_model_dir(model, root, allow_download=False)
+
+    preflight_probe = (doctor_preflight or {}).get("startup_memory_probe") or {}
+    preflight_free_vram = int(preflight_probe.get("free_bytes") or 0) or None
+    preflight_profile = (doctor_preflight or {}).get("runtime_profile")
+    preflight_cuda = (doctor_preflight or {}).get("cuda_available") if isinstance(doctor_preflight, dict) else None
 
     v4_plan = resolve_auto_v4_plan(
         model_dir=resolved_dir,
@@ -507,6 +517,9 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
         feedback_mode=fb_arg,
         q1_planes=getattr(args, "q1_planes", None),
         device=dev_arg,
+        cuda_available=preflight_cuda if isinstance(preflight_cuda, bool) else None,
+        free_vram_bytes=preflight_free_vram,
+        profile=preflight_profile if isinstance(preflight_profile, dict) and preflight_profile else None,
     )
     eff_q1_planes = v4_plan["q1_planes"]
     eff_root_bits = int(v4_plan["cube_root_bits"])
@@ -549,59 +562,69 @@ def _engine_from_args(args: argparse.Namespace) -> QuintessentiaUnifiedEngine:
             flush=True,
         )
 
-    return QuintessentiaUnifiedEngine(
-        ram_pool=getattr(args, 'ram_pool', 'auto'),
-        model_dir=model,
-        quintessentia_root=args.quintessentia_root,
-        vram_mode=args.vram_mode,
-        enable_mtp=not args.no_mtp,
-        enable_vocab_pruner=args.fast_vocab,
-        max_drafts=args.max_drafts,
-        max_context_tokens=args.max_context,
-        prefill_chunk_tokens=args.prefill_chunk,
-        allow_download=explicit_repo,
-        weight_format=v4_plan["weight_format"],
-        prefill_wavefront=getattr(args, "prefill_wavefront", False),
-        progressive_start=getattr(args, "progressive_start", getattr(args, "cpu_first", True)),
-        device=getattr(args, "device", "auto"),
-        speculation=getattr(args, "speculation", "auto"),
-        mtp_head_path=getattr(args, "mtp_head", None),
-        mtp_head_budget_mib=getattr(args, "mtp_head_budget_mib", 512),
-        prune_regions=getattr(args, "region_pruning", True),
-        thought_anchor=getattr(args, "thought_anchor", False),
-        max_slot_mib=getattr(args, "max_slot_mib", None),
-        q1_planes=eff_q1_planes,
-        cube_root_bits=eff_root_bits,
-        cube_blueprint=getattr(args, "cube_blueprint", None),
-        q1_early_stop=getattr(args, "q1_early_stop", True),
-        puzzle_overlay=getattr(args, "puzzle_overlay", False),
-        puzzle_slice_ratio=getattr(args, "puzzle_slice_ratio", 0.35),
-        q1_expert_rest_tol=(
-            getattr(args, "rest_tol", None)
-            if v4_plan["weight_format"] == "q1_cubes"
-            else None
-        ),
-        q1_imprint_puzzle=bool(v4_plan["q1_imprint_puzzle"]),
-        q1_expert_relay=bool(getattr(args, 'expert_relay', False)),
-        q1_graphify_feedback=v4_plan["feedback_mode"],
-        auto_fit_q1_planes=eff_auto_fit,
-        min_q1_planes=min_q1_p,
-        max_q1_planes=max_q1_p,
-        lm_head_planes=getattr(args, "lm_head_planes", None),
-        q1_kl_target=kl_target,
-        enable_rssf_balance=(str(getattr(args, "rssf", "on") or "on").strip().lower() != "off"),
-        enable_token_ledger=bool(getattr(args, "token_ledger", True)),
-        session_id=str(getattr(args, "session_id", "default") or "default"),
-    )
+    with advisory_preflight_context(doctor_preflight):
+        engine = QuintessentiaUnifiedEngine(
+            ram_pool=getattr(args, 'ram_pool', 'auto'),
+            model_dir=model,
+            quintessentia_root=args.quintessentia_root,
+            vram_mode=args.vram_mode,
+            enable_mtp=not args.no_mtp,
+            enable_vocab_pruner=args.fast_vocab,
+            max_drafts=args.max_drafts,
+            max_context_tokens=args.max_context,
+            prefill_chunk_tokens=args.prefill_chunk,
+            allow_download=explicit_repo,
+            weight_format=v4_plan["weight_format"],
+            prefill_wavefront=getattr(args, "prefill_wavefront", False),
+            progressive_start=getattr(args, "progressive_start", getattr(args, "cpu_first", True)),
+            device=getattr(args, "device", "auto"),
+            speculation=getattr(args, "speculation", "auto"),
+            mtp_head_path=getattr(args, "mtp_head", None),
+            mtp_head_budget_mib=getattr(args, "mtp_head_budget_mib", 512),
+            prune_regions=getattr(args, "region_pruning", True),
+            thought_anchor=getattr(args, "thought_anchor", False),
+            max_slot_mib=getattr(args, "max_slot_mib", None),
+            q1_planes=eff_q1_planes,
+            cube_root_bits=eff_root_bits,
+            cube_blueprint=getattr(args, "cube_blueprint", None),
+            q1_early_stop=getattr(args, "q1_early_stop", True),
+            puzzle_overlay=getattr(args, "puzzle_overlay", False),
+            puzzle_slice_ratio=getattr(args, "puzzle_slice_ratio", 0.35),
+            q1_expert_rest_tol=(
+                getattr(args, "rest_tol", None)
+                if v4_plan["weight_format"] == "q1_cubes"
+                else None
+            ),
+            q1_imprint_puzzle=bool(v4_plan["q1_imprint_puzzle"]),
+            q1_expert_relay=bool(getattr(args, 'expert_relay', False)),
+            q1_graphify_feedback=v4_plan["feedback_mode"],
+            auto_fit_q1_planes=eff_auto_fit,
+            min_q1_planes=min_q1_p,
+            max_q1_planes=max_q1_p,
+            lm_head_planes=getattr(args, "lm_head_planes", None),
+            q1_kl_target=kl_target,
+            enable_rssf_balance=(str(getattr(args, "rssf", "on") or "on").strip().lower() != "off"),
+            enable_token_ledger=bool(getattr(args, "token_ledger", True)),
+            session_id=str(getattr(args, "session_id", "default") or "default"),
+        )
+    if doctor_preflight is not None:
+        engine.doctor_preflight = doctor_preflight
+    return engine
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def collect_doctor_report(args: argparse.Namespace, *, source: str = "doctor_cli") -> dict:
+    """Collect a lightweight, weight-free advisory preflight report.
+
+    Produces approximate starting data (GPU/VRAM plan, RAM/WSL budget, V4 plan,
+    MTP diagnosis, LAN interfaces) without loading weights or locking RAM.
+    """
+    import time
     import torch
 
     from quintessentia_cli.model_source import runtime_profile
     from quintessentia_cli.unified_runtime import plan_for_checkpoint
 
-    root = find_quintessentia_root(args.quintessentia_root)
+    root = find_quintessentia_root(getattr(args, "quintessentia_root", None))
     lan_ip, all_ips = detect_lan_ips()
     cuda_ok = torch.cuda.is_available()
     cpu_execution = getattr(args, "device", "auto") == "cpu" or not cuda_ok
@@ -615,7 +638,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         gpu_name = "NONE"
     rssf_on = str(getattr(args, "rssf", "on") or "on").strip().lower() != "off"
     q1_early_stop = bool(getattr(args, "q1_early_stop", True))
+    warnings: list[str] = []
     report: dict = {
+        "advisory": True,
+        "source": source,
+        "generated_at": round(time.time(), 3),
         "cuda_available": cuda_ok,
         "gpu_name": gpu_name,
         "execution_device": "cpu" if cpu_execution else "auto",
@@ -627,21 +654,31 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     }
     from .host_memory_pool import plan_pool, measure_pool_memory
     try:
-        report['ram_pool_plan'] = {**plan_pool(getattr(args, 'ram_pool', 'auto'), measure_pool_memory()),
-                                   'reservation_performed': False}
+        ram_plan = {**plan_pool(getattr(args, 'ram_pool', 'auto'), measure_pool_memory()),
+                    'reservation_performed': False}
+        report['ram_pool_plan'] = ram_plan
+        probe = ram_plan.get('memory_probe') or {}
+        commit_avail = probe.get('commit_available')
+        if commit_avail is not None and int(commit_avail) < 2 * 1024**3:
+            warnings.append(
+                f"Low Windows commit headroom before start ({int(commit_avail) / 2**30:.2f} GiB available)."
+            )
     except (OSError, ValueError, RuntimeError, MemoryError) as exc:
         report['ram_pool_plan'] = {'reservation_performed': False, 'error': str(exc)}
+        warnings.append(f"RAM pool estimate unavailable: {exc}")
     model_dir = None
     model_error = None
     try:
-        explicit_repo = bool(args.model) and not Path(args.model).exists()
+        model_arg = getattr(args, "model", None)
+        explicit_repo = bool(model_arg) and not Path(model_arg).exists()
         if getattr(args, "download_dir", None):
             from .model_hub import download_model
-            model_dir, _, _ = download_model(args.model, root, directory=args.download_dir)
+            model_dir, _, _ = download_model(model_arg, root, directory=args.download_dir)
         else:
-            model_dir = resolve_model_dir(args.model, root, allow_download=explicit_repo)
+            model_dir = resolve_model_dir(model_arg, root, allow_download=explicit_repo and source == "doctor_cli")
     except (ModelNotFoundError, UnsupportedModelError, OSError, ValueError) as exc:
         model_error = str(exc)
+        warnings.append(f"Model resolution note: {model_error}")
     report["model_dir"] = str(model_dir) if model_dir else None
     report["model_error"] = model_error
 
@@ -684,10 +721,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if cuda_ok and not cpu_execution and total_b > 0:
                 profile, plan, _has_mtp = plan_for_checkpoint(
                     model_dir,
-                    mode=args.vram_mode,
+                    mode=getattr(args, "vram_mode", "normal"),
                     total_bytes=total_b,
                     free_bytes=free_b,
                     enable_mtp=not getattr(args, "no_mtp", False),
+                    max_context_tokens=getattr(args, "max_context", None),
+                    prefill_chunk_tokens=getattr(args, "prefill_chunk", None),
                     weight_format=wf_doc,
                     prefill_wavefront=getattr(args, "prefill_wavefront", False),
                     **extra_plan,
@@ -697,6 +736,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 report["vram_plan"] = plan.as_dict()
         except (RuntimeError, ValueError) as exc:
             report["vram_plan_error"] = str(exc)
+            warnings.append(f"VRAM preflight estimate: {exc}")
             cpu_execution = True
             report["execution_device"] = "cpu"
         try:
@@ -722,74 +762,184 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         except Exception as _mtp_exc:
             report["mtp_diagnostics_error"] = str(_mtp_exc)
 
-    print("=" * 76)
-    print("  QUINTESSENTIA DOCTOR — ENVIRONMENT & LAN READINESS")
-    print("=" * 76)
-    print(f"  CUDA / GPU         : {'OK' if cuda_ok else 'MISSING'} — {gpu_name}")
-    print(f"  Execution          : {report['execution_device']}")
-    print(f"  Program folder     : {root}")
-    print(f"  Model              : {model_dir or 'NOT FOUND'} ({report.get('model_format', '-')})")
-    if model_error:
-        print(f"                       {model_error}")
-    profile = report.get("runtime_profile") or {}
-    v4_doc = report.get("auto_v4_plan")
-    if profile:
-        if profile.get("weight_format") == "q1_cubes":
-            q1_p = profile.get("q1_planes") or (v4_doc or {}).get("q1_planes") or 5
-            root_b = (v4_doc or {}).get("cube_root_bits") or (16 if int(q1_p) > 8 else 8)
-            halved_note = (
-                f", auto-halved from k={profile.get('q1_planes_requested')}"
-                if profile.get("q1_planes_auto_halved")
-                else ""
+    ram_plan = report.get("ram_pool_plan") or {}
+    vram_plan_dict = report.get("vram_plan") or {}
+    mem_probe = ram_plan.get("memory_probe") or {}
+    gpu_probe = report.get("startup_memory_probe") or {}
+    report["warnings"] = warnings
+    report["ok"] = bool(model_dir is not None and (cpu_execution or "vram_plan_error" not in report))
+    report["advisory_hints"] = {
+        "advisory": True,
+        "execution_device": report["execution_device"],
+        "weight_format": (report.get("runtime_profile") or {}).get("weight_format") or wf_doc,
+        "q1_planes": (report.get("runtime_profile") or {}).get("q1_planes") or (v4_doc or {}).get("q1_planes"),
+        "cube_root_bits": (v4_doc or {}).get("cube_root_bits"),
+        "feedback_mode": (v4_doc or {}).get("feedback_mode"),
+        "prefill_chunk_tokens": vram_plan_dict.get("prefill_chunk_tokens"),
+        "max_context_tokens": vram_plan_dict.get("max_context_tokens"),
+        "enable_mtp": vram_plan_dict.get("enable_mtp"),
+        "ram_pool_requested_bytes": ram_plan.get("requested_bytes"),
+        "ram_pool_ceiling_bytes": ram_plan.get("operator_ceiling_bytes"),
+        "ram_pool_budget_authority": ram_plan.get("budget_authority"),
+        "commit_available_bytes": mem_probe.get("commit_available"),
+        "free_vram_bytes": gpu_probe.get("free_bytes"),
+        "total_vram_bytes": gpu_probe.get("total_bytes"),
+    }
+    return report
+
+
+def _save_doctor_snapshot(root: Path | None, report: dict) -> Path | None:
+    if root is None:
+        return None
+    try:
+        log_dir = Path(root) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        target = log_dir / "doctor-last.json"
+        tmp = log_dir / "doctor-last.json.tmp"
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        tmp.replace(target)
+        return target
+    except OSError:
+        return None
+
+
+def run_server_doctor_preflight(args: argparse.Namespace, *, root: Path | None = None) -> dict:
+    """Run doctor right before `serve` starts as non-blocking, approximate starting data."""
+    import time
+    try:
+        report = collect_doctor_report(args, source="serve_preflight")
+    except Exception as exc:
+        report = {
+            "advisory": True,
+            "ok": False,
+            "source": "serve_preflight",
+            "generated_at": round(time.time(), 3),
+            "error": str(exc),
+            "warnings": [f"Doctor preflight skipped: {exc}"],
+            "advisory_hints": {"advisory": True},
+        }
+        print(f"[Doctor preflight (advisory)] skipped (non-fatal): {exc}", flush=True)
+        return report
+
+    saved = _save_doctor_snapshot(root, report)
+    if saved is not None:
+        report["snapshot_file"] = str(saved)
+    vp = report.get("vram_plan") or {}
+    rp = report.get("ram_pool_plan") or {}
+    parts = [
+        f"device={report.get('execution_device', '?')}",
+        f"gpu={report.get('gpu_name', 'NONE')}",
+    ]
+    if vp:
+        layout = (
+            "all resident"
+            if vp.get("full_residency")
+            else f"{vp.get('resident_layers', 0)}/{vp.get('layers_total', 0)} resident"
+        )
+        parts.append(f"vram_est={layout} (free {vp.get('free_mib', 0):.0f} MiB)")
+    if rp.get("requested_bytes"):
+        parts.append(
+            f"ram_est={int(rp['requested_bytes']) / 2**30:.2f} GiB "
+            f"(ceiling {int(rp.get('operator_ceiling_bytes') or 0) / 2**30:.2f} GiB, {rp.get('budget_authority', '?')})"
+        )
+    print(f"[Doctor preflight (advisory)] {' | '.join(parts)}", flush=True)
+    for w in report.get("warnings") or []:
+        print(f"[Doctor preflight (advisory)] note: {w}", flush=True)
+    return report
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = collect_doctor_report(args, source="doctor_cli")
+    root = Path(report["quintessentia_root"])
+    _save_doctor_snapshot(root, report)
+    model_dir = report.get("model_dir")
+    model_error = report.get("model_error")
+    cuda_ok = bool(report.get("cuda_available"))
+    gpu_name = report.get("gpu_name", "NONE")
+    lan_ip = report.get("primary_lan_ip", "127.0.0.1")
+    all_ips = report.get("all_lan_ips") or [lan_ip]
+    cpu_execution = report.get("execution_device") == "cpu"
+    vram_plan_dict = report.get("vram_plan")
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    else:
+        print("=" * 76)
+        print("  QUINTESSENTIA DOCTOR — ENVIRONMENT & LAN READINESS")
+        print("=" * 76)
+        print(f"  CUDA / GPU         : {'OK' if cuda_ok else 'MISSING'} — {gpu_name}")
+        print(f"  Execution          : {report['execution_device']}")
+        print(f"  Program folder     : {root}")
+        print(f"  Model              : {model_dir or 'NOT FOUND'} ({report.get('model_format', '-')})")
+        if model_error:
+            print(f"                       {model_error}")
+        profile = report.get("runtime_profile") or {}
+        v4_doc = report.get("auto_v4_plan")
+        if profile:
+            if profile.get("weight_format") == "q1_cubes":
+                q1_p = profile.get("q1_planes") or (v4_doc or {}).get("q1_planes") or 5
+                root_b = (v4_doc or {}).get("cube_root_bits") or (16 if int(q1_p) > 8 else 8)
+                halved_note = (
+                    f", auto-halved from k={profile.get('q1_planes_requested')}"
+                    if profile.get("q1_planes_auto_halved")
+                    else ""
+                )
+                print(f"  Backend            : {profile.get('backend')} / q1_cubes (k={q1_p}{halved_note}, root_bits={root_b})")
+            else:
+                why = "; ".join(profile.get("why_not_fast") or [])
+                fast_line = "on" if profile.get("fast_qwen") else f"off ({why})" if why else "off"
+                print(f"  Backend            : {profile.get('backend')} / {profile.get('weight_format')} / fast {fast_line}")
+        if v4_doc and v4_doc.get("auto_v4_selected"):
+            print(
+                f"  V4 Q1 Cubes        : ON ({v4_doc['feedback_mode']}, "
+                f"q1_planes={v4_doc['q1_planes']}, root_bits={v4_doc['cube_root_bits']}, "
+                f"reason={v4_doc['reason']})"
             )
-            print(f"  Backend            : {profile.get('backend')} / q1_cubes (k={q1_p}{halved_note}, root_bits={root_b})")
-        else:
-            why = "; ".join(profile.get("why_not_fast") or [])
-            fast_line = "on" if profile.get("fast_qwen") else f"off ({why})" if why else "off"
-            print(f"  Backend            : {profile.get('backend')} / {profile.get('weight_format')} / fast {fast_line}")
-    if v4_doc and v4_doc.get("auto_v4_selected"):
-        print(
-            f"  V4 Q1 Cubes        : ON ({v4_doc['feedback_mode']}, "
-            f"q1_planes={v4_doc['q1_planes']}, root_bits={v4_doc['cube_root_bits']}, "
-            f"reason={v4_doc['reason']})"
+        if "mtp_diagnostics_line" in report:
+            print(f"  MTP diagnosis      : {report['mtp_diagnostics_line']}")
+        elif "mtp_weights_present" in report:
+            mtp_on = bool(profile.get("mtp_enabled"))
+            present = "present" if report["mtp_weights_present"] else "absent"
+            print(f"  MTP head           : weights {present}, {'on' if mtp_on else 'off'}")
+        if profile.get("num_experts"):
+            print(
+                f"  Experts            : {profile.get('num_experts')} total, "
+                f"{profile.get('num_experts_per_tok')} per token, "
+                f"{profile.get('num_hidden_layers')} layers, hidden {profile.get('hidden_size')}"
+            )
+        if vram_plan_dict is not None:
+            if vram_plan_dict.get("full_residency"):
+                layout = "all layers resident"
+            elif profile.get("weight_format") == "q1_cubes" and v4_doc and v4_doc.get("auto_v4_selected"):
+                layout = f"{vram_plan_dict.get('resident_layers')}/{vram_plan_dict.get('layers_total')} resident + V4 streamed tail"
+            else:
+                layout = f"{vram_plan_dict.get('resident_layers')}/{vram_plan_dict.get('layers_total')} resident + {vram_plan_dict.get('ring_slots')}-slot ring"
+            print(
+                f"  VRAM plan ({vram_plan_dict.get('mode', 'normal'):6s}): total {vram_plan_dict.get('total_mib', 0) / 1024:.2f} GiB, free {vram_plan_dict.get('free_mib', 0) / 1024:.2f} GiB, "
+                f"reserve {vram_plan_dict.get('reserve_mib', 0) / 1024:.2f} GiB -> {layout}, MTP {'on' if (vram_plan_dict.get('enable_mtp') or profile.get('mtp_enabled')) else 'off'}"
+            )
+        elif "vram_plan_error" in report:
+            print(f"  VRAM plan          : {report['vram_plan_error']}")
+        rp = report.get("ram_pool_plan") or {}
+        if rp.get("requested_bytes"):
+            print(
+                f"  RAM pool est.      : {int(rp['requested_bytes']) / 2**30:.2f} GiB "
+                f"(ceiling {int(rp.get('operator_ceiling_bytes') or 0) / 2**30:.2f} GiB, {rp.get('budget_authority', '?')}, advisory)"
+            )
+        elif rp.get("error"):
+            print(f"  RAM pool est.      : {rp['error']}")
+        rssf_label = (
+            "ON (8-pair force balance + EC Volterra + FDS + Collapse)"
+            if report.get("rssf_balance_enabled", True)
+            else "OFF (--rssf off)"
         )
-    if "mtp_diagnostics_line" in report:
-        print(f"  MTP diagnosis      : {report['mtp_diagnostics_line']}")
-    elif "mtp_weights_present" in report:
-        mtp_on = bool(profile.get("mtp_enabled"))
-        present = "present" if report["mtp_weights_present"] else "absent"
-        print(f"  MTP head           : weights {present}, {'on' if mtp_on else 'off'}")
-    if profile.get("num_experts"):
-        print(
-            f"  Experts            : {profile.get('num_experts')} total, "
-            f"{profile.get('num_experts_per_tok')} per token, "
-            f"{profile.get('num_hidden_layers')} layers, hidden {profile.get('hidden_size')}"
-        )
-    if plan is not None:
-        if plan.full_residency:
-            layout = "all layers resident"
-        elif profile.get("weight_format") == "q1_cubes" and v4_doc and v4_doc.get("auto_v4_selected"):
-            layout = f"{plan.resident_layers}/{plan.layers_total} resident + V4 streamed tail"
-        else:
-            layout = f"{plan.resident_layers}/{plan.layers_total} resident + {plan.ring_slots}-slot ring"
-        print(
-            f"  VRAM plan ({plan.mode:6s}): total {plan.total_bytes / 2**30:.2f} GiB, free {plan.free_bytes / 2**30:.2f} GiB, "
-            f"reserve {plan.reserve_bytes / 2**30:.2f} GiB -> {layout}, MTP {'on' if (plan.enable_mtp or profile.get('mtp_enabled')) else 'off'}"
-        )
-    elif "vram_plan_error" in report:
-        print(f"  VRAM plan          : {report['vram_plan_error']}")
-    rssf_label = (
-        "ON (8-pair force balance + EC Volterra + FDS + Collapse)"
-        if report.get("rssf_balance_enabled", True)
-        else "OFF (--rssf off)"
-    )
-    print(f"  RSSF Balance       : {rssf_label}")
-    hud_ps1 = Path(__file__).resolve().parent / "hud" / "quintessentia_hud.ps1"
-    print(f"  Desktop HUD        : {'ready' if hud_ps1.is_file() else 'missing'} (`quint hud` / `--hud`)")
-    print(f"  Detected LAN IPv4  : {lan_ip} (all: {', '.join(all_ips)})")
-    print("=" * 76)
+        print(f"  RSSF Balance       : {rssf_label}")
+        hud_ps1 = Path(__file__).resolve().parent / "hud" / "quintessentia_hud.ps1"
+        print(f"  Desktop HUD        : {'ready' if hud_ps1.is_file() else 'missing'} (`quint hud` / `--hud`)")
+        print(f"  Detected LAN IPv4  : {lan_ip} (all: {', '.join(all_ips)})")
+        print("=" * 76)
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        Path(args.json_out).write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     if model_dir is None:
         return EXIT_MODEL
     return EXIT_OK if cpu_execution or "vram_plan_error" not in report else EXIT_RUNTIME
@@ -1293,13 +1443,17 @@ def _server_telemetry_port(port: int):
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    api_key = args.api_key
+    api_key = args.api_key or os.environ.get("QUINTESSENTIA_API_KEY", "").strip() or None
     if not api_key:
         api_key = f"quintessentia-{secrets.token_hex(8)}" if args.require_auth else "quintessentia-local"
     root = find_quintessentia_root(args.quintessentia_root)
     log_file = None if args.no_log_file else (args.log_file or str(root / DEFAULT_LOG_FILE))
 
-    with _server_telemetry_port(args.port), _engine_from_args(args) as eng:
+    preflight: dict | None = None
+    if not getattr(args, "no_doctor_preflight", False):
+        preflight = run_server_doctor_preflight(args, root=root)
+
+    with _server_telemetry_port(args.port), _engine_from_args(args, doctor_preflight=preflight) as eng:
         import os as _os
         if _os.environ.get("QUINTESSENTIA_SKIP_CALIBRATION", "").strip().lower() not in ("1", "true", "yes"):
             if hasattr(eng, "calibrate_hardware_limits"):
@@ -1316,6 +1470,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             max_request_bytes=args.max_request_bytes,
             log_file=log_file,
             preempt=not args.no_preempt,
+            doctor_preflight=preflight,
         )
         srv.serve_forever()
     return EXIT_OK
@@ -2044,6 +2199,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_doc.add_argument("--q1-planes", type=int, choices=tuple(range(1, 17)), default=None)
     p_doc.add_argument("--q1-early-stop", action=argparse.BooleanOptionalAction, default=True)
     p_doc.add_argument("--max-slot-mib", type=float, default=None)
+    p_doc.add_argument("--json", action="store_true", help=tr("Print doctor report as JSON", "Вывести отчёт доктора в JSON", lang=L))
     p_doc.add_argument("--json-out", type=str, default=None)
     p_doc.set_defaults(func=cmd_doctor)
 
@@ -2121,6 +2277,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--no-preempt", action="store_true",
         help=tr("Queue concurrent requests instead of cancelling the running generation", "Ставить параллельные запросы в очередь вместо отмены текущей генерации", lang=L),
+    )
+    p_srv.add_argument(
+        "--no-doctor-preflight", action="store_true",
+        help=tr("Skip the automatic advisory doctor check before server start", "Пропустить автоматическую предпусковую ориентировочную проверку doctor перед стартом сервера", lang=L),
     )
     p_srv.set_defaults(func=cmd_serve)
 

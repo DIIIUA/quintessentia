@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRun, pendingCalls, runAgentTurn, runContext } from "../src/agent";
-import { DEFAULT_OPTIONS } from "../src/options";
-import { streamChat } from "../src/api";
+import { DEFAULT_OPTIONS, loadOptions, saveOptions } from "../src/options";
+import { streamChat, switchQ1 } from "../src/api";
+import { DEFAULT_CONFIG, PRESETS, applyPreset, buildArgv, previewCommand } from "../src/config";
+import { SUMMARY_USER, deleteChatFile, loadChat, newMeta, restoreChatFile, saveChat, searchChats } from "../src/chats";
 import { prepareWorkflow } from "../src/media";
 import { contrast, validatePalette } from "../src/themes";
 import { safeUrl } from "../src/transport";
@@ -131,4 +133,133 @@ test("Always-allow is restricted to one folder/tool and an interrupted dialog gr
     const controller = new AbortController(); const otherFolder = askApproval("read_file", { path: "a" }, "/two", controller.signal, show); assert.equal(shown, 2); controller.abort(); await assert.rejects(otherFolder, { name: "AbortError" }); assert.equal(pending, null);
     const otherTool = askApproval("run_shell", { command: "echo test" }, "/one", new AbortController().signal, show); assert.equal(shown, 3); pending.decide("deny"); assert.equal(await otherTool, "deny");
   } finally { if (storageDescriptor) Object.defineProperty(globalThis, "localStorage", storageDescriptor); else delete (globalThis as any).localStorage; if (previousWindow === undefined) delete (globalThis as any).window; else (globalThis as any).window = previousWindow; }
+});
+
+test("streamChat forwards enable_thinking, omits auto max_tokens=0, and captures finishReason=length", async () => {
+  const saved = globalThis.fetch;
+  const bodies: any[] = [];
+  globalThis.fetch = async (_url: any, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body || "{}")));
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"Title"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+    );
+  };
+  try {
+    const res = await streamChat(
+      [{ role: "user", content: "Name chat" }],
+      { maxTokens: 0, enableThinking: false, preempt: false },
+      {},
+      new AbortController().signal,
+    );
+    assert.equal(res.answer, "Title");
+    assert.equal(res.finishReason, "length");
+    assert.equal(bodies[0].enable_thinking, false);
+    assert.equal(bodies[0].preempt, false);
+    assert.equal("max_tokens" in bodies[0], false);
+
+    await streamChat(
+      [{ role: "user", content: "Think" }],
+      { maxTokens: 512, enableThinking: true },
+      {},
+      new AbortController().signal,
+    );
+    assert.equal(bodies[1].enable_thinking, true);
+    assert.equal(bodies[1].max_tokens, 512);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test("switchQ1 posts live K depth and Auto-KL calibration payloads to /api/q1", async () => {
+  const saved = globalThis.fetch;
+  const calls: { url: string; body: any }[] = [];
+  globalThis.fetch = async (url: any, init?: RequestInit) => {
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body || "{}")) });
+    return new Response(JSON.stringify({ ok: true, q1_planes: 4, chosen_k: 5 }));
+  };
+  try {
+    const manual = await switchQ1({ q1Planes: 4, lmHeadPlanes: 6 });
+    assert.equal(manual.q1_planes, 4);
+    assert.match(calls[0].url, /\/api\/q1$/);
+    assert.deepEqual(calls[0].body, { q1_planes: 4, lm_head_planes: 6 });
+
+    const kl = await switchQ1({ calibrateKlTarget: 0.02, minQ1Planes: 3 });
+    assert.equal(kl.chosen_k, 5);
+    assert.deepEqual(calls[1].body, { calibrate_kl_target: 0.02, min_q1_planes: 3 });
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test("buildArgv covers all presets for serve/doctor and previewCommand masks --api-key", () => {
+  for (const preset of PRESETS) {
+    const cfg = applyPreset({ ...DEFAULT_CONFIG, model: "Qwythos-9B", require_auth: true, api_key: "super-secret-key" }, preset);
+    const serveArgv = buildArgv(cfg, "serve");
+    assert.equal(serveArgv[0], "serve");
+    assert.ok(serveArgv.includes("--speculation"));
+    assert.ok(serveArgv.includes("--rssf"));
+    assert.ok(!serveArgv.includes("--no-think"), "serve uses per-request enable_thinking instead of --no-think");
+
+    const doctorArgv = buildArgv(cfg, "doctor");
+    assert.equal(doctorArgv[0], "doctor");
+    assert.ok(doctorArgv.includes("--speculation"));
+    assert.ok(doctorArgv.includes("--rssf"));
+
+    const preview = previewCommand(cfg, "serve");
+    assert.ok(!preview.includes("super-secret-key"));
+    assert.ok(preview.includes("--api-key <api-key>"));
+  }
+});
+
+test("Chat store reversible delete/search and options QuotaExceededError fallback", async () => {
+  const previousWindow = (globalThis as any).window;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const values = new Map<string, string>();
+  let quotaFail = false;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => values.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (quotaFail) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+        values.set(k, v);
+      },
+      removeItem: (k: string) => values.delete(k),
+    },
+  });
+  (globalThis as any).window = { dispatchEvent: () => {} };
+  try {
+    const meta = newMeta("Test Chat");
+    await saveChat({
+      id: meta.id,
+      draft: "unsent draft",
+      turns: [
+        { id: "t1", role: "user", text: "Explain Volterra balance" },
+        { id: "t2", role: "assistant", text: "Volterra keeps memory bounded", variants: [{ text: "Volterra keeps memory bounded", thinking: "" }], cur: 0 },
+      ],
+    });
+    const hits = await searchChats([meta], "Volterra keeps");
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].turnId, "t2");
+
+    await deleteChatFile(meta.id);
+    assert.equal((await loadChat(meta.id)).turns.length, 0);
+    await restoreChatFile(meta.id);
+    const restored = await loadChat(meta.id);
+    assert.equal(restored.turns.length, 2);
+    assert.equal(restored.draft, "unsent draft");
+    assert.match(SUMMARY_USER("compact list"), /^\[Context Summary\]\ncompact list$/);
+
+    // Simulate >5 MiB skill/workflow exceeding WebView localStorage quota.
+    quotaFail = true;
+    const big = { ...DEFAULT_OPTIONS, goal: "large-workflow" };
+    assert.doesNotThrow(() => saveOptions(big));
+    assert.equal(values.has("q.options.v1"), false);
+    assert.equal(loadOptions().goal, "large-workflow");
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete (globalThis as any).localStorage;
+    if (previousWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = previousWindow;
+  }
 });

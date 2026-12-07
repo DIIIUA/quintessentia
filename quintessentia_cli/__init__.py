@@ -1,4 +1,4 @@
 """Quintessentia command-line interface, runtime and LAN server."""
 
 PROJECT_NAME = "Quintessentia"
-__version__ = "2.4.5"
+__version__ = "2.4.6"

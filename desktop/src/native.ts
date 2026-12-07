@@ -21,6 +21,14 @@ export interface GpuSample {
 
 export const gpuStats = (pcie = false) => invoke<GpuSample>("gpu_stats", { index: 0, pcie });
 
+export interface GpuProcess {
+  pid: number;
+  name: string;
+  used_mib: number;
+}
+export const gpuProcesses = () => invoke<GpuProcess[]>("gpu_processes", { index: 0 });
+export const storePurge = () => invoke<number>("store_purge");
+
 /** The engine's live counters file (written for every request, from any client). `data` is null when unchanged. */
 export const engineTelemetry = (sinceMs?: number, port?: number) =>
   invoke<{ mtime_ms: number; data: Record<string, any> | null }>("engine_telemetry", { sinceMs: sinceMs ?? null, port: port ?? null });
@@ -41,6 +49,7 @@ export interface EngineStatus {
   startedAt?: number | null;
   runId?: string | null;
   logStart?: number | null;
+  logPath?: string | null;
 }
 
 export const engineStart = (args: EngineStartArgs) => invoke<string>("engine_start", { args });
@@ -78,6 +87,43 @@ export async function exportMarkdown(name: string, content: string): Promise<str
 }
 
 export const wslDistros = () => invoke<{ list: string[]; default?: string | null }>("wsl_distros");
+
+export interface WslMemoryInfo {
+  supported: boolean;
+  path: string;
+  hostTotalGib: number;
+  hostAvailGib: number;
+  commitLimitGib: number;
+  commitAvailGib: number;
+  vramTotalGib?: number | null;
+  configuredGib?: number | null;
+  swapGib?: number | null;
+  swapFile?: string | null;
+  swapDriveFreeGib?: number | null;
+  effectiveGib: number;
+  recommendedGib: number;
+  maxAllowedGib: number;
+  status: "optimal" | "default_unconfigured" | "too_high" | "too_low" | "custom" | "unsupported";
+  commitTight: boolean;
+  recommendedMinCommitGib: number;
+}
+export const wslMemoryInfo = () => invoke<WslMemoryInfo>("wsl_memory_info");
+export const wslMemoryApply = (opts?: { memoryGib?: number | null; swapGib?: number | null; swapFile?: string | null }) =>
+  invoke<WslMemoryInfo>("wsl_memory_apply", {
+    memoryGib: opts?.memoryGib ?? null,
+    swapGib: opts?.swapGib ?? null,
+    swapFile: opts?.swapFile ?? null,
+  });
+export const wslShutdown = () => invoke<void>("wsl_shutdown");
+export const openLogsDir = () => invoke<string>("open_logs_dir");
+export const modelDelete = (args: {
+  modelName: string;
+  mode: "wsl" | "native";
+  wslDistro?: string;
+  wslRepo?: string;
+  root?: string;
+  modelsDir?: string;
+}) => invoke<string>("model_delete", { args });
 
 export interface NetInfo {
   host_ips: string[];

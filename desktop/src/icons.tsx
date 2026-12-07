@@ -1,4 +1,4 @@
-// Small stroke icons, drawn inline so the app works fully offline.
+// Small stroke icons, drawn inline so the app works fully offline and looks identical on Windows and Linux.
 const P = {
   width: 18,
   height: 18,
@@ -10,6 +10,9 @@ const P = {
   strokeLinejoin: "round" as const,
 };
 
+export const IconSetup = () => (
+  <svg {...P}><path d="M12 3l2.2 5.4L20 10.6l-5.8 2.2L12 18.2l-2.2-5.4L4 10.6l5.8-2.2z" /><path d="M19 16v4M17 18h4" /></svg>
+);
 export const IconChat = () => (
   <svg {...P}><path d="M4 5h16v11H9l-5 4z" /></svg>
 );
@@ -18,6 +21,9 @@ export const IconModels = () => (
 );
 export const IconSettings = () => (
   <svg {...P}><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></svg>
+);
+export const IconWorkbench = () => (
+  <svg {...P}><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m8 10 3 2.5L8 15M13 15h4" /></svg>
 );
 export const IconMonitor = () => (
   <svg {...P}><path d="M3 17l5-6 4 4 4-7 5 9" /><path d="M3 21h18" /></svg>
@@ -36,6 +42,40 @@ export const IconStop = () => (
 );
 export const IconDownload = () => (
   <svg {...P}><path d="M12 4v11M7 10l5 5 5-5M5 20h14" /></svg>
+);
+export const IconMic = () => (
+  <svg {...P}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6" /></svg>
+);
+export const IconVolumeOff = () => (
+  <svg {...P}><path d="M11 5 6 9H3v6h3l5 4zM22 9l-6 6M16 9l6 6" /></svg>
+);
+export const IconCopy = ({ small }: { small?: boolean }) => (
+  <svg {...P} width={small ? 14 : 16} height={small ? 14 : 16}>
+    <rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </svg>
+);
+export const IconCheck = ({ small }: { small?: boolean }) => (
+  <svg {...P} width={small ? 14 : 16} height={small ? 14 : 16}>
+    <path d="M5 13l4 4L19 7" />
+  </svg>
+);
+export const IconMenu = () => (
+  <svg {...P}><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+);
+export const IconLock = ({ small }: { small?: boolean }) => (
+  <svg {...P} width={small ? 13 : 16} height={small ? 13 : 16}>
+    <rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" />
+  </svg>
+);
+export const IconFolder = ({ small }: { small?: boolean }) => (
+  <svg {...P} width={small ? 14 : 16} height={small ? 14 : 16}>
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+  </svg>
+);
+export const IconTrash = ({ small }: { small?: boolean }) => (
+  <svg {...P} width={small ? 14 : 16} height={small ? 14 : 16}>
+    <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
+  </svg>
 );
 
 /** Paperclip; `small` for inline chips. Drawn, so it looks the same without emoji fonts (Linux). */

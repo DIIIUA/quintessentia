@@ -292,3 +292,58 @@ def test_failed_mid_probe_restores_borrowed_cache_and_capture_metadata():
     assert u._last_prompt_opened_think and u._last_prompt_chatml_think
     assert engine._prefetch_next_step is False
     assert anchor.snap0 is None and anchor.phi0 is None
+
+
+def test_rowwise_restore_preserves_prealloc_and_pinned_kv_layers():
+    from quintessentia_cli.kv_offload import _get_classes
+
+    PreallocCls, PinnedCls, _ = _get_classes()
+    dev = torch.device("cpu")
+    for layer in (
+        PreallocCls(initial_capacity=256, target_device=dev),
+        PinnedCls(initial_capacity=256, chunk_pad=32, pin_memory=False, target_device=dev),
+    ):
+        # Prefill 5 tokens
+        k_pre = torch.randn(1, 2, 5, 4)
+        v_pre = torch.randn(1, 2, 5, 4)
+        layer.update(k_pre, v_pre)
+        assert layer.get_seq_length() == 5
+
+        # Simulate RowwiseVerification across 3 speculative rows (row 0, row 1, row 2)
+        k0, v0 = torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4)
+        k1, v1 = torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4)
+        k2, v2 = torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4)
+
+        layer.update(k0, v0)
+        snap_row0 = capture_cache_snapshot(SimpleNamespace(layers=[layer]))
+        layer.update(k1, v1)
+        snap_row1 = capture_cache_snapshot(SimpleNamespace(layers=[layer]))
+        layer.update(k2, v2)
+        assert layer.get_seq_length() == 8
+
+        # Exact RowwiseVerification.restore() rollback to keep=1 (row 0 -> seq_len 6)
+        state = snap_row0.layer_states[0]
+        vars(layer).clear()
+        vars(layer).update(state)
+
+        assert layer.get_seq_length() == 6
+        expected_k6 = torch.cat([k_pre, k0], dim=2)
+        expected_v6 = torch.cat([v_pre, v0], dim=2)
+        assert torch.equal(layer.keys, expected_k6)
+        assert torch.equal(layer.values, expected_v6)
+
+        # Next normal decode step must append cleanly at position 6 -> seq_len 7
+        k_next, v_next = torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4)
+        out_k, out_v = layer.update(k_next, v_next)
+        assert layer.get_seq_length() == 7
+        assert torch.equal(out_k, torch.cat([expected_k6, k_next], dim=2))
+        assert torch.equal(out_v, torch.cat([expected_v6, v_next], dim=2))
+
+        # Also verify restore_cache_snapshot() crop path works on the new state format
+        restore_cache_snapshot(SimpleNamespace(layers=[layer]), snap_row1)
+        # snap_row1 had target_len=7, cur_len=7 -> offload/no-op without error
+        assert layer.get_seq_length() == 7
+        restore_cache_snapshot(SimpleNamespace(layers=[layer]), snap_row0)
+        assert layer.get_seq_length() == 6
+        layer.reset()
+        assert "_quintessentia_pinned_seq_len" not in vars(layer)

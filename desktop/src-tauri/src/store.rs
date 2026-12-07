@@ -147,14 +147,90 @@ fn restore_in(destination:&std::path::Path,base:&std::path::Path,id:&str)->Resul
         let mut contents=Vec::new();for file in manifest["files"].as_array().ok_or("Invalid backup files")?{let name=safe(file["name"].as_str().ok_or("Missing file name")?)?;let p=fs::canonicalize(source.join("store").join(name)).map_err(|e|e.to_string())?;if !p.starts_with(&source){return Err("Backup file escapes snapshot".into());}let bytes=fs::read(&p).map_err(|e|e.to_string())?;if Some(bytes.len() as u64)!=file["bytes"].as_u64(){return Err("Backup size mismatch".into());}serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e|e.to_string())?;contents.push((name.to_string(),bytes));}
         // Do not prune while the source snapshot is in use.
         make_backup_in(destination,base,100)?;
+        let wanted:std::collections::HashSet<&str>=contents.iter().map(|(n,_)|n.as_str()).collect();
+        let trash_dir=destination.join("trash");
+        let _=fs::create_dir_all(&trash_dir);
+        if let Ok(entries)=fs::read_dir(destination){
+            for entry in entries.flatten(){
+                let name=entry.file_name().to_string_lossy().to_string();
+                if entry.file_type().map(|t|t.is_file()).unwrap_or(false) && name.ends_with(".json") && safe(&name).is_ok() && !wanted.contains(name.as_str()){
+                    let _=fs::rename(entry.path(),trash_dir.join(&name));
+                }
+            }
+        }
         for(name,bytes)in contents{let tmp=destination.join(format!("{}.tmp",uuid::Uuid::new_v4()));fs::write(&tmp,bytes).map_err(|e|e.to_string())?;fs::rename(tmp,destination.join(name)).map_err(|e|e.to_string())?;}Ok(())
+}
+
+pub fn purge_trash_in(store_dir:&std::path::Path,older_than:Option<std::time::Duration>)->Result<u64,String>{
+    let trash=store_dir.join("trash");
+    if !trash.is_dir(){return Ok(0);}
+    let mut freed=0u64;
+    let now=std::time::SystemTime::now();
+    for entry in fs::read_dir(&trash).map_err(|e|e.to_string())?.flatten(){
+        let Ok(meta)=entry.metadata() else{continue;};
+        if !meta.is_file(){continue;}
+        if let Some(limit)=older_than{
+            let fresh=meta.modified().ok().and_then(|m|now.duration_since(m).ok()).is_none_or(|age|age<limit);
+            if fresh{continue;}
+        }
+        let len=meta.len();
+        if fs::remove_file(entry.path()).is_ok(){freed+=len;}
+    }
+    Ok(freed)
+}
+
+pub fn auto_prune_trash(app:&tauri::AppHandle){
+    if let Ok(dir)=root(app){
+        let _=purge_trash_in(&dir,Some(std::time::Duration::from_secs(7*24*3600)));
+    }
+    if let Ok(local)=app.path().app_local_data_dir(){
+        let runs=local.join("setup-runs");
+        if let Ok(entries)=fs::read_dir(runs){
+            let now=std::time::SystemTime::now();
+            for e in entries.flatten(){
+                if let Ok(m)=e.metadata(){
+                    if m.is_dir() && m.modified().ok().and_then(|t|now.duration_since(t).ok()).is_some_and(|age|age>std::time::Duration::from_secs(24*3600)){
+                        let _=fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn store_purge(app:tauri::AppHandle)->Result<u64,String>{
+    let _lock=WRITES.lock().map_err(|e|e.to_string())?;
+    let mut freed=purge_trash_in(&root(&app)?,None)?;
+    if let Ok(local)=app.path().app_local_data_dir(){
+        let runs=local.join("setup-runs");
+        if let Ok(entries)=fs::read_dir(runs){
+            let now=std::time::SystemTime::now();
+            for e in entries.flatten(){
+                if let Ok(m)=e.metadata(){
+                    if m.is_dir() && m.modified().ok().and_then(|t|now.duration_since(t).ok()).is_some_and(|age|age>std::time::Duration::from_secs(3600)){
+                        let _=fs::remove_dir_all(e.path());
+                        freed+=m.len();
+                    }
+                }
+            }
+        }
+    }
+    Ok(freed)
 }
 
 #[cfg(test)]mod tests{use super::*;
     #[test]fn restore_validates_before_changes_and_preserves_current_state(){
         let base=std::env::temp_dir().join(format!("quint-restore-{}",uuid::Uuid::new_v4()));let store=base.join("store");let backups=base.join("backups");fs::create_dir_all(&store).unwrap();fs::create_dir(&backups).unwrap();
         fs::write(store.join("chat.json"),"{\"text\":\"A\"}").unwrap();let a=make_backup_in(&store,&backups,7).unwrap();let id=a["id"].as_str().unwrap();
-        fs::write(store.join("chat.json"),"{\"text\":\"B\"}").unwrap();restore_in(&store,&backups,id).unwrap();assert_eq!(fs::read_to_string(store.join("chat.json")).unwrap(),"{\"text\":\"A\"}");
+        fs::write(store.join("chat.json"),"{\"text\":\"B\"}").unwrap();
+        fs::write(store.join("chat-after.json"),"{\"text\":\"orphan\"}").unwrap();
+        restore_in(&store,&backups,id).unwrap();
+        assert_eq!(fs::read_to_string(store.join("chat.json")).unwrap(),"{\"text\":\"A\"}");
+        assert!(!store.join("chat-after.json").exists());
+        assert!(store.join("trash/chat-after.json").is_file());
+        assert!(purge_trash_in(&store,None).unwrap()>0);
+        assert!(!store.join("trash/chat-after.json").exists());
         assert!(fs::read_dir(&backups).unwrap().flatten().any(|entry|entry.file_name()!=id&&fs::read_to_string(entry.path().join("store/chat.json")).ok().as_deref()==Some("{\"text\":\"B\"}")));
         fs::write(backups.join(id).join("store/chat.json"),"corrupt").unwrap();assert!(restore_in(&store,&backups,id).is_err());assert_eq!(fs::read_to_string(store.join("chat.json")).unwrap(),"{\"text\":\"A\"}");
         let canonical=fs::canonicalize(&base).unwrap();assert!(canonical.starts_with(fs::canonicalize(std::env::temp_dir()).unwrap()));fs::remove_dir_all(canonical).unwrap();

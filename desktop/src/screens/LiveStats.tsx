@@ -37,9 +37,13 @@ export function LiveStats({
   const t = useT();
   const tel = useTelemetryCtx();
   const chatActive = run.phase === "prefill" || run.phase === "thinking" || run.phase === "answer";
-  // Another client (phone, browser) is being served, or was served after this chat's last answer.
+  // Another client (phone, browser) is being served, or completed a real response after this chat's last answer.
   const showExternal =
-    !chatActive && !!tel && tel.external && tel.observed && (tel.live || (tel.endedAt ?? 0) > (run.endedAt ?? 0));
+    !chatActive &&
+    !!tel &&
+    tel.external &&
+    tel.observed &&
+    (tel.live || (tel.tokens > 0 && (tel.endedAt ?? 0) > (run.endedAt ?? 0)));
   if (showExternal) return <ExternalStats tel={tel!} gpu={gpu} gpuRefresh={gpuRefresh} onCycleGpuRefresh={onCycleGpuRefresh} />;
   // While this chat streams, the engine's own counter (token IDs) replaces the estimate from text.
   const exactLive = chatActive && !!tel?.live && !tel.external && tel.tokens > 0;
@@ -113,6 +117,11 @@ export function LiveStats({
 function GpuGroup({ gpu, gpuRefresh, onCycleGpuRefresh }: { gpu: GpuState; gpuRefresh: number; onCycleGpuRefresh: () => void }) {
   const t = useT();
   const g = gpu.status === "live" ? gpu.sample : undefined;
+  const vramPct = g?.vram_used_mib != null && g?.vram_total_mib ? (g.vram_used_mib / g.vram_total_mib) * 100 : undefined;
+  const vramFreeGib =
+    g?.vram_used_mib != null && g?.vram_total_mib != null
+      ? Math.max(0, (g.vram_total_mib - g.vram_used_mib) / 1024).toFixed(1)
+      : undefined;
   return (
     <div className="live-group">
         {g ? (
@@ -121,7 +130,9 @@ function GpuGroup({ gpu, gpuRefresh, onCycleGpuRefresh }: { gpu: GpuState; gpuRe
             <Stat
               label="VRAM"
               value={g.vram_used_mib != null ? `${(g.vram_used_mib / 1024).toFixed(1)}/${((g.vram_total_mib ?? 0) / 1024).toFixed(0)} GB` : "—"}
-              meter={g.vram_used_mib != null && g.vram_total_mib ? (g.vram_used_mib / g.vram_total_mib) * 100 : undefined}
+              meter={vramPct}
+              warn={vramPct != null && vramPct >= 80}
+              title={vramFreeGib != null ? t("Free VRAM: {f} GB", { f: vramFreeGib }) : undefined}
             />
             <Stat label={t("temp")} value={g.temp_c != null ? `${g.temp_c}°C` : "—"} />
             <Stat label={t("power")} value={g.power_w != null ? `${Math.round(g.power_w)} W` : "—"} />

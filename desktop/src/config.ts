@@ -132,6 +132,7 @@ export function buildArgv(c: EngineConfig, action: "chat" | "serve" | "bench" | 
   const q1 = ["auto", "q1_cubes", "q1"].includes(c.weight_format);
   if (action === "doctor") {
     if (q1 && c.k_mode === "manual") a.push("--q1-planes", String(c.q1_planes));
+    a.push("--speculation", c.speculation, "--rssf", c.rssf);
     return a;
   }
   if (c.expert_relay && q1) a.push("--expert-relay");

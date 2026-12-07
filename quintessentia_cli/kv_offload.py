@@ -494,6 +494,7 @@ def _build_kv_classes():
             self.keys = None
             self.values = None
             self.is_initialized = False
+            self.__dict__.pop("_quintessentia_pinned_seq_len", None)
 
         def kv_bytes(self) -> int:
             if self._gpu_k is None:
@@ -808,6 +809,7 @@ def _build_kv_classes():
             self.keys = None
             self.values = None
             self.is_initialized = False
+            self.__dict__.pop("_quintessentia_pinned_seq_len", None)
 
     class QuintessentiaOffloadedKVCache(DynamicCache):
         """Drop-in hybrid `DynamicCache`: resident preallocated GDDR6 layers + pinned-RAM overflow layers."""

@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
+import { switchQ1 } from "../api";
 import { EngineConfig } from "../config";
 import { EngineState } from "../useEngine";
-import { IconDownload } from "../icons";
+import { IconDownload, IconTrash } from "../icons";
 import { useT } from "../i18n";
-import { engineRunOnce, isNative, jobStart, setupStatus } from "../native";
+import { engineRunOnce, isNative, jobStart, modelDelete, setupStatus } from "../native";
+import { toast } from "../toast";
 import { crossEnginePath, engineRoute, otherRoute } from "../setupConfig";
 import { fmtGiB, LocalModel, useLocalModels, useWslDistros } from "../useLocalModels";
 import { listRepoWeights, parseHfRef, RepoWeights } from "../hfVariants";
@@ -40,6 +42,9 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
   const [othersBusy, setOthersBusy] = useState(false);
   const [othersErr, setOthersErr] = useState("");
   const [installing, setInstalling] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [switchingK, setSwitchingK] = useState(false);
 
   // A download started while First launch is still installing would go to the old engine and its
   // library; the new engine would then show none of it. Hold downloads until installation ends.
@@ -144,6 +149,29 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
   const prepare = (name: string) =>
     runJob(t("Preparing {m}", { m: name }), ["prepare", "--model", name, "--lang", cfg.language, "--weight-format", cfg.weight_format, "--device", cfg.device]);
 
+  const removeModel = async (name: string) => {
+    setDeleting(name);
+    setErr("");
+    try {
+      await modelDelete({
+        modelName: name,
+        mode: base.mode,
+        wslDistro: base.wslDistro,
+        wslRepo: base.wslRepo,
+        root: base.root,
+        modelsDir: base.mode === "wsl" ? cfg.wsl_models_dir : cfg.native_models_dir,
+      });
+      if (cfg.model === name) onPick("");
+      setConfirmDelete(null);
+      toast(t("Deleted model: {m}", { m: name }), "ok");
+      lib.reload();
+    } catch (e2) {
+      setErr(String(e2));
+    } finally {
+      setDeleting(null);
+    }
+  };
+
   return (
     <div className="page">
       <header className="screen-head">
@@ -165,7 +193,57 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
               <div className="muted small mono">{e.model_dir}</div>
             </div>
             <div className="kv-inline">
-              <span>Q1 K <b>{loaded.q1_planes_loaded ?? loaded.q1_planes ?? "—"}</b></span>
+              {loaded.weight_format === "q1_cubes" && (loaded.q1_planes_loaded ?? 0) > 1 ? (
+                <span className="row" style={{ gap: 6 }}>
+                  <span>Q1 K</span>
+                  <select
+                    aria-label="Q1 K"
+                    disabled={switchingK}
+                    value={loaded.q1_planes ?? loaded.q1_planes_loaded ?? 1}
+                    onChange={async (ev) => {
+                      const k = Number(ev.target.value);
+                      setSwitchingK(true);
+                      try {
+                        const res = await switchQ1({ q1Planes: k });
+                        toast(t("Active Q1 depth: K={k}", { k: res.q1_planes ?? k }), "ok");
+                      } catch (e2) {
+                        toast(String(e2), "err");
+                      } finally {
+                        setSwitchingK(false);
+                      }
+                    }}
+                  >
+                    {Array.from({ length: loaded.q1_planes_loaded! }, (_, idx) => idx + 1).map((k) => (
+                      <option key={k} value={k}>
+                        {k}/{loaded.q1_planes_loaded}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn ghost sm"
+                    disabled={switchingK}
+                    title={t("Pick active depth K dynamically by KL accuracy target")}
+                    onClick={async () => {
+                      setSwitchingK(true);
+                      try {
+                        const res = await switchQ1({
+                          calibrateKlTarget: cfg.q1_kl_target || 0.01,
+                          minQ1Planes: cfg.min_q1_planes || 1,
+                        });
+                        toast(t("Auto-KL selected K={k}", { k: res.chosen_k ?? res.q1_planes ?? "?" }), "ok");
+                      } catch (e2) {
+                        toast(String(e2), "err");
+                      } finally {
+                        setSwitchingK(false);
+                      }
+                    }}
+                  >
+                    Auto-KL
+                  </button>
+                </span>
+              ) : (
+                <span>Q1 K <b>{loaded.q1_planes ?? loaded.q1_planes_loaded ?? "—"}</b></span>
+              )}
               <span>VRAM <b>{e.allocated_vram_mib != null ? t("{n} MiB", { n: Math.round(e.allocated_vram_mib) }) : "—"}</b></span>
               <span>MTP <b>{loaded.mtp_enabled ? t("on") : t("off")}</b></span>
             </div>
@@ -207,6 +285,32 @@ export function Models({ engine, cfg, onPick }: { engine: EngineState; cfg: Engi
                 <button className={`btn ${on ? "primary" : "ghost"}`} disabled={m.status !== "available"} onClick={() => onPick(m.name)}>
                   {on ? t("Selected") : t("Select")}
                 </button>
+                {native && (
+                  confirmDelete === m.name ? (
+                    <span className="row" style={{ gap: 4 }}>
+                      <button
+                        className="btn danger sm"
+                        disabled={deleting === m.name}
+                        onClick={() => void removeModel(m.name)}
+                      >
+                        {deleting === m.name ? t("Deleting…") : t("Confirm delete")}
+                      </button>
+                      <button className="btn ghost sm" disabled={deleting === m.name} onClick={() => setConfirmDelete(null)}>
+                        {t("Cancel")}
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      className="btn ghost sm"
+                      disabled={deleting !== null || engine.status === "online"}
+                      onClick={() => setConfirmDelete(m.name)}
+                      title={engine.status === "online" ? t("Stop the engine before deleting a model") : t("Delete model from disk")}
+                      aria-label={t("Delete model from disk")}
+                    >
+                      <IconTrash small />
+                    </button>
+                  )
+                )}
               </div>
             );
           })}

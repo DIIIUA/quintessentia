@@ -5,6 +5,7 @@ import { gpuStats, isNative, jobStart, setupCancel, setupLogs, setupStart, setup
 import { adoptSetup, engineRoute, launchMode } from "../setupConfig";
 import { loadModels, useLocalModels, useWslDistros } from "../useLocalModels";
 import { JobPanel } from "./JobPanel";
+import { WslMemoryCard } from "./WslMemoryCard";
 
 export function Setup({ cfg, onChange, onServer }: { cfg: EngineConfig; onChange: (cfg: EngineConfig) => void; onServer: () => void }) {
   const t = useT();
@@ -113,6 +114,7 @@ export function Setup({ cfg, onChange, onServer }: { cfg: EngineConfig; onChange
         <label className="field"><span>{t("Model library folder (optional)")}</span><input value={modelsDir} onChange={e => setModelsDir(e.target.value)} placeholder={mode === "wsl" ? "/home/you/models" : t("Empty = managed model library")} /></label>
         <p className="muted small">{mode === "wsl" ? t("Enter a Linux path. WSL and a distribution must already be installed; otherwise choose native Windows.") : t("No administrator rights or system Python changes are needed. NVIDIA drivers are not installed by this assistant.")}</p>
       </fieldset>
+      {mode === "wsl" && !missingWsl && <WslMemoryCard disabled={busy} />}
       <div className="row gap"><button className={`btn ${result ? "ghost" : "primary"}`} disabled={!isNative() || busy || (applied && sameTarget) || missingWsl} onClick={() => void install()}>{busy ? t("Installing…") : t("Install / retry")}</button>
         {running && <button className="btn danger" onClick={() => void setupCancel().catch(e => setError(String(e)))}>{t("Cancel installation")}</button>}
         {result && !busy && <button className="btn primary" disabled={applied} onClick={useInstalled}>{applied ? t("Engine selected") : t("Use this engine")}</button>}

@@ -31,10 +31,18 @@ export function saveGpuRefresh(ms: number) {
   }
 }
 
-export function useGpu(active: boolean, fast: boolean, fromEngine?: GpuSample, fastMs = 500): GpuState {
+export function useGpu(active: boolean, fast: boolean, fromEngine?: GpuSample, fastMs = 500, wantPcie = false): GpuState {
   const [state, setState] = useState<GpuState>(() =>
     isNative() ? { status: "unavailable", reason: "…" } : { status: "unavailable", reason: "browser preview" },
   );
+  const [visible, setVisible] = useState(() => (typeof document === "undefined" ? true : !document.hidden));
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
 
   // Preferred source: the engine reports the GPU of the machine that generates.
   // It matters when the engine runs on another computer.
@@ -57,14 +65,14 @@ export function useGpu(active: boolean, fast: boolean, fromEngine?: GpuSample, f
     });
   }, [engineGpu, active]);
 
-  // Fallback: read the local GPU directly through NVML (only when the engine does not report one).
+  // Fallback: read the local GPU directly through NVML (paused when hidden to tray; ~20 ms PCIe sampled only when generating or on Monitor).
   useEffect(() => {
-    if (engineGpu || !isNative() || !active) return;
+    if (engineGpu || !isNative() || !active || !visible) return;
     let alive = true;
     let timer: number | undefined;
     const tick = async () => {
       try {
-        const s = await gpuStats(true);
+        const s = await gpuStats(fast || wantPcie);
         if (!alive) return;
         setState((prev) => {
           const h = prev.status === "live" ? prev.history : { util: [], vram: [], pcie: [] };
@@ -90,7 +98,7 @@ export function useGpu(active: boolean, fast: boolean, fromEngine?: GpuSample, f
       alive = false;
       if (timer) window.clearTimeout(timer);
     };
-  }, [active, fast, fastMs, !!engineGpu]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [active, visible, fast, fastMs, wantPcie, !!engineGpu]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return state;
 }

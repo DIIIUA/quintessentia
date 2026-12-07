@@ -79,12 +79,22 @@ class PoolContracts(unittest.TestCase):
         memory = dict(total=16*GiB, available=12*GiB, commit_available=7*GiB,
                       guest_total=10*GiB, guest_available=8*GiB)
         auto = plan_pool('auto', memory)
-        self.assertEqual(auto['operator_ceiling_bytes'],12*GiB)
-        self.assertEqual(auto['requested_bytes'],int(7.5*GiB))
-        self.assertEqual(plan_pool('25%', memory)['requested_bytes'], 4*GiB)
-        manual=plan_pool('9GiB', memory)
-        self.assertEqual(manual['operator_ceiling_bytes'],9*GiB)
-        self.assertEqual(manual['requested_bytes'],9*GiB)
+        # Under WSL/VM, Linux already owns its allocated guest_total (10 GiB),
+        # not 75% of Windows host RAM (12 GiB).
+        self.assertEqual(auto['operator_ceiling_bytes'], 10*GiB)
+        self.assertEqual(auto['requested_bytes'], int(7.5*GiB))
+        self.assertEqual(plan_pool('25%', memory)['requested_bytes'], int(2.5*GiB))
+        # On a large machine where WSL is allocated 52 GiB of 64 GiB, auto does
+        # not artificially cap WSL below its own allocated memory at 75% (48 GiB).
+        big_wsl = dict(total=64*GiB, available=8*GiB, commit_available=60*GiB,
+                       guest_total=52*GiB, guest_available=50*GiB,
+                       source='wsl_guest_and_windows_physical_and_commit')
+        big_auto = plan_pool('auto', big_wsl)
+        self.assertEqual(big_auto['operator_ceiling_bytes'], 52*GiB)
+        self.assertEqual(big_auto['requested_bytes'], int(49.5*GiB))
+        manual = plan_pool('9GiB', memory)
+        self.assertEqual(manual['operator_ceiling_bytes'], 9*GiB)
+        self.assertEqual(manual['requested_bytes'], 9*GiB)
         self.assertTrue(manual['exact_size_required'])
         with self.assertRaisesRegex(MemoryError, 'request was not reduced'):
             plan_pool('10GiB', memory)
@@ -111,21 +121,92 @@ class PoolContracts(unittest.TestCase):
         with patch('quintessentia_cli.host_memory_pool.measure_pool_memory', return_value=critical):
             self.assertFalse(live_admission(fixed)(0, 4096))
 
-    def test_wsl_pool_budget_uses_linux_available_not_windows_load(self):
+    def test_wsl_pool_budget_uses_linux_available_and_guards_windows_commit(self):
         from quintessentia_cli.host_memory_pool import live_admission
-        snapshot=dict(total=16*GiB,available=MiB,commit_available=MiB,
-                      guest_total=12*GiB,guest_available=10*GiB,
-                      source='wsl_guest_and_windows_physical_and_commit')
-        plan=plan_pool('auto',snapshot)
-        plan['gpu_commit_reserve_bytes']=7*GiB
-        self.assertEqual(plan['budget_authority'],'linux_guest')
+        # Low Windows free physical RAM (1 MiB) does NOT restrict WSL when Windows Commit has room.
+        ample_commit = dict(total=16*GiB, available=MiB, commit_available=20*GiB,
+                            guest_total=10*GiB, guest_available=9.5*GiB,
+                            source='wsl_guest_and_windows_physical_and_commit')
+        plan = plan_pool('auto', ample_commit)
+        plan['gpu_commit_reserve_bytes'] = 7*GiB
+        self.assertEqual(plan['budget_authority'], 'linux_guest')
         self.assertFalse(plan['windows_load_controls_pool_size'])
-        with patch('quintessentia_cli.host_memory_pool.measure_linux_pool_memory',return_value=snapshot), \
-             patch('quintessentia_cli.host_memory_pool.measure_pool_memory',side_effect=AssertionError('Windows load queried')):
-            self.assertTrue(live_admission(plan)(0,9*GiB))
-            reduced={**snapshot,'guest_available':2*GiB}
-            with patch('quintessentia_cli.host_memory_pool.measure_linux_pool_memory',return_value=reduced):
-                self.assertFalse(live_admission(plan)(0,2*GiB))
+        guest_only = dict(total=10*GiB, available=9.5*GiB, guest_total=10*GiB,
+                          guest_available=9.5*GiB, commit_available=None, source='linux_physical')
+        with patch('quintessentia_cli.host_memory_pool.measure_linux_pool_memory', return_value=guest_only), \
+             patch('quintessentia_cli.host_memory_pool.measure_pool_memory', side_effect=AssertionError('Windows load queried')):
+            self.assertTrue(live_admission(plan)(0, 9*GiB))
+            reduced = {**guest_only, 'guest_available': 2*GiB}
+            with patch('quintessentia_cli.host_memory_pool.measure_linux_pool_memory', return_value=reduced):
+                self.assertFalse(live_admission(plan)(0, 2*GiB))
+        # Exhausted Windows Commit (RAM + pagefile) MUST stop auto admission before 0x800705AF.
+        starved_commit = {**ample_commit, 'commit_available': 512*MiB}
+        starved_plan = plan_pool('auto', starved_commit)
+        starved_plan['host_runtime_commit_reserve_bytes'] = GiB
+        with patch('quintessentia_cli.host_memory_pool.measure_linux_pool_memory', return_value=guest_only), \
+             patch('quintessentia_cli.host_memory_pool.measure_pool_memory', side_effect=AssertionError('Windows load queried')):
+            self.assertFalse(live_admission(starved_plan)(0, 64*MiB))
+
+    def test_cuda_startup_reservation_uses_90_percent_and_backs_off_on_oom(self):
+        from types import SimpleNamespace
+        from quintessentia_cli.host_memory_pool import _cuda_startup_reservation
+        allocated_chunks = []
+        oom_limit = 5 * GiB
+
+        class FakeTensor:
+            def __init__(self, n):
+                self._n = n
+            def zero_(self):
+                return self
+            def numel(self):
+                return self._n
+
+        def fake_empty(n, dtype=None, device=None):
+            if sum(allocated_chunks) + n > oom_limit:
+                raise RuntimeError('CUDA out of memory')
+            allocated_chunks.append(n)
+            return FakeTensor(n)
+
+        empty_cache_calls = []
+        fake_torch = SimpleNamespace(
+            uint8='uint8',
+            empty=fake_empty,
+            cuda=SimpleNamespace(
+                mem_get_info=lambda *a: (10*GiB, 10*GiB),
+                synchronize=lambda *a: None,
+                empty_cache=lambda: empty_cache_calls.append(True),
+            ),
+        )
+        # Physical NVML min says 8 GiB free (even though CUDA reports 10 GiB shared WDDM).
+        with patch.dict(sys.modules, {'torch': fake_torch}), \
+             patch('quintessentia_cli.gpu_memory.measure_gpu_memory', return_value={'free_bytes': 8*GiB, 'total_bytes': 8*GiB}):
+            with _cuda_startup_reservation('cuda:0') as info:
+                # 90% of 8 GiB = 7.2 GiB target, capped cleanly at 5 GiB OOM limit without crashing.
+                self.assertEqual(info['vram_fraction'], 0.90)
+                self.assertAlmostEqual(info['target_device_bytes'] / GiB, 7.2, places=3)
+                self.assertEqual(info['device_bytes_held'], 5 * GiB)
+                self.assertTrue(info['oom_capped'])
+        self.assertEqual(empty_cache_calls, [True])
+
+    def test_auto_pool_clamps_immediately_to_live_ceiling(self):
+        from quintessentia_cli.host_memory_pool import reserve_auto_pool
+        tried = []
+        class Candidate:
+            def __init__(self, size, **kwargs):
+                tried.append(size)
+                self.capacity = self.requested_bytes = size
+            def close(self):
+                pass
+        pool, search = reserve_auto_pool(
+            {'requested_bytes': 10 * GiB},
+            pool_factory=Candidate,
+            live_ceiling=lambda: int(6.2 * GiB),
+        )
+        # Jumped straight to 6.0 GiB (aligned to 256 MiB quantum) in 1 attempt instead of 16+ wall-hits.
+        self.assertEqual(len(tried), 1)
+        self.assertEqual(pool.capacity, 6 * GiB)
+        self.assertEqual(search['selected_bytes'], 6 * GiB)
+        pool.close()
 
     def test_engine_fixed_request_cannot_keep_a_partial_grant(self):
         from quintessentia_cli.host_memory_pool import with_host_pool

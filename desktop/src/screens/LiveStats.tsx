@@ -44,7 +44,7 @@ export function LiveStats({
     tel.external &&
     tel.observed &&
     (tel.live || (tel.tokens > 0 && (tel.endedAt ?? 0) > (run.endedAt ?? 0)));
-  if (showExternal) return <ExternalStats tel={tel!} gpu={gpu} gpuRefresh={gpuRefresh} onCycleGpuRefresh={onCycleGpuRefresh} />;
+  if (showExternal) return <ExternalStats tel={tel!} gpu={gpu} engineInfo={engineInfo} gpuRefresh={gpuRefresh} onCycleGpuRefresh={onCycleGpuRefresh} />;
   // While this chat streams, the engine's own counter (token IDs) replaces the estimate from text.
   const exactLive = chatActive && !!tel?.live && !tel.external && tel.tokens > 0;
   const now = run.endedAt ?? Date.now();
@@ -171,17 +171,21 @@ function Totals({ tel }: { tel: EngineTel | null }) {
 function ExternalStats({
   tel,
   gpu,
+  engineInfo,
   gpuRefresh,
   onCycleGpuRefresh,
 }: {
   tel: EngineTel;
   gpu: GpuState;
+  engineInfo?: Json;
   gpuRefresh: number;
   onCycleGpuRefresh: () => void;
 }) {
   const t = useT();
   const prefill = tel.live && tel.phase === "PREFILL";
   const elapsed = ((tel.endedAt ?? Date.now()) - tel.startedAt) / 1000;
+  const ctxMax = Number(engineInfo?.limits?.effective_context_length) || 0;
+  const ctxUsed = (Number(tel.promptTokens) || Number(tel.prefillTotal) || 0) + (Number(tel.tokens) || 0);
   // "⇄" marks a request from another client; the words are the same as for the chat.
   const label =
     "⇄ " + (!tel.live ? t("done") : prefill ? t("reading prompt") : tel.phase === "THINKING" ? t("thinking") : t("answering"));
@@ -201,7 +205,7 @@ function ExternalStats({
         {prefill ? (
           <>
             <Stat label={t("prompt")} value={`${pct}%`} meter={pct} big />
-            <Stat label={t("prompt tok/s")} value={num(tel.prefillTokS, 0)} />
+            <Stat label={t("prompt tok/s")} value={tel.prefillTokS > 0 ? num(tel.prefillTokS, 0) : "…"} />
             <Stat label={t("tokens")} value={fmtK(tel.prefillTotal)} />
           </>
         ) : (
@@ -220,6 +224,14 @@ function ExternalStats({
       </div>
       <GpuGroup gpu={gpu} gpuRefresh={gpuRefresh} onCycleGpuRefresh={onCycleGpuRefresh} />
       <div className="live-group">
+        {ctxMax > 0 && (
+          <Stat
+            label={t("context")}
+            value={`${fmtK(ctxUsed)}/${fmtK(ctxMax)}`}
+            meter={(ctxUsed / ctxMax) * 100}
+            warn={ctxUsed / ctxMax > 0.85}
+          />
+        )}
         <Totals tel={tel} />
       </div>
     </div>

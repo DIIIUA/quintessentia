@@ -118,7 +118,9 @@ export default function App() {
 
   // Interface size, independent of the system scale.
   useEffect(() => {
-    document.body.style.zoom = String(cfg.ui_scale || 1);
+    const scale = cfg.ui_scale || 1;
+    document.documentElement.style.setProperty("--ui-scale", String(scale));
+    document.body.style.zoom = String(scale);
   }, [cfg.ui_scale]);
 
   const updateCfg = (c: EngineConfig) => {

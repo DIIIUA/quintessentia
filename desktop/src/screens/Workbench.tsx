@@ -3,8 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { requestRecords, clearRequestRecords } from "../transport";
-import { DesktopOptions, portableOptions, uid, useOptions } from "../options";
-import { connectMcp, connections, disconnectMcp } from "../mcp";
+import { DesktopOptions, McpAuthType, McpServer, portableOptions, uid, useOptions } from "../options";
+import { connectMcp, connections, disconnectMcp, oauthCancelMcp, oauthLoginMcp } from "../mcp";
+import { normalizePluginDirectory, normalizePluginFile, NormalizedPlugin, PluginDirScan } from "../pluginImport";
 import { EngineConfig } from "../config";
 import { isNative, storePurge } from "../native";
 import { useT } from "../i18n";
@@ -23,6 +24,18 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
   const [, rerender] = useState(0);
   const [notice, setNotice] = useState("");
   const [connectionBusy, setConnectionBusy] = useState("");
+  const [oauthBusy, setOauthBusy] = useState("");
+  const [importReport, setImportReport] = useState<NormalizedPlugin | null>(null);
+  const [newMcpOpen, setNewMcpOpen] = useState(false);
+  const [newMcpName, setNewMcpName] = useState("");
+  const [newMcpTransport, setNewMcpTransport] = useState<"http" | "stdio">("http");
+  const [newMcpUrl, setNewMcpUrl] = useState("");
+  const [newMcpCmd, setNewMcpCmd] = useState("");
+  const [newMcpArgs, setNewMcpArgs] = useState("");
+  const [newMcpAuth, setNewMcpAuth] = useState<McpAuthType>("none");
+  const [wsEntries, setWsEntries] = useState<{ name: string; directory: boolean; size?: number | null }[]>([]);
+  const [wsPreview, setWsPreview] = useState<{ path: string; text: string; total_lines?: number } | null>(null);
+  const [trashItems, setTrashItems] = useState<{ id: string; name: string; trash_path: string; size: number }[]>([]);
   const [backups, setBackups] = useState<any[]>([]);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
   const [presetName, setPresetName] = useState("");
@@ -152,6 +165,54 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
     setPresetName("");
   };
 
+  const updateMcp = (id: string, patch: Partial<McpServer>) => {
+    change("mcp", options.mcp.map(s => (s.id === id ? { ...s, ...patch } : s)));
+  };
+
+  const addMcpServer = () => {
+    const name = newMcpName.trim();
+    if (!name) return;
+    const srv: McpServer = newMcpTransport === "http"
+      ? { id: uid(), name, transport: "http", url: newMcpUrl.trim(), authType: newMcpAuth, enabled: false }
+      : {
+          id: uid(),
+          name,
+          transport: "stdio",
+          command: newMcpCmd.trim(),
+          args: newMcpArgs.trim() ? newMcpArgs.trim().split(/\s+/) : [],
+          enabled: false,
+        };
+    if (srv.transport === "http" && !srv.url) { setNotice(t("Enter an HTTP(S) URL for the MCP server.")); return; }
+    if (srv.transport === "stdio" && !srv.command) { setNotice(t("Enter a command for the stdio MCP server.")); return; }
+    change("mcp", [...options.mcp, srv]);
+    setNewMcpName(""); setNewMcpUrl(""); setNewMcpCmd(""); setNewMcpArgs(""); setNewMcpAuth("none"); setNewMcpOpen(false);
+  };
+
+  const applyNormalizedPlugin = (norm: NormalizedPlugin) => {
+    const nextSkills = [
+      ...options.skills,
+      ...norm.skills.filter(sk => !sk.source || !options.skills.some(old => old.source === sk.source)),
+    ];
+    const nextMcp = [...options.mcp, ...norm.mcp];
+    setOptions({ ...options, skills: nextSkills, mcp: nextMcp });
+    setImportReport(norm);
+    toast(t("Imported {s} skills and {m} MCP servers ({fmt}).", {
+      s: norm.skills.length,
+      m: norm.mcp.length,
+      fmt: norm.sourceFormat,
+    }), "ok");
+  };
+
+  const refreshWorkspaceBrowser = async () => {
+    if (!options.workspace) return;
+    const [browse, trash] = await Promise.all([
+      invoke<{ entries?: { name: string; directory: boolean; size?: number | null }[] }>("workspace_browse", { path: options.workspace, depth: 2 }),
+      invoke<{ items?: { id: string; name: string; trash_path: string; size: number }[] }>("workspace_trash_list", { path: options.workspace }),
+    ]);
+    setWsEntries(browse.entries || []);
+    setTrashItems(trash.items || []);
+  };
+
   const tabs: { id: SubTab; label: string }[] = [
     { id: "agent", label: t("Agent & workspace") },
     { id: "mcp", label: t("MCP & skills") },
@@ -181,9 +242,12 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
       {notice && <div role="status" className="banner warn">{notice}</div>}
 
       {sub === "agent" && (
+        <>
         <section className="card">
           <h2>{t("Agent and approvals")}</h2>
           {toggle("agentEnabled", "Enable agent tools")}
+          {toggle("autoApproveReadOnly", "Auto-approve read-only workspace tools (read/list/search/find/git)")}
+          <p className="muted small">{t("When enabled, read-only tools run without prompts; edits, deletes, moves, shell, fetch_url and MCP always ask for approval.")}</p>
           <div className="row wrap">
             <div className="grow">{field("workspace", "Working folder")}</div>
             <button
@@ -217,42 +281,280 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
             </button>
           </div>
         </section>
+
+        <section className="card">
+          <div className="row between wrap">
+            <h2>{t("Workspace explorer & trash")}</h2>
+            <button className="btn sm" disabled={!isNative() || !options.workspace} onClick={() => act(refreshWorkspaceBrowser)}>
+              {t("Refresh workspace")}
+            </button>
+          </div>
+          {!options.workspace ? (
+            <p className="muted small">{t("Choose a working folder first to browse files or restore deleted items.")}</p>
+          ) : (
+            <>
+              {wsEntries.length > 0 && (
+                <div className="ws-tree">
+                  {wsEntries.map(entry => (
+                    <div key={entry.name} className="ws-entry">
+                      {entry.directory ? (
+                        <span className="muted">📁 {entry.name}/</span>
+                      ) : (
+                        <button
+                          className="ws-file-btn"
+                          onClick={() => act(async () => {
+                            const res = await invoke<{ path: string; text: string; total_lines?: number }>("workspace_browse", {
+                              path: options.workspace,
+                              subpath: entry.name,
+                            });
+                            setWsPreview({ path: entry.name, text: res.text, total_lines: res.total_lines });
+                          })}
+                        >
+                          <span>📄 {entry.name}</span>
+                          {typeof entry.size === "number" && <small className="muted">{entry.size < 1024 ? `${entry.size} B` : `${(entry.size / 1024).toFixed(1)} KB`}</small>}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {wsPreview && (
+                <div className="diff-view">
+                  <div className="diff-head row between">
+                    <span>{wsPreview.path}{wsPreview.total_lines ? ` (${wsPreview.total_lines} lines)` : ""}</span>
+                    <button className="btn ghost sm" onClick={() => setWsPreview(null)}>{t("Close")}</button>
+                  </div>
+                  <pre className="diff-body">{wsPreview.text}</pre>
+                </div>
+              )}
+              {trashItems.length > 0 && (
+                <div className="integration">
+                  <b>{t("Workspace trash")} ({trashItems.length})</b>
+                  {trashItems.map(item => (
+                    <div key={item.trash_path} className="row between wrap">
+                      <code>{item.name}</code>
+                      <button
+                        className="btn sm"
+                        onClick={() => act(async () => {
+                          await invoke("workspace_trash_restore", {
+                            path: options.workspace,
+                            trashPath: item.trash_path,
+                            restoreTo: item.name,
+                          });
+                          toast(t("Restored {f}.", { f: item.name }), "ok");
+                          await refreshWorkspaceBrowser();
+                        })}
+                      >
+                        {t("Restore")}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+        </>
       )}
 
       {sub === "mcp" && (
         <>
           <section className="card">
-            <h2>MCP</h2>
-            <p className="muted small">{t("Import a server object or a standard mcpServers JSON map. Review the command before connecting. Imported servers are disconnected.")}</p>
-            <div className="row">
-              <button
-                className="btn"
-                onClick={() =>
-                  importFile(".json", text => {
-                    const value = JSON.parse(text);
-                    const source = value.mcpServers
-                      ? Object.entries(value.mcpServers).map(([name, server]) => ({ ...(server as any), name }))
-                      : Array.isArray(value)
-                        ? value
-                        : [value];
-                    const servers = source.map((server: any) => {
-                      if (!server.command && !server.url) throw new Error("MCP command or URL required");
-                      return { ...server, id: uid(), name: String(server.name || server.command || server.url), transport: server.transport || (server.url ? "http" : "stdio"), enabled: false };
-                    });
-                    change("mcp", [...options.mcp, ...servers]);
-                  })
-                }
-              >
-                {t("Import MCP configuration")}
-              </button>
+            <div className="row between wrap">
+              <h2>MCP</h2>
+              <div className="row wrap">
+                <button className="btn" onClick={() => setNewMcpOpen(v => !v)}>
+                  {newMcpOpen ? t("Cancel") : t("Add MCP server")}
+                </button>
+                <button
+                  className="btn"
+                  onClick={() =>
+                    importFile(".json,.toml", (text, name) => {
+                      const norm = normalizePluginFile(text, name);
+                      applyNormalizedPlugin(norm);
+                    })
+                  }
+                >
+                  {t("Import MCP configuration")}
+                </button>
+              </div>
             </div>
+            <p className="muted small">{t("Import MCP JSON, Codex config.toml, or add a server directly. Supports HTTP Basic, Bearer and Browser OAuth 2.0 PKCE. Imported servers start disconnected.")}</p>
+
+            {newMcpOpen && (
+              <div className="integration">
+                <div className="settings-grid">
+                  <label className="field">
+                    <span>{t("Server name")}</span>
+                    <input value={newMcpName} onChange={e => setNewMcpName(e.target.value)} placeholder="my-mcp" />
+                  </label>
+                  <label className="field">
+                    <span>{t("Transport")}</span>
+                    <select value={newMcpTransport} onChange={e => setNewMcpTransport(e.target.value as "http" | "stdio")}>
+                      <option value="http">HTTP (Streamable / SSE)</option>
+                      <option value="stdio">stdio</option>
+                    </select>
+                  </label>
+                </div>
+                {newMcpTransport === "http" ? (
+                  <div className="settings-grid">
+                    <label className="field">
+                      <span>URL</span>
+                      <input value={newMcpUrl} onChange={e => setNewMcpUrl(e.target.value)} placeholder="https://example.com/mcp" />
+                    </label>
+                    <label className="field">
+                      <span>{t("Authentication")}</span>
+                      <select value={newMcpAuth} onChange={e => setNewMcpAuth(e.target.value as McpAuthType)}>
+                        <option value="none">{t("None")}</option>
+                        <option value="bearer">Bearer token</option>
+                        <option value="basic">HTTP Basic</option>
+                        <option value="oauth">Browser OAuth 2.0 (PKCE)</option>
+                      </select>
+                    </label>
+                  </div>
+                ) : (
+                  <div className="settings-grid">
+                    <label className="field">
+                      <span>{t("Command")}</span>
+                      <input value={newMcpCmd} onChange={e => setNewMcpCmd(e.target.value)} placeholder="npx" />
+                    </label>
+                    <label className="field">
+                      <span>{t("Arguments")}</span>
+                      <input value={newMcpArgs} onChange={e => setNewMcpArgs(e.target.value)} placeholder="-y @modelcontextprotocol/server-filesystem ." />
+                    </label>
+                  </div>
+                )}
+                <div className="row">
+                  <button className="btn primary sm" disabled={!newMcpName.trim()} onClick={addMcpServer}>{t("Save server")}</button>
+                </div>
+              </div>
+            )}
+
             {options.mcp.map(server => {
               const connected = connections().find(s => s.id === server.id);
+              const authMode: McpAuthType = server.authType || "none";
               return (
                 <div className="integration" key={server.id}>
-                  <b>{server.name}</b>
+                  <div className="row between wrap">
+                    <b>{server.name}</b>
+                    <span className="small muted">{connected ? `${connected.protocol} · ${connected.tools.length} ${t("tools")}` : t("Disconnected")}</span>
+                  </div>
                   <code>{server.transport === "http" ? server.url : [server.command, ...(server.args || [])].join(" ")}</code>
                   {server.cwd && <small className="muted">{server.cwd}</small>}
+
+                  {server.transport === "http" && (
+                    <div className="mcp-auth">
+                      <div className="settings-grid">
+                        <label className="field">
+                          <span>{t("Authentication")}</span>
+                          <select
+                            disabled={!!connected}
+                            value={authMode}
+                            onChange={e => updateMcp(server.id, { authType: e.target.value as McpAuthType })}
+                          >
+                            <option value="none">{t("None")}</option>
+                            <option value="bearer">Bearer token</option>
+                            <option value="basic">HTTP Basic</option>
+                            <option value="oauth">Browser OAuth 2.0 (PKCE)</option>
+                          </select>
+                        </label>
+                        {authMode === "bearer" && (
+                          <label className="field">
+                            <span>Bearer token</span>
+                            <input
+                              type="password"
+                              disabled={!!connected}
+                              value={server.authToken || ""}
+                              onChange={e => updateMcp(server.id, { authToken: e.target.value })}
+                            />
+                          </label>
+                        )}
+                        {authMode === "basic" && (
+                          <>
+                            <label className="field">
+                              <span>{t("Username")}</span>
+                              <input
+                                disabled={!!connected}
+                                value={server.authUsername || ""}
+                                onChange={e => updateMcp(server.id, { authUsername: e.target.value })}
+                              />
+                            </label>
+                            <label className="field">
+                              <span>{t("Password")}</span>
+                              <input
+                                type="password"
+                                disabled={!!connected}
+                                value={server.authPassword || ""}
+                                onChange={e => updateMcp(server.id, { authPassword: e.target.value })}
+                              />
+                            </label>
+                          </>
+                        )}
+                        {authMode === "oauth" && (
+                          <>
+                            <label className="field">
+                              <span>Client ID ({t("optional if dynamic registration")})</span>
+                              <input
+                                disabled={!!connected}
+                                value={server.oauthClientId || ""}
+                                onChange={e => updateMcp(server.id, { oauthClientId: e.target.value })}
+                              />
+                            </label>
+                            <label className="field">
+                              <span>Scope ({t("optional")})</span>
+                              <input
+                                disabled={!!connected}
+                                value={server.oauthScope || ""}
+                                onChange={e => updateMcp(server.id, { oauthScope: e.target.value })}
+                              />
+                            </label>
+                          </>
+                        )}
+                      </div>
+                      {authMode === "oauth" && (
+                        <div className="row wrap">
+                          <button
+                            className="btn sm"
+                            disabled={!isNative() || !!connected || !!oauthBusy}
+                            onClick={() =>
+                              act(async () => {
+                                setOauthBusy(server.id);
+                                try {
+                                  const tok = await oauthLoginMcp(server);
+                                  updateMcp(server.id, {
+                                    authType: "oauth",
+                                    authToken: tok.access_token,
+                                    oauthClientId: tok.client_id || server.oauthClientId,
+                                    oauthAuthUrl: tok.authorization_endpoint || server.oauthAuthUrl,
+                                    oauthTokenUrl: tok.token_endpoint || server.oauthTokenUrl,
+                                  });
+                                  toast(t("OAuth sign-in succeeded."), "ok");
+                                } finally {
+                                  setOauthBusy("");
+                                }
+                              })
+                            }
+                          >
+                            {oauthBusy === server.id ? t("Waiting for browser…") : t("Sign in with browser")}
+                          </button>
+                          {oauthBusy === server.id && (
+                            <button className="btn ghost sm" onClick={() => void oauthCancelMcp(server.id)}>
+                              {t("Cancel")}
+                            </button>
+                          )}
+                          {server.authToken && (
+                            <>
+                              <span className="small muted">✓ {t("Token stored")}</span>
+                              <button className="btn ghost sm" disabled={!!connected} onClick={() => updateMcp(server.id, { authToken: "" })}>
+                                {t("Sign out")}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="row wrap">
                     <button
                       className="btn"
@@ -274,8 +576,17 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
                     <button className="btn ghost" disabled={!!connected || !!connectionBusy} onClick={() => change("mcp", options.mcp.filter(s => s.id !== server.id))}>
                       {t("Remove")}
                     </button>
-                    <span className="small muted">{connected ? `${connected.protocol} · ${connected.tools.length} ${t("tools")}` : t("Disconnected")}</span>
                   </div>
+                  {connected && connected.tools.length > 0 && (
+                    <details>
+                      <summary className="small muted">{t("Advertised tools")} ({connected.tools.length})</summary>
+                      <ul className="mcp-tool-list">
+                        {connected.tools.map((tl: any) => (
+                          <li key={tl.name}><code>{tl.name}</code>{tl.description ? ` — ${tl.description}` : ""}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                   {connected?.warnings.map((warning, i) => (
                     <p className="warn small" key={i}>{warning}</p>
                   ))}
@@ -286,8 +597,9 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
 
           <section className="card">
             <h2>{t("Skills and plugin packs")}</h2>
+            <p className="muted small">{t("Normalizes Quintessentia, Claude Code, Codex and Antigravity plugins/configs into declarative skills and MCP servers. Hooks and scripts are never executed and are listed explicitly.")}</p>
             <div className="row wrap">
-              <button className="btn" onClick={() => importFile(".md,.txt", (content, name) => change("skills", [...options.skills, { id: uid(), name, content, enabled: false }]))}>
+              <button className="btn" onClick={() => importFile(".md,.txt", (content, name) => applyNormalizedPlugin(normalizePluginFile(content, name)))}>
                 {t("Import SKILL.md")}
               </button>
               <button
@@ -310,22 +622,27 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
               <button
                 className="btn"
                 onClick={() =>
-                  importFile(".json", text => {
-                    const pack = JSON.parse(text);
-                    if (pack.format !== "quintessentia-plugin-v1") throw new Error("Unsupported plugin pack format");
-                    const skills = (pack.skills || []).map((skill: any) => {
-                      if (typeof skill.name !== "string" || typeof skill.content !== "string") throw new Error("Invalid skill");
-                      return { id: uid(), name: skill.name, content: skill.content, enabled: false };
-                    });
-                    const mcp = (pack.mcp || []).map((server: any) => {
-                      if (!server.command && !server.url) throw new Error("Invalid MCP server");
-                      return { ...server, id: uid(), enabled: false };
-                    });
-                    setOptions({ ...options, skills: [...options.skills, ...skills], mcp: [...options.mcp, ...mcp] });
+                  importFile(".json,.toml,.md", (text, name) => {
+                    applyNormalizedPlugin(normalizePluginFile(text, name));
                   })
                 }
               >
-                {t("Import plugin pack")}
+                {t("Import plugin / config file")}
+              </button>
+              <button
+                className="btn"
+                disabled={!isNative()}
+                onClick={() =>
+                  act(async () => {
+                    const dir = await open({ directory: true, multiple: false });
+                    if (dir) {
+                      const scan = await invoke<PluginDirScan>("workspace_scan_plugin", { path: dir });
+                      applyNormalizedPlugin(normalizePluginDirectory(scan));
+                    }
+                  })
+                }
+              >
+                {t("Import plugin folder (Claude / Codex / Antigravity)")}
               </button>
               <button
                 className="btn"
@@ -340,6 +657,21 @@ export function Workbench({ cfg, onCfg, busy }: { cfg: EngineConfig; onCfg: (nex
                 {t("Export plugin pack")}
               </button>
             </div>
+            {importReport && (
+              <div className="import-report">
+                <div className="row between wrap">
+                  <b>{importReport.name} · <code>{importReport.sourceFormat}</code> ({importReport.skills.length} skills, {importReport.mcp.length} MCP)</b>
+                  <button className="btn ghost sm" onClick={() => setImportReport(null)}>{t("Close")}</button>
+                </div>
+                {importReport.warnings.map((w, i) => <p className="muted small" key={`w${i}`}>• {w}</p>)}
+                {importReport.unsupported.length > 0 && (
+                  <div>
+                    <p className="warn small"><b>{t("Unsupported components (not imported or executed):")}</b></p>
+                    {importReport.unsupported.map((u, i) => <p className="warn small" key={`u${i}`}>• {u}</p>)}
+                  </div>
+                )}
+              </div>
+            )}
             {options.skills.map(skill => (
               <details className="integration" key={skill.id}>
                 <summary>{skill.name} · {skill.enabled ? t("Enabled") : t("Disabled")}</summary>

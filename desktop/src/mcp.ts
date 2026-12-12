@@ -2,6 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import type { ToolDefinition } from "./api";
 import type { McpServer } from "./options";
 export interface ConnectedServer { id: string; name: string; protocol: string; tools: any[]; warnings: string[] }
+export interface OAuthLoginResult {
+  access_token: string;
+  refresh_token?: string | null;
+  expires_in?: number | null;
+  scope?: string | null;
+  client_id?: string | null;
+  authorization_endpoint?: string;
+  token_endpoint?: string;
+}
 const connected = new Map<string, ConnectedServer>();
 export const connections = () => [...connected.values()];
 export async function connectMcp(server: McpServer) {
@@ -10,6 +19,22 @@ export async function connectMcp(server: McpServer) {
 }
 export async function disconnectMcp(id: string) {
   await invoke("mcp_disconnect", { id }); connected.delete(id); window.dispatchEvent(new Event("q.mcp"));
+}
+export async function oauthLoginMcp(server: McpServer): Promise<OAuthLoginResult> {
+  if (!server.url) throw new Error("MCP URL required for OAuth sign-in");
+  return invoke<OAuthLoginResult>("mcp_oauth_login", {
+    request: {
+      serverId: server.id,
+      serverUrl: server.url,
+      clientId: server.oauthClientId || null,
+      scope: server.oauthScope || null,
+      authorizationUrl: server.oauthAuthUrl || null,
+      tokenUrl: server.oauthTokenUrl || null,
+    },
+  });
+}
+export async function oauthCancelMcp(serverId: string): Promise<void> {
+  await invoke("mcp_oauth_cancel", { serverId });
 }
 export function mcpTools() {
   const bindings = new Map<string, { server_id: string; name: string }>();

@@ -100,6 +100,24 @@
 .agent-panel p { margin:8px 0; }
 .tool-journal { display:grid; gap:8px; padding:10px 0; }
 .tool-journal details { border-bottom:1px solid var(--line); padding-bottom:8px; }
+.diff-view { border:1px solid var(--line); border-radius:8px; overflow:hidden; background:var(--bg); margin:6px 0; }
+.diff-head { padding:6px 10px; font-size:12px; font-family:var(--mono); color:var(--muted); border-bottom:1px solid var(--line); background:var(--panel); }
+.diff-body { margin:0; padding:10px; max-height:320px; overflow:auto; font-family:var(--mono); font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.diff-del { display:block; background:color-mix(in srgb, #e5534b 18%, transparent); color:var(--text); }
+.diff-add { display:block; background:color-mix(in srgb, #3fb950 18%, transparent); color:var(--text); }
+.live-tool-out { margin:8px 0; padding:10px; max-height:200px; overflow:auto; border:1px solid var(--accent); border-radius:8px; background:var(--bg); font-family:var(--mono); font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.plan-box { margin:8px 0; }
+.plan-bar { height:5px; border-radius:4px; background:var(--line); overflow:hidden; margin-bottom:8px; }
+.plan-bar-fill { height:100%; background:var(--accent); transition:width .2s ease; }
+.plan-completed { color:var(--muted); }
+.plan-in_progress { color:var(--accent); font-weight:600; }
+.ws-tree { max-height:260px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:6px; display:flex; flex-direction:column; gap:2px; background:var(--bg); }
+.ws-entry { font-family:var(--mono); font-size:12px; }
+.ws-file-btn { width:100%; display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 6px; border:0; border-radius:6px; background:transparent; color:var(--text); font-family:var(--mono); font-size:12px; text-align:left; cursor:pointer; }
+.ws-file-btn:hover { background:var(--panel); }
+.mcp-auth { padding:10px; border-radius:8px; background:var(--bg); border:1px solid var(--line); display:flex; flex-direction:column; gap:8px; }
+.mcp-tool-list { margin:6px 0 0 18px; padding:0; display:flex; flex-direction:column; gap:4px; font-size:12px; }
+.import-report { padding:12px; border:1px solid var(--accent); border-radius:8px; background:var(--bg); display:flex; flex-direction:column; gap:6px; }
 .in-chat-search { flex: 0 1 140px; width: 140px; min-width: 90px; }
 /* At the minimum window width the controls wrap instead of crushing the chat title to two letters. */
 .chat-head .chat-title { min-width: 120px; }

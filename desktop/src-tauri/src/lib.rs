@@ -533,10 +533,16 @@ pub fn run() {
             agent::agent_cancel,
             agent::workspace_info,
             agent::workspace_skills,
+            agent::workspace_scan_plugin,
+            agent::workspace_browse,
+            agent::workspace_trash_list,
+            agent::workspace_trash_restore,
             http::download_asset,
             http::cancel_download,
             mcp::mcp_connect,
-            mcp::mcp_disconnect
+            mcp::mcp_disconnect,
+            mcp::mcp_oauth_login,
+            mcp::mcp_oauth_cancel
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

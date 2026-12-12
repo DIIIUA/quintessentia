@@ -1,12 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ToolCall, Json } from "./api";
-import type { Approval } from "./agent";
+import { Approval, READ_ONLY_TOOLS } from "./agent";
 import { loadOptions, permissionKey, saveOptions } from "./options";
 import type { PendingApproval } from "./screens/AgentPanel";
 export function askApproval(tool: string, args: Json, workspace: string, signal: AbortSignal, show: (value: PendingApproval | null) => void): Promise<Approval> {
   const key = permissionKey(workspace, tool);
   if (signal.aborted) return Promise.reject(new DOMException("Paused", "AbortError"));
-  if (loadOptions().alwaysAllow.includes(key)) return Promise.resolve("always");
+  const opts = loadOptions();
+  if (opts.autoApproveReadOnly && READ_ONLY_TOOLS.has(tool)) return Promise.resolve("once");
+  if (opts.alwaysAllow.includes(key)) return Promise.resolve("always");
   return new Promise((resolve, reject) => {
     const abort = () => { show(null); reject(new DOMException("Paused", "AbortError")); };
     signal.addEventListener("abort", abort, { once: true });

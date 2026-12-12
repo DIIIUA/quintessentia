@@ -3,16 +3,19 @@ import { invoke } from "@tauri-apps/api/core";
 import type { EngineConfig } from "./config";
 import { isNative } from "./native";
 
+export type McpAuthType = "none" | "bearer" | "basic" | "oauth";
 export interface McpServer {
   id: string; name: string; transport: "stdio" | "http"; command?: string; args?: string[];
   url?: string; env?: Record<string, string>; headers?: Record<string, string>;
   cwd?: string; enabled: boolean; protocol?: "auto" | "2026-07-28" | "2025-11-25";
+  authType?: McpAuthType; authUsername?: string; authPassword?: string; authToken?: string;
+  oauthClientId?: string; oauthScope?: string; oauthAuthUrl?: string; oauthTokenUrl?: string;
 }
 export interface Skill { id: string; name: string; content: string; enabled: boolean; source?: string }
 export interface Workflow { graph: Record<string, any>; promptNode: string; promptInput: string; seedNode?: string; seedInput?: string }
 export interface ModelPreset { id: string; name: string; engine: Partial<EngineConfig>; instructions: string }
 export interface DesktopOptions {
-  agentEnabled: boolean; workspace: string; goal: string;
+  agentEnabled: boolean; autoApproveReadOnly: boolean; workspace: string; goal: string;
   maxSteps: number; maxToolCalls: number; tokenBudget: number; runTimeoutS: number; requestTimeoutS: number;
   alwaysAllow: string[]; skills: Skill[]; mcp: McpServer[];
   visionUrl: string; visionModel: string; visionKey: string;
@@ -25,7 +28,7 @@ export interface DesktopOptions {
   presets: ModelPreset[];
 }
 export const DEFAULT_OPTIONS: DesktopOptions = {
-  agentEnabled: false, workspace: "", goal: "", maxSteps: 20, maxToolCalls: 40, tokenBudget: 20000,
+  agentEnabled: false, autoApproveReadOnly: false, workspace: "", goal: "", maxSteps: 20, maxToolCalls: 40, tokenBudget: 20000,
   runTimeoutS: 600, requestTimeoutS: 0, alwaysAllow: [], skills: [], mcp: [],
   visionUrl: "", visionModel: "", visionKey: "", comfyUrl: "http://127.0.0.1:8188", comfyKey: "",
   speechUrl: "", speechKey: "", speechModel: "whisper-1", ttsUrl: "", ttsKey: "",
@@ -97,5 +100,8 @@ export function permissionKey(workspace: string, tool: string): string { return 
 /** Theme/plugin exports never include saved provider credentials or approval grants. */
 export function portableOptions(options: DesktopOptions): Partial<DesktopOptions> {
   const { visionKey: _v, comfyKey: _c, speechKey: _s, ttsKey: _t, alwaysAllow: _a, workspace: _w, ...portable } = options;
-  return { ...portable, mcp: options.mcp.map(({ env: _e, headers: _h, ...server }) => ({ ...server, enabled: false })) };
+  return {
+    ...portable,
+    mcp: options.mcp.map(({ env: _e, headers: _h, authPassword: _ap, authToken: _at, ...server }) => ({ ...server, enabled: false })),
+  };
 }

@@ -1481,9 +1481,9 @@ def _optional_session_parking(fn):
 
 
 class QuintessentiaKVPrefixSession:
-    """Multi-turn KV + GatedDeltaNet + MTP session ledger with Host-RAM parking (`0 MiB` idle VRAM)."""
+    """Multi-turn KV + GatedDeltaNet + MTP session ledger with Host-RAM & Temp Disk L3 parking (`0 MiB` idle VRAM)."""
 
-    def __init__(self):
+    def __init__(self, *, disk_l3_store: Any = None):
         self.fed: list[int] = []
         self.unfed_tail: list[int] = []
         self.chatml_think_format: bool = False
@@ -1494,9 +1494,22 @@ class QuintessentiaKVPrefixSession:
         self.config = None
         self.park_ms: float = 0.0
         self.parked_bytes: int = 0
+        self.parked_disk_bytes: int = 0
         self._pending_bridge_h: torch.Tensor | None = None
+        self.disk_l3_store: Any = disk_l3_store
+
+    def _close_parked_disk_files(self) -> None:
+        if self.parked_backbone:
+            for entry in self.parked_backbone.values():
+                lf = entry.pop("disk_l3", None)
+                if lf is not None:
+                    try:
+                        lf.close()
+                    except Exception:
+                        pass
 
     def reset(self) -> None:
+        self._close_parked_disk_files()
         self.fed = []
         self.unfed_tail = []
         self.chatml_think_format = False
@@ -1505,6 +1518,7 @@ class QuintessentiaKVPrefixSession:
         self.parked_mtp = None
         self.parked_mtp_committed_len = 0
         self.parked_bytes = 0
+        self.parked_disk_bytes = 0
         self._pending_bridge_h = None
 
     @_optional_session_parking
@@ -1587,35 +1601,76 @@ class QuintessentiaKVPrefixSession:
         release_kv_cache_gpu_buffers(past_key_values)
         if using_cuda:
             torch.cuda.synchronize(execution_device)
+        self._close_parked_disk_files()
         self.parked_backbone = {}
         total_bytes = 0
+        total_disk_bytes = 0
+        disk_store = self.disk_l3_store
+
+        def _park_kv_to_disk(k_t: torch.Tensor, v_t: torch.Tensor, *, is_bshd: bool) -> tuple[Any, int] | None:
+            if disk_store is None or not disk_store.enabled:
+                return None
+            k_b = k_t if is_bshd else k_t.transpose(1, 2).contiguous()
+            v_b = v_t if is_bshd else v_t.transpose(1, 2).contiguous()
+            b, s, h, d = k_b.shape
+            dv = int(v_b.shape[3])
+            lf = disk_store.create_layer_file(b=b, h=h, d=d, dv=dv, dtype=k_b.dtype, tag="park")
+            lf.write_tokens(0, k_b, v_b)
+            return lf, int(s)
+
         for l_idx, l_cache in enumerate(past_key_values.layers):
             entry: dict[str, Any] = {}
-            bshd_pair = l_cache.export_bshd_slices() if hasattr(l_cache, "export_bshd_slices") else None
-            if bshd_pair is not None:
-                backing = l_cache.export_bshd_backing() if hasattr(l_cache, "export_bshd_backing") else None
-                entry["keys"] = _detach_park_cpu(bshd_pair[0], allow_pin)
-                entry["values"] = _detach_park_cpu(bshd_pair[1], allow_pin)
-                entry["layout"] = "bshd"
-                if (
-                    backing is not None
-                    and entry["keys"].data_ptr() == backing[0].data_ptr()
-                    and entry["values"].data_ptr() == backing[1].data_ptr()
-                ):
-                    # Preserve full preallocated backing handle (0 extra bytes: same pooled storage)
-                    # so unpark_to_gpu can adopt it zero-copy without 2x RAM pool duplication!
-                    entry["_backing_k"] = backing[0]
-                    entry["_backing_v"] = backing[1]
-                total_bytes += entry["keys"].nbytes + entry["values"].nbytes
+            disk_handle = l_cache.export_disk_handle() if hasattr(l_cache, "export_disk_handle") else None
+            if disk_handle is not None:
+                lf, seq_n = disk_handle
+                entry["disk_l3"] = lf
+                entry["disk_seq_len"] = seq_n
+                total_disk_bytes += lf.disk_bytes
                 l_cache.reset()
-            elif getattr(l_cache, "keys", None) is not None and l_cache.keys.numel() > 0:
-                entry["keys"] = _detach_park_cpu(l_cache.keys, allow_pin)
-                entry["values"] = _detach_park_cpu(l_cache.values, allow_pin)
-                total_bytes += entry["keys"].nbytes + entry["values"].nbytes
-                if getattr(l_cache, "is_quintessentia_pinned_layer", False) or getattr(
-                    l_cache, "is_quintessentia_prealloc_layer", False
-                ):
+            else:
+                bshd_pair = l_cache.export_bshd_slices() if hasattr(l_cache, "export_bshd_slices") else None
+                if bshd_pair is not None:
+                    backing = l_cache.export_bshd_backing() if hasattr(l_cache, "export_bshd_backing") else None
+                    try:
+                        entry["keys"] = _detach_park_cpu(bshd_pair[0], allow_pin)
+                        entry["values"] = _detach_park_cpu(bshd_pair[1], allow_pin)
+                        entry["layout"] = "bshd"
+                        if (
+                            backing is not None
+                            and entry["keys"].data_ptr() == backing[0].data_ptr()
+                            and entry["values"].data_ptr() == backing[1].data_ptr()
+                        ):
+                            # Preserve full preallocated backing handle (0 extra bytes: same pooled storage)
+                            # so unpark_to_gpu can adopt it zero-copy without 2x RAM pool duplication!
+                            entry["_backing_k"] = backing[0]
+                            entry["_backing_v"] = backing[1]
+                        total_bytes += entry["keys"].nbytes + entry["values"].nbytes
+                    except (PoolExhausted, MemoryError):
+                        entry.pop("keys", None)
+                        entry.pop("values", None)
+                        spilled = _park_kv_to_disk(bshd_pair[0], bshd_pair[1], is_bshd=True)
+                        if spilled is None:
+                            raise
+                        entry["disk_l3"], entry["disk_seq_len"] = spilled
+                        total_disk_bytes += spilled[0].disk_bytes
                     l_cache.reset()
+                elif getattr(l_cache, "keys", None) is not None and l_cache.keys.numel() > 0:
+                    try:
+                        entry["keys"] = _detach_park_cpu(l_cache.keys, allow_pin)
+                        entry["values"] = _detach_park_cpu(l_cache.values, allow_pin)
+                        total_bytes += entry["keys"].nbytes + entry["values"].nbytes
+                    except (PoolExhausted, MemoryError):
+                        entry.pop("keys", None)
+                        entry.pop("values", None)
+                        spilled = _park_kv_to_disk(l_cache.keys, l_cache.values, is_bshd=False)
+                        if spilled is None:
+                            raise
+                        entry["disk_l3"], entry["disk_seq_len"] = spilled
+                        total_disk_bytes += spilled[0].disk_bytes
+                    if getattr(l_cache, "is_quintessentia_pinned_layer", False) or getattr(
+                        l_cache, "is_quintessentia_prealloc_layer", False
+                    ):
+                        l_cache.reset()
             # Sliding KV tensors only retain a window, not the absolute position.
             if hasattr(l_cache, "cumulative_length"):
                 entry["cumulative_length"] = int(l_cache.cumulative_length)
@@ -1657,6 +1712,7 @@ class QuintessentiaKVPrefixSession:
             torch.cuda.synchronize(execution_device)
         self.park_ms = (time.perf_counter() - t0) * 1000.0
         self.parked_bytes = total_bytes
+        self.parked_disk_bytes = total_disk_bytes
         return self.park_ms
 
     def can_truncate_parked_prefix(self) -> bool:
@@ -1683,9 +1739,18 @@ class QuintessentiaKVPrefixSession:
             self.unfed_tail = []
             return True
         total_bytes = 0
+        total_disk_bytes = 0
         assert self.parked_backbone is not None
         for entry in self.parked_backbone.values():
-            if "keys" in entry and "values" in entry:
+            if "disk_l3" in entry:
+                lf = entry["disk_l3"]
+                cur_n = int(entry.get("disk_seq_len", lf.seq_len))
+                if cur_n < n:
+                    return False
+                lf.truncate(n)
+                entry["disk_seq_len"] = n
+                total_disk_bytes += lf.disk_bytes
+            elif "keys" in entry and "values" in entry:
                 is_bshd = entry.get("layout") == "bshd"
                 k_t = entry["keys"]
                 v_t = entry["values"]
@@ -1704,6 +1769,7 @@ class QuintessentiaKVPrefixSession:
         self.fed = list(self.fed[:n])
         self.unfed_tail = []
         self.parked_bytes = total_bytes
+        self.parked_disk_bytes = total_disk_bytes
         return True
 
     def kv_prefix_reuse(self, new_prompt_ids: list[int], *, allow_truncate: bool = True) -> int:
@@ -1747,12 +1813,14 @@ class QuintessentiaKVPrefixSession:
                 device=device,
                 disable_prefetch=disable_prefetch,
                 offload_layer_count=offload_layer_count,
+                disk_l3_store=self.disk_l3_store,
             )
         else:
             past = DynamicCache(config=tcfg)
         parked_map = self.parked_backbone or {}
         self.parked_backbone = None
         self.parked_bytes = 0
+        self.parked_disk_bytes = 0
         try:
             # Pass 1: unpark GPU-resident & recurrent layers FIRST so their parked Host RAM buffers
             # are freed and coalesced in the fixed RAM pool BEFORE Pass 2 allocates/grows CPU offload layers!
@@ -1768,7 +1836,22 @@ class QuintessentiaKVPrefixSession:
             def _restore_layer(l_idx: int, entry: dict[str, Any]) -> None:
                 if l_idx < len(past.layers):
                     l_cache = past.layers[l_idx]
-                    if "keys" in entry:
+                    if "disk_l3" in entry:
+                        lf = entry.pop("disk_l3")
+                        seq_n = int(entry.pop("disk_seq_len", lf.seq_len))
+                        if hasattr(l_cache, "adopt_disk_handle") and l_cache.adopt_disk_handle(lf, seq_n, device):
+                            pass
+                        elif hasattr(l_cache, "seed_from_cpu_tensors"):
+                            k_cpu, v_cpu = lf.read_dequantized_cpu(seq_n)
+                            lf.close()
+                            l_cache.seed_from_cpu_tensors(k_cpu, v_cpu, device, is_bshd=True)
+                        else:
+                            k_cpu, v_cpu = lf.read_dequantized_cpu(seq_n)
+                            lf.close()
+                            k_gpu = k_cpu.transpose(1, 2).contiguous().to(device, non_blocking=True)
+                            v_gpu = v_cpu.transpose(1, 2).contiguous().to(device, non_blocking=True)
+                            l_cache.update(k_gpu, v_gpu)
+                    elif "keys" in entry:
                         is_bshd = entry.get("layout") == "bshd"
                         bk = entry.pop("_backing_k", None)
                         bv = entry.pop("_backing_v", None)
@@ -1868,6 +1951,13 @@ class QuintessentiaKVPrefixSession:
                     if pool is not None:
                         pool.reclaim()
         except BaseException:
+            for entry in parked_map.values():
+                lf = entry.pop("disk_l3", None)
+                if lf is not None:
+                    try:
+                        lf.close()
+                    except Exception:
+                        pass
             parked_map.clear()
             del past
             self.reset()
@@ -3490,7 +3580,8 @@ class QuintessentiaUnifiedEngine:
         from .kv_offload import enable_zero_copy_gqa_sdpa
         enable_zero_copy_gqa_sdpa()
         self.kv_offload_enabled = True
-        self.session = QuintessentiaKVPrefixSession()
+        self._kv_disk_l3_store: Any = None
+        self.session = QuintessentiaKVPrefixSession(disk_l3_store=self._get_kv_disk_l3_store())
         self._session_messages: list[dict[str, Any]] = []
         self._session_prompt_messages: list[dict[str, Any]] = []
         self._session_last_tool_calls: list[dict[str, Any]] = []
@@ -3757,7 +3848,8 @@ class QuintessentiaUnifiedEngine:
         from .kv_offload import enable_zero_copy_gqa_sdpa
         enable_zero_copy_gqa_sdpa()
         self.kv_offload_enabled = True
-        self.session = QuintessentiaKVPrefixSession()
+        self._kv_disk_l3_store = None
+        self.session = QuintessentiaKVPrefixSession(disk_l3_store=self._get_kv_disk_l3_store())
         self._session_messages = []
         self._session_prompt_messages = []
         self._session_last_tool_calls = []
@@ -4089,6 +4181,18 @@ class QuintessentiaUnifiedEngine:
             max_active_tokens=max_ctx,
         )
 
+    def _get_kv_disk_l3_store(self) -> Any:
+        from .kv_disk_l3 import TempDiskKVL3Store, is_kv_disk_l3_enabled
+        if not is_kv_disk_l3_enabled():
+            return None
+        store = getattr(self, "_kv_disk_l3_store", None)
+        if store is None:
+            store = TempDiskKVL3Store(enabled=True)
+            self._kv_disk_l3_store = store
+            if getattr(self, "session", None) is not None:
+                self.session.disk_l3_store = store
+        return store
+
     def reset_session(self, *, clear_ledger: bool = True) -> None:
         self.session.reset()
         self._session_messages.clear()
@@ -4416,18 +4520,18 @@ class QuintessentiaUnifiedEngine:
             except Exception:
                 pcie_gb_s = None
 
-        # Warm up lazy Q1 cube carving / CUDA kernels with a tiny 12-token pass so the 512-token
-        # measurement reflects steady-state chunk workspace and speed (and keeps first user turn instant).
+        # Warm up lazy Q1 cube carving / CUDA Graph capture with a short 4-token decode pass so the
+        # subsequent chunk probe measures steady-state prefill workspace (not one-time graph capture).
         hb = getattr(self, "_hud_beacon", None)
         cal_ctx = hb.calibration_scope(self) if (hb is not None and hasattr(hb, "calibration_scope")) else contextlib.nullcontext()
         try:
             with cal_ctx:
                 for _ in self.stream_chat(
                     [{"role": "user", "content": "OK"}],
-                    max_new_tokens=2,
+                    max_new_tokens=4,
                     enable_thinking=False,
                     use_session_cache=False,
-                    stop_on_eos=True,
+                    stop_on_eos=False,
                     temperature=0.0,
                 ):
                     pass
@@ -4435,6 +4539,7 @@ class QuintessentiaUnifiedEngine:
                 if is_cuda:
                     torch.cuda.synchronize(dev)
                     torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats(dev)
 
                 base_alloc_mib = (
                     round(torch.cuda.memory_allocated(dev) / MiB, 2) if is_cuda else 0.0
@@ -4697,6 +4802,7 @@ class QuintessentiaUnifiedEngine:
 
         def _unpark_for(full_ids: list[int], reused: int) -> tuple[Any, float]:
             target_len = len(full_ids) + min(2048, max(0, int(max_new_tokens)))
+            self._get_kv_disk_l3_store()
             use_managed, n_offload, disable_pf = plan_kv_cache(self, target_len, device=self.device)
             return self.session.unpark_to_gpu(
                 self.device,
@@ -5011,6 +5117,7 @@ class QuintessentiaUnifiedEngine:
                     device=self.engine.device,
                     disable_prefetch=disable_pf,
                     offload_layer_count=n_offload,
+                    disk_l3_store=self._get_kv_disk_l3_store(),
                 )
         picked = -1
         phase_ref = ["prefill"]
@@ -5947,6 +6054,12 @@ class QuintessentiaUnifiedEngine:
             if getattr(self, "session", None) is not None:
                 # Preserve disk Token Ledger across clean engine shutdown / server restart!
                 self.reset_session(clear_ledger=False)
+            if getattr(self, "_kv_disk_l3_store", None) is not None:
+                try:
+                    self._kv_disk_l3_store.close()
+                except Exception:
+                    pass
+                self._kv_disk_l3_store = None
             if getattr(self, "survivor_tracker", None) is not None:
                 self.survivor_tracker.close()
                 self.survivor_tracker = None

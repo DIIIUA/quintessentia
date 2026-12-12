@@ -17,7 +17,14 @@ Eliminates three major long-context bottlenecks on consumer GPUs (4-16 GB):
 """
 from __future__ import annotations
 
-from .host_memory_pool import active_pool, pooled_empty
+from .host_memory_pool import PoolExhausted, active_pool, pooled_empty
+from .kv_disk_l3 import (
+    DiskKVLayerFile,
+    TempDiskKVL3Store,
+    _SharedDiskHostStaging,
+    get_default_kv_disk_store,
+    is_kv_disk_l3_enabled,
+)
 
 import os
 from typing import Any
@@ -153,6 +160,9 @@ def plan_kv_cache(
     else:
         base_guard = max(int(total_b * 0.05), 192 * _MIB)
     os_guard = int(base_guard * 0.7) if vram_mode == "turbo" else base_guard
+    if avail_vram > (rec_bytes + os_guard) and prefill_ws >= (avail_vram - rec_bytes - os_guard):
+        scale_128 = min(1.0, 128.0 / max(128, prefill_chunk))
+        prefill_ws = min(prefill_ws, max(128 * _MIB, int(prefill_ws * scale_128)))
     safe_kv_vram = max(0, avail_vram - rec_bytes - prefill_ws - os_guard)
 
     toks = max(1, int(total_tokens))
@@ -525,6 +535,9 @@ def _build_kv_classes():
             target_device: torch.device | None = None,
             disable_prefetch: bool = False,
             staging_pool: _SharedGPUStagingPool | None = None,
+            disk_l3_store: TempDiskKVL3Store | None = None,
+            disk_host_staging: _SharedDiskHostStaging | None = None,
+            start_on_disk: bool = False,
         ) -> None:
             super().__init__()
             self._initial_capacity = max(256, int(initial_capacity))
@@ -532,6 +545,10 @@ def _build_kv_classes():
             self._pin_memory = bool(pin_memory)
             self._disable_prefetch = bool(disable_prefetch)
             self._staging_pool = staging_pool
+            self._disk_l3_store = disk_l3_store
+            self._disk_host_staging = disk_host_staging
+            self._start_on_disk = bool(start_on_disk)
+            self._disk_layer: DiskKVLayerFile | None = None
             self.device = target_device
             self._cpu_k: torch.Tensor | None = None
             self._cpu_v: torch.Tensor | None = None
@@ -543,6 +560,43 @@ def _build_kv_classes():
             self.keys = None
             self.values = None
             self.is_initialized = False
+
+        @property
+        def is_disk_backed(self) -> bool:
+            return self._disk_layer is not None
+
+        def _spill_to_disk(
+            self, b: int, h: int, d: int, dv: int, dtype: torch.dtype
+        ) -> bool:
+            """Spill this layer to the self-cleaning temporary Disk L3 store (0 B persistent RAM)."""
+            if self._disk_layer is not None:
+                return True
+            store = self._disk_l3_store
+            if store is None or not store.enabled:
+                return False
+            try:
+                lf = store.create_layer_file(b=b, h=h, d=d, dv=dv, dtype=dtype, tag="kv")
+                if self._cpu_k is not None and self._cpu_v is not None and self._seq_len > 0:
+                    if self.device is not None and self.device.type == "cuda":
+                        torch.cuda.synchronize(self.device)
+                    lf.write_tokens(
+                        0,
+                        self._cpu_k[:, :self._seq_len, :, :],
+                        self._cpu_v[:, :self._seq_len, :, :],
+                    )
+            except Exception:
+                return False
+            self._cpu_k = None
+            self._cpu_v = None
+            self._cap = 0
+            self._disk_layer = lf
+            pool = active_pool()
+            if pool is not None:
+                try:
+                    pool.reclaim()
+                except Exception:
+                    pass
+            return True
 
         def set_chunk_pad(self, chunk_pad: int) -> None:
             self._chunk_pad = max(1, int(chunk_pad))
@@ -592,6 +646,10 @@ def _build_kv_classes():
             self, b: int, h: int, need: int, d: int, dtype: torch.dtype, dv: int | None = None
         ) -> None:
             v_dim = d if dv is None else int(dv)
+            if self._disk_layer is not None:
+                return
+            if self._start_on_disk and self._spill_to_disk(b, h, d, v_dim, dtype):
+                return
             if (
                 self._cpu_k is not None
                 and self._cpu_v is not None
@@ -607,24 +665,41 @@ def _build_kv_classes():
             else:
                 new_cap = max(need, self._cap + max(4096, self._cap // 2))
             pool = active_pool()
+            elem_b = torch.empty((), dtype=dtype).element_size()
+            per_tok_pair_b = max(1, int(b * h * (d + v_dim) * elem_b))
             if pool is not None:
-                elem_b = torch.empty((), dtype=dtype).element_size()
-                per_tok_pair_b = max(1, int(b * h * (d + v_dim) * elem_b))
                 io_reserve = min(32 * _MIB, max(0, int(pool.capacity) // 16))
                 # Use 256-token granularity inside a fixed RAM pool so QuintessentiaOffloadedKVCache's
                 # fair-share per-layer initial_capacity is honored without layer 0 rounding up and starving layer N-1.
                 step = 256
                 cand_cap = ((new_cap + step - 1) // step) * step
-                if cand_cap > need and (cand_cap * per_tok_pair_b) > max(0, int(pool.available_bytes) - io_reserve):
+                avail_for_kv = max(0, int(pool.available_bytes) - io_reserve)
+                if cand_cap > need and (cand_cap * per_tok_pair_b) > avail_for_kv:
                     tight = ((need + 255) // 256) * 256
-                    if (tight * per_tok_pair_b) <= max(0, int(pool.available_bytes) - io_reserve):
+                    if (tight * per_tok_pair_b) <= avail_for_kv:
                         cand_cap = tight
                     else:
                         cand_cap = max(1, int(need))
+                if (cand_cap * per_tok_pair_b) > avail_for_kv and self._spill_to_disk(b, h, d, v_dim, dtype):
+                    return
                 new_cap = cand_cap
             else:
                 new_cap = ((new_cap + 1023) // 1024) * 1024
-            nk, nv = self._alloc_cpu_pair(b, h, new_cap, d, dtype, dv=v_dim)
+                if self._disk_l3_store is not None and self._disk_l3_store.enabled:
+                    need_b = new_cap * per_tok_pair_b
+                    avail_ram = _available_host_ram_bytes()
+                    if avail_ram > 0 and (avail_ram - need_b) < int(1.0 * _GIB):
+                        empty_host_pinned_cache()
+                        avail_ram = _available_host_ram_bytes()
+                        if avail_ram > 0 and (avail_ram - need_b) < int(1.0 * _GIB):
+                            if self._spill_to_disk(b, h, d, v_dim, dtype):
+                                return
+            try:
+                nk, nv = self._alloc_cpu_pair(b, h, new_cap, d, dtype, dv=v_dim)
+            except (PoolExhausted, MemoryError, RuntimeError):
+                if self._spill_to_disk(b, h, d, v_dim, dtype):
+                    return
+                raise
             if self._cpu_k is not None and self._seq_len > 0:
                 if self.device is not None and self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
@@ -663,6 +738,16 @@ def _build_kv_classes():
                 v_bshd = v_cpu.transpose(1, 2)
             self.device = target_device
             self._ensure_cpu_capacity(b, h, seq_len + self._chunk_pad, d, k_bshd.dtype, dv=dv)
+            if self._disk_layer is not None:
+                self._disk_layer.write_tokens(0, k_bshd, v_bshd)
+                self._seq_len = int(seq_len)
+                self._gpu_k_buf = None
+                self._gpu_v_buf = None
+                self._prefetched_len = 0
+                self.keys = None
+                self.values = None
+                self.is_initialized = True
+                return
             assert self._cpu_k is not None and self._cpu_v is not None
             self._cpu_k[:, :seq_len, :, :].copy_(k_bshd)
             self._cpu_v[:, :seq_len, :, :].copy_(v_bshd)
@@ -675,9 +760,53 @@ def _build_kv_classes():
             self.is_initialized = True
 
         def export_bshd_slices(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+            if self._disk_layer is not None and self._seq_len > 0:
+                return self._disk_layer.read_dequantized_cpu(self._seq_len)
             if self._cpu_k is None or self._cpu_v is None or self._seq_len <= 0:
                 return None
             return self._cpu_k[:, :self._seq_len, :, :], self._cpu_v[:, :self._seq_len, :, :]
+
+        def export_disk_handle(self) -> tuple[DiskKVLayerFile, int] | None:
+            """Transfer ownership of the temporary Disk L3 file handle zero-copy (for session parking)."""
+            if self._disk_layer is None or self._seq_len <= 0:
+                return None
+            lf = self._disk_layer
+            n = int(self._seq_len)
+            self._disk_layer = None
+            self._seq_len = 0
+            self._gpu_k_buf = None
+            self._gpu_v_buf = None
+            self._prefetched_len = 0
+            self.keys = None
+            self.values = None
+            self.is_initialized = False
+            return lf, n
+
+        def adopt_disk_handle(
+            self,
+            lf: DiskKVLayerFile,
+            seq_len: int,
+            target_device: torch.device,
+        ) -> bool:
+            """Adopt a parked Disk L3 layer file handle zero-copy (`0 B` RAM, `0 ms` copy)."""
+            n = int(seq_len)
+            if lf is None or n <= 0:
+                return False
+            if self._disk_layer is not None and self._disk_layer is not lf:
+                self._disk_layer.close()
+            self._cpu_k = None
+            self._cpu_v = None
+            self._cap = 0
+            self._disk_layer = lf
+            self.device = target_device
+            self._seq_len = n
+            self._gpu_k_buf = None
+            self._gpu_v_buf = None
+            self._prefetched_len = 0
+            self.keys = None
+            self.values = None
+            self.is_initialized = True
+            return True
 
         def export_bshd_backing(self) -> tuple[torch.Tensor, torch.Tensor, int] | None:
             if self._cpu_k is None or self._cpu_v is None or self._seq_len <= 0:
@@ -721,11 +850,10 @@ def _build_kv_classes():
             return True
 
         def promote_to_gpu(self, extra_pad: int = 512) -> PreallocatedGPUDynamicLayer | None:
-            """Promote this pinned-RAM layer into a resident GDDR6 `PreallocatedGPUDynamicLayer`."""
+            """Promote this pinned-RAM or Disk-L3 layer into a resident GDDR6 `PreallocatedGPUDynamicLayer`."""
             if (
                 not self.is_initialized
-                or self._cpu_k is None
-                or self._cpu_v is None
+                or (self._cpu_k is None and self._disk_layer is None)
                 or self.device is None
                 or self.device.type != "cuda"
             ):
@@ -736,17 +864,37 @@ def _build_kv_classes():
                 target_device=self.device,
             )
             if n > 0:
-                gpu_layer.seed_from_cpu_tensors(
-                    self._cpu_k[:, :n, :, :],
-                    self._cpu_v[:, :n, :, :],
-                    self.device,
-                    is_bshd=True,
-                )
+                if self._disk_layer is not None:
+                    lf = self._disk_layer
+                    gpu_layer.device = self.device
+                    gpu_layer._ensure_gpu_capacity(
+                        lf.b, lf.h, max(n, gpu_layer._initial_capacity), lf.d, lf.dtype, self.device, dv=lf.dv
+                    )
+                    assert gpu_layer._gpu_k is not None and gpu_layer._gpu_v is not None
+                    lf.read_into_gpu_slices(n, gpu_layer._gpu_k, gpu_layer._gpu_v, host_staging=self._disk_host_staging)
+                    gpu_layer._seq_len = int(n)
+                    gpu_layer.keys = gpu_layer._gpu_k[:, :n, :, :].transpose(1, 2)
+                    gpu_layer.values = gpu_layer._gpu_v[:, :n, :, :].transpose(1, 2)
+                    gpu_layer.is_initialized = True
+                else:
+                    assert self._cpu_k is not None and self._cpu_v is not None
+                    gpu_layer.seed_from_cpu_tensors(
+                        self._cpu_k[:, :n, :, :],
+                        self._cpu_v[:, :n, :, :],
+                        self.device,
+                        is_bshd=True,
+                    )
             self.reset()
             return gpu_layer
 
         def active_kv_bytes(self) -> int:
-            if self._cpu_k is None or self._cpu_v is None or self._seq_len <= 0:
+            if self._seq_len <= 0:
+                return 0
+            if self._disk_layer is not None:
+                lf = self._disk_layer
+                elem_b = torch.empty((), dtype=lf.dtype).element_size()
+                return int(lf.b * lf.h * (lf.d + lf.dv) * elem_b) * self._seq_len
+            if self._cpu_k is None or self._cpu_v is None:
                 return 0
             per_tok = int(
                 self._cpu_k.shape[0]
@@ -761,8 +909,7 @@ def _build_kv_classes():
                 (self._disable_prefetch and not force)
                 or not self.is_initialized
                 or self._seq_len <= 0
-                or self._cpu_k is None
-                or self._cpu_v is None
+                or (self._cpu_k is None and self._disk_layer is None)
                 or self.device is None
                 or self.device.type != "cuda"
             ):
@@ -770,6 +917,21 @@ def _build_kv_classes():
             n = self._seq_len
             if self._gpu_k_buf is not None and self._prefetched_len == n:
                 return
+            if self._disk_layer is not None:
+                lf = self._disk_layer
+                gpu_need = n + self._chunk_pad
+                try:
+                    gk, gv = self._acquire_gpu_staging(lf.b, lf.h, gpu_need, lf.d, lf.dtype, self.device, dv=lf.dv)
+                except torch.cuda.OutOfMemoryError:
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    return
+                lf.read_into_gpu_slices(n, gk, gv, host_staging=self._disk_host_staging)
+                self._gpu_k_buf = gk
+                self._gpu_v_buf = gv
+                self._prefetched_len = n
+                return
+            assert self._cpu_k is not None and self._cpu_v is not None
             b, _, h, d = self._cpu_k.shape
             dv = int(self._cpu_v.shape[3])
             gpu_need = n + self._chunk_pad
@@ -799,11 +961,43 @@ def _build_kv_classes():
             old_len = self._seq_len
             new_len = old_len + q_len
             self._ensure_cpu_capacity(b, h, new_len, d, key_states.dtype, dv=dv)
-            assert self._cpu_k is not None and self._cpu_v is not None
 
-            # Make tiny new q_len slice contiguous in BSHD on GPU before async D2H DMA
+            # Make tiny new q_len slice contiguous in BSHD on GPU before async D2H DMA / Disk L3 append
             k_new_bshd = key_states.transpose(1, 2).contiguous()
             v_new_bshd = value_states.transpose(1, 2).contiguous()
+
+            if self._disk_layer is not None:
+                self._disk_layer.write_tokens(old_len, k_new_bshd, v_new_bshd)
+                if old_len == 0:
+                    out_k = key_states
+                    out_v = value_states
+                elif (
+                    self._gpu_k_buf is not None
+                    and self._prefetched_len == old_len
+                    and self._same_device(self._gpu_k_buf.device, dev)
+                    and self._gpu_k_buf.shape[1] >= new_len
+                ):
+                    self._gpu_k_buf[:, old_len:new_len, :, :].copy_(k_new_bshd)
+                    self._gpu_v_buf[:, old_len:new_len, :, :].copy_(v_new_bshd)
+                    out_k = self._gpu_k_buf[:, :new_len, :, :].transpose(1, 2)
+                    out_v = self._gpu_v_buf[:, :new_len, :, :].transpose(1, 2)
+                else:
+                    gk, gv = self._acquire_gpu_staging(b, h, new_len, d, key_states.dtype, dev, dv=dv)
+                    if self._gpu_k_buf is not None and self._prefetched_len == old_len and self._same_device(self._gpu_k_buf.device, dev):
+                        gk[:, :old_len, :, :].copy_(self._gpu_k_buf[:, :old_len, :, :])
+                        gv[:, :old_len, :, :].copy_(self._gpu_v_buf[:, :old_len, :, :])
+                    else:
+                        self._disk_layer.read_into_gpu_slices(old_len, gk, gv, host_staging=self._disk_host_staging)
+                    gk[:, old_len:new_len, :, :].copy_(k_new_bshd)
+                    gv[:, old_len:new_len, :, :].copy_(v_new_bshd)
+                    out_k = gk[:, :new_len, :, :].transpose(1, 2)
+                    out_v = gv[:, :new_len, :, :].transpose(1, 2)
+                self._seq_len = new_len
+                self.keys = out_k
+                self.values = out_v
+                return out_k, out_v
+
+            assert self._cpu_k is not None and self._cpu_v is not None
             nb_d2h = self._cpu_k.is_pinned() and dev.type == "cuda"
             self._cpu_k[:, old_len:new_len, :, :].copy_(k_new_bshd, non_blocking=nb_d2h)
             self._cpu_v[:, old_len:new_len, :, :].copy_(v_new_bshd, non_blocking=nb_d2h)
@@ -844,7 +1038,10 @@ def _build_kv_classes():
             self._gpu_k_buf = None
             self._gpu_v_buf = None
             self._prefetched_len = 0
-            if self._cpu_k is not None:
+            if self._disk_layer is not None:
+                self.keys = None
+                self.values = None
+            elif self._cpu_k is not None:
                 self.keys = self._cpu_k[:, :self._seq_len, :, :].transpose(1, 2)
                 self.values = self._cpu_v[:, :self._seq_len, :, :].transpose(1, 2)
 
@@ -859,9 +1056,17 @@ def _build_kv_classes():
             if tokens_to_remove == 0 or not self.is_initialized:
                 return
             self._seq_len = max(0, self._seq_len - abs(tokens_to_remove))
+            if self._disk_layer is not None:
+                self._disk_layer.truncate(self._seq_len)
             self.offload()
 
         def reset(self) -> None:
+            if self._disk_layer is not None:
+                try:
+                    self._disk_layer.close()
+                except Exception:
+                    pass
+                self._disk_layer = None
             self._cpu_k = None
             self._cpu_v = None
             self._cap = 0
@@ -889,6 +1094,7 @@ def _build_kv_classes():
             device: torch.device | None = None,
             disable_prefetch: bool = False,
             offload_layer_count: int | None = None,
+            disk_l3_store: TempDiskKVL3Store | None = None,
         ) -> None:
             use_cuda = bool(device is not None and device.type == "cuda" and torch.cuda.is_available())
             will_offload = bool(use_cuda and (offload_layer_count is None or offload_layer_count > 0))
@@ -903,6 +1109,12 @@ def _build_kv_classes():
             self._pin_memory = bool(pin_memory)
             self._disable_prefetch = bool(disable_prefetch)
             self.promoted_layers_count: int = 0
+            self._disk_l3_store = (
+                disk_l3_store
+                if disk_l3_store is not None
+                else (get_default_kv_disk_store() if is_kv_disk_l3_enabled() else None)
+            )
+            self._disk_host_staging = _SharedDiskHostStaging(pin_memory=False)
             self._staging_pool = _SharedGPUStagingPool(
                 num_slots=1 if disable_prefetch else 2,
                 initial_capacity=self._initial_capacity,
@@ -914,6 +1126,8 @@ def _build_kv_classes():
                 target_device=device,
                 disable_prefetch=self._disable_prefetch,
                 staging_pool=self._staging_pool,
+                disk_l3_store=self._disk_l3_store,
+                disk_host_staging=self._disk_host_staging,
             )
             if self.layers:
                 dyn_indices = [idx for idx, layer in enumerate(self.layers) if type(layer) is DynamicLayer]
@@ -921,21 +1135,32 @@ def _build_kv_classes():
                 n_off = n_dyn if offload_layer_count is None else max(0, min(n_dyn, int(offload_layer_count)))
                 n_gpu = n_dyn - n_off
                 offload_kwargs = dict(self._offload_kwargs)
-                if n_off > 0:
+                n_ram_off = n_off
+                if n_off > 0 and config is not None:
                     pool = active_pool()
-                    if pool is not None and config is not None:
-                        cfg_d = _extract_text_config_dict(config)
-                        kv_per_tok, _, _ = _kv_geometry_from_config_dict(cfg_d)
-                        n_full_cfg = max(1, _count_full_attention_layers(cfg_d))
-                        per_layer_tok_b = (kv_per_tok // n_full_cfg) if kv_per_tok else 0
-                        if per_layer_tok_b > 0:
-                            io_reserve = min(32 * _MIB, max(0, int(pool.capacity) // 16))
-                            usable_pool = max(0, int(pool.available_bytes) - io_reserve)
-                            max_fit_tok = (usable_pool // max(1, n_off * per_layer_tok_b))
-                            max_fit_cap = max(256, (max_fit_tok // 256) * 256)
-                            if max_fit_cap < offload_kwargs["initial_capacity"]:
-                                offload_kwargs["initial_capacity"] = max_fit_cap
-                # Keep the first `n_gpu` attention layers in GDDR6; place only overflow layers in pinned RAM.
+                    cfg_d = _extract_text_config_dict(config)
+                    kv_per_tok, _, _ = _kv_geometry_from_config_dict(cfg_d)
+                    n_full_cfg = max(1, _count_full_attention_layers(cfg_d))
+                    per_layer_tok_b = (kv_per_tok // n_full_cfg) if kv_per_tok else 0
+                    if pool is not None and per_layer_tok_b > 0:
+                        io_reserve = min(32 * _MIB, max(0, int(pool.capacity) // 16))
+                        usable_pool = max(0, int(pool.available_bytes) - io_reserve)
+                        max_fit_tok = usable_pool // max(1, n_off * per_layer_tok_b)
+                        max_fit_cap = max(256, (max_fit_tok // 256) * 256)
+                        if max_fit_tok < 256 and self._disk_l3_store is not None and self._disk_l3_store.enabled:
+                            # Pool cannot even hold minimal slices for all layers: put fit layers in RAM, rest on Disk L3.
+                            per_layer_need = max(1, self._initial_capacity * per_layer_tok_b)
+                            n_ram_off = max(0, min(n_off, usable_pool // per_layer_need))
+                        elif max_fit_cap < offload_kwargs["initial_capacity"]:
+                            offload_kwargs["initial_capacity"] = max_fit_cap
+                    elif pool is None and per_layer_tok_b > 0 and self._disk_l3_store is not None and self._disk_l3_store.enabled:
+                        avail_ram = _available_host_ram_bytes()
+                        if avail_ram > 0:
+                            safe_ram = max(0, int((avail_ram - int(1.5 * _GIB)) * 0.65))
+                            per_layer_need = max(1, self._initial_capacity * per_layer_tok_b)
+                            if (n_off * per_layer_need) > safe_ram:
+                                n_ram_off = max(0, min(n_off, safe_ram // per_layer_need))
+                # Keep the first `n_gpu` attention layers in GDDR6; next `n_ram_off` in RAM; overflow in Disk L3.
                 for rank, idx in enumerate(dyn_indices):
                     if rank < n_gpu and use_cuda:
                         self.layers[idx] = PreallocatedGPUDynamicLayer(
@@ -943,7 +1168,11 @@ def _build_kv_classes():
                             target_device=device,
                         )
                     else:
-                        self.layers[idx] = PinnedOffloadedDynamicLayer(**offload_kwargs)
+                        off_rank = rank - n_gpu
+                        l_kw = dict(offload_kwargs)
+                        if off_rank >= n_ram_off:
+                            l_kw["start_on_disk"] = True
+                        self.layers[idx] = PinnedOffloadedDynamicLayer(**l_kw)
                 if n_off == 0:
                     self.offloading = False
                     self._staging_pool.release_all()
@@ -1135,6 +1364,14 @@ def _build_kv_classes():
                 self.layers[rem_off[0]]._disable_prefetch = True
             return promoted
 
+        @property
+        def disk_kv_layer_count(self) -> int:
+            return sum(
+                1
+                for layer in self.layers
+                if isinstance(layer, PinnedOffloadedDynamicLayer) and layer.is_disk_backed
+            )
+
         def release_gpu_buffers(self) -> None:
             if getattr(self, "prefetch_stream", None) is not None and torch.cuda.is_available():
                 try:
@@ -1145,12 +1382,20 @@ def _build_kv_classes():
                 if isinstance(layer, PinnedOffloadedDynamicLayer):
                     layer.offload()
             self._staging_pool.release_all()
+            self._disk_host_staging.release()
 
         def host_kv_bytes(self) -> int:
             total = 0
             for layer in self.layers:
                 if isinstance(layer, PinnedOffloadedDynamicLayer) and layer._cpu_k is not None:
                     total += int(layer._cpu_k.nbytes + layer._cpu_v.nbytes)
+            return total
+
+        def disk_kv_bytes(self) -> int:
+            total = 0
+            for layer in self.layers:
+                if isinstance(layer, PinnedOffloadedDynamicLayer) and layer._disk_layer is not None:
+                    total += int(layer._disk_layer.disk_bytes)
             return total
 
     return PreallocatedGPUDynamicLayer, PinnedOffloadedDynamicLayer, QuintessentiaOffloadedKVCache
@@ -1190,6 +1435,7 @@ def make_offloaded_kv_cache(
     device: torch.device | None = None,
     disable_prefetch: bool = False,
     offload_layer_count: int | None = None,
+    disk_l3_store: TempDiskKVL3Store | None = None,
 ) -> Any:
     """Create a `QuintessentiaOffloadedKVCache` drop-in hybrid replacement for `DynamicCache`."""
     _, _, CacheCls = _get_classes()
@@ -1202,6 +1448,7 @@ def make_offloaded_kv_cache(
         device=device,
         disable_prefetch=disable_prefetch,
         offload_layer_count=offload_layer_count,
+        disk_l3_store=disk_l3_store,
     )
 
 

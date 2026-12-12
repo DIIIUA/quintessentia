@@ -367,14 +367,20 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
             else:
                 base_guard = max(int(total_vram * 0.05), 192 * _MIB)
             os_guard = int(base_guard * 0.7) if vram_mode == "turbo" else base_guard
-            avail_kv_bytes = max(0, avail_vram - rec_bytes - prefill_ws - os_guard)
+            # When full-chunk prefill workspace alone exceeds headroom, `_effective_prefill_chunk`
+            # dynamically steps down to 128 tokens, shrinking activation workspace proportionally.
+            eff_prefill_ws = prefill_ws
+            if avail_vram > (rec_bytes + os_guard) and prefill_ws >= (avail_vram - rec_bytes - os_guard):
+                scale_128 = min(1.0, 128.0 / max(128, prefill_chunk))
+                eff_prefill_ws = min(prefill_ws, max(128 * _MIB, int(prefill_ws * scale_128)))
+            avail_kv_bytes = max(0, avail_vram - rec_bytes - eff_prefill_ws - os_guard)
             # PreallocatedGPUDynamicLayer needs ~1.06x memory (zero torch.cat 2x growth).
             fast_vram_ctx_raw = int(avail_kv_bytes // max(1, int(kv_per_tok * 1.06)))
             hw_ctx_raw = fast_vram_ctx_raw
             source = "auto_vram"
 
-            # When automatic layer-wise pinned-RAM KV offloading is enabled, only 2 active attention
-            # layers (current + async prefetch) need VRAM at once; total KV lives in Host RAM.
+            # When automatic layer-wise pinned-RAM / Disk-L3 KV offloading is enabled, only 1-2 active
+            # attention layers (staging slots) need VRAM at once; total KV lives in Host RAM + temp SSD L3.
             kv_offload_policy = os.environ.get("QUINTESSENTIA_KV_OFFLOAD", "auto").strip().lower()
             if getattr(wrapper, "kv_offload_enabled", False) and kv_offload_policy not in ("0", "false", "never", "off"):
                 layer_types = cfg.get("layer_types") or []
@@ -391,18 +397,33 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
                 n_full = max(1, n_full)
                 avail_ram = _available_host_ram_bytes()
                 from .host_memory_pool import active_pool
+                from .kv_disk_l3 import available_kv_disk_bytes, is_kv_disk_l3_enabled, kv_quant_mode
                 pool = active_pool()
                 if pool is not None:
                     avail_ram = pool.available_bytes
-                if n_full > 2 and avail_ram > 0:
-                    ram_kv_budget = max(0, int(avail_ram * 0.35))
+                disk_l3_on = is_kv_disk_l3_enabled()
+                avail_disk = available_kv_disk_bytes() if disk_l3_on else 0
+                if n_full > 1 and (avail_ram > 0 or avail_disk > 0):
+                    ram_kv_budget = max(0, int(avail_ram * 0.35)) if pool is None else max(0, int(avail_ram * 0.70))
                     ram_ctx = ram_kv_budget // kv_per_tok
+                    # Disk L3 uses INT8 (~2x compression) unless QUINTESSENTIA_KV_QUANT=off.
+                    disk_tok_bytes = max(1, kv_per_tok // 2) if kv_quant_mode() != "off" else kv_per_tok
+                    disk_ctx = avail_disk // disk_tok_bytes if avail_disk > 0 else 0
+                    total_host_ctx = ram_ctx + disk_ctx
                     per_layer_kv = max(1, kv_per_tok // n_full)
-                    vram_two_layer_ctx = avail_kv_bytes // (2 * per_layer_kv)
-                    offload_ctx = min(ram_ctx, vram_two_layer_ctx)
+                    # Tight VRAM uses 1 staging slot (`plan_kv_cache` falls back to 1-slot staging automatically);
+                    # roomy VRAM uses 2 staging slots for async prefetch overlap.
+                    offload_vram_avail = avail_kv_bytes
+                    if offload_vram_avail <= 0 and avail_vram > (rec_bytes + os_guard):
+                        scale_128 = min(1.0, 128.0 / max(128, prefill_chunk))
+                        min_ws = max(96 * _MIB, int(prefill_ws * scale_128))
+                        offload_vram_avail = max(0, avail_vram - rec_bytes - min_ws - int(os_guard * 0.75))
+                    # 1 staging slot holds one full-attention layer in BF16/FP16 (+8% rounding headroom).
+                    vram_one_layer_ctx = offload_vram_avail // max(1, int(per_layer_kv * 1.08))
+                    offload_ctx = min(total_host_ctx, vram_one_layer_ctx)
                     if offload_ctx > hw_ctx_raw:
                         hw_ctx_raw = offload_ctx
-                        source = "auto_vram_offload"
+                        source = "auto_vram_disk_offload" if (disk_ctx > 0 and offload_ctx > ram_ctx) else "auto_vram_offload"
     elif kv_per_tok is not None and kv_per_tok > 0 and dev_type == "cpu":
         avail_ram = _available_host_ram_bytes()
         if avail_ram > 0:
@@ -478,4 +499,6 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
         "context_limit_source": source,
         "context_limit_enforced": False,
         "calibrated": is_calibrated,
+        "kv_disk_l3_enabled": os.environ.get("QUINTESSENTIA_KV_DISK_L3", "auto").strip().lower()
+        not in ("0", "false", "off", "never", "no"),
     }

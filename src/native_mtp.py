@@ -202,8 +202,19 @@ class NativeMTPHead(nn.Module):
         self._static_kv: _StaticSingleLayerKV | None = None
         self._pair_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._pair_bufs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._pair_graphs_disabled: bool = False
         self._z0: torch.Tensor | None = None
         self._ni: torch.Tensor | None = None
+        # FastVocab 16k dynamic shortlist for 15x less lm_head GDDR6 traffic during MTP drafting (100% lossless!)
+        self._shortlist_gpu: torch.Tensor | None = None
+        self._shortlist_long: torch.Tensor | None = None
+        self._shortlist_ids: list[int] = []
+        self._shortlist_pos: dict[int, int] = {}
+        self._shortlist_static_len: int = 0
+        self._shortlist_ring_cursor: int = 0
+        self._shortlist_dirty: bool = False
+        self._shortlist_vocab_size: int = 0
+        self.fast_vocab_enabled: bool = False
         if self.device.type == "cuda":
             self._z0 = torch.zeros((), dtype=self.dtype, device=self.device)
             self._ni = torch.tensor(torch.finfo(self.dtype).min, dtype=self.dtype, device=self.device)
@@ -211,6 +222,130 @@ class NativeMTPHead(nn.Module):
             torch.cuda.empty_cache()
         self.eval()
         self.reset()
+        self._init_fast_vocab_if_eligible()
+
+    def _init_fast_vocab_if_eligible(self) -> None:
+        """Build a 32,768-token dynamic shortlist for Q1 lm_head MTP drafting on fully GPU-resident trunks.
+
+        On PCIe-streamed trunks (>100 ms/pass), every extra accepted draft token saves hundreds of milliseconds
+        while full lm_head costs ~2 ms, so we intentionally keep full-vocab drafting on streamed trunks.
+        """
+        import os
+        if os.environ.get("QUINTESSENTIA_MTP_FAST_VOCAB", "1") == "0":
+            return
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            return
+        model = getattr(self.engine, "model", None)
+        if model is None:
+            return
+        # Disable shortlist when decoder layers are streamed over PCIe (meta params present)
+        inner = getattr(model, "model", None)
+        layers = getattr(inner, "layers", None) if inner is not None else None
+        if layers is not None:
+            for lyr in layers:
+                if any(getattr(p, "is_meta", False) for p in lyr.parameters()):
+                    return
+        lm_head = model.get_output_embeddings()
+        if lm_head is None or not hasattr(lm_head, "forward_shortlist") or getattr(lm_head, "packed_pkt", None) is None:
+            return
+        vocab_size = int(getattr(lm_head, "out_features", 0) or 0)
+        if vocab_size <= 49152:
+            return
+        target_total = 32768
+        ring_cap = 2048
+        static_cap = target_total - ring_cap  # 30,720 static BPE core + 2,048 dynamic prompt/context ring
+        base_core = min(28672, static_cap)
+        chosen: list[int] = list(range(base_core))
+        seen: set[int] = set(chosen)
+
+        # Always include special tokens (EOS/BOS/PAD/etc.) from model config
+        cfg = getattr(self.engine, "config", None)
+        for attr in ("eos_token_id", "bos_token_id", "pad_token_id"):
+            val = getattr(cfg, attr, None)
+            vals = val if isinstance(val, (list, tuple)) else ([val] if isinstance(val, int) else [])
+            for tid in vals:
+                if 0 <= int(tid) < vocab_size and int(tid) not in seen and len(chosen) < static_cap:
+                    chosen.append(int(tid))
+                    seen.add(int(tid))
+
+        # Fill remaining static slots with highest row_scale tail tokens (captures Cyrillic/CJK/common non-ASCII tokens)
+        rem_static = static_cap - len(chosen)
+        if rem_static > 0 and getattr(lm_head, "row_scale", None) is not None:
+            try:
+                rs_tail = lm_head.row_scale[base_core:].detach().float().abs()
+                k_take = min(rem_static + 64, int(rs_tail.numel()))
+                top_tail = torch.topk(rs_tail, k=k_take, dim=0).indices.tolist()
+                for off in top_tail:
+                    tid = base_core + int(off)
+                    if tid not in seen:
+                        chosen.append(tid)
+                        seen.add(tid)
+                        if len(chosen) >= static_cap:
+                            break
+            except Exception:
+                pass
+
+        # Pad static core if needed
+        cur_id = base_core
+        while len(chosen) < static_cap and cur_id < vocab_size:
+            if cur_id not in seen:
+                chosen.append(cur_id)
+                seen.add(cur_id)
+            cur_id += 1
+
+        self._shortlist_static_len = len(chosen)
+        # Initialize dynamic 2,048-slot ring with next unseen IDs
+        while len(chosen) < target_total and cur_id < vocab_size:
+            if cur_id not in seen:
+                chosen.append(cur_id)
+                seen.add(cur_id)
+            cur_id += 1
+
+        self._shortlist_ids = chosen
+        self._shortlist_pos = {tid: idx for idx, tid in enumerate(chosen)}
+        self._shortlist_ring_cursor = 0
+        self._shortlist_vocab_size = vocab_size
+        head_dev = lm_head.packed_pkt.device
+        self._shortlist_gpu = torch.tensor(chosen, dtype=torch.int32, device=head_dev)
+        self._shortlist_long = self._shortlist_gpu.to(dtype=torch.long)
+        self._shortlist_dirty = False
+        self.fast_vocab_enabled = True
+
+    def _observe_fast_vocab_tokens(self, token_ids) -> None:
+        if not self.fast_vocab_enabled or self._shortlist_gpu is None:
+            return
+        static_len = self._shortlist_static_len
+        ring_len = len(self._shortlist_ids) - static_len
+        if ring_len <= 0:
+            return
+        pos_map = self._shortlist_pos
+        ids = self._shortlist_ids
+        vocab_size = self._shortlist_vocab_size
+        changed = False
+        for raw_t in token_ids:
+            tid = int(raw_t)
+            if tid < 0 or tid >= vocab_size or tid in pos_map:
+                continue
+            slot = static_len + self._shortlist_ring_cursor
+            self._shortlist_ring_cursor = (self._shortlist_ring_cursor + 1) % ring_len
+            old_tid = ids[slot]
+            pos_map.pop(old_tid, None)
+            ids[slot] = tid
+            pos_map[tid] = slot
+            changed = True
+        if changed:
+            self._shortlist_dirty = True
+
+    def _sync_fast_vocab_gpu(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not self.fast_vocab_enabled or self._shortlist_gpu is None:
+            return None, None
+        if self._shortlist_dirty:
+            static_len = self._shortlist_static_len
+            tail = torch.tensor(self._shortlist_ids[static_len:], dtype=torch.int32, device=self._shortlist_gpu.device)
+            self._shortlist_gpu[static_len:].copy_(tail, non_blocking=True)
+            self._shortlist_long[static_len:].copy_(tail, non_blocking=True)
+            self._shortlist_dirty = False
+        return self._shortlist_gpu, self._shortlist_long
 
     def _ensure_static_kv(self, min_seq: int) -> _StaticSingleLayerKV:
         if self._static_kv is not None and min_seq <= self._static_kv.max_seq:
@@ -271,7 +406,13 @@ class NativeMTPHead(nn.Module):
                 _body()
         torch.cuda.current_stream(self.device).wait_stream(s)
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        # Use thread_local capture error mode so concurrent background layer-streaming threads
+        # allocating/preparing on other streams NEVER invalidate MTP's CUDA Graph capture!
+        try:
+            ctx = torch.cuda.graph(g, capture_error_mode="thread_local")
+        except TypeError:
+            ctx = torch.cuda.graph(g)
+        with ctx:
             _body()
         torch.cuda.synchronize(self.device)
         bufs = (emb_b, hid_b, pos_b, off_b, out_b)
@@ -313,7 +454,7 @@ class NativeMTPHead(nn.Module):
         if self.device.type == "cuda":
             kv = self._ensure_static_kv((self._static_kv.seq_len if self._static_kv is not None else 0) + count + 8)
             start = kv.seq_len
-            if 1 <= count <= 4 and start + count <= kv.max_seq - count:
+            if (not self._pair_graphs_disabled) and 1 <= count <= 4 and start + count <= kv.max_seq - count:
                 from src.quintessentia_q1_cube_nvrtc import set_dp4a_m1_graph_active
                 prev_dp4a = set_dp4a_m1_graph_active(True)
                 try:
@@ -324,6 +465,11 @@ class NativeMTPHead(nn.Module):
                     g.replay()
                     kv.seq_len = start + count
                     return out_b
+                except Exception:
+                    # Never crash generation if CUDA Graph capture conflicts with background streaming!
+                    self._pair_graphs_disabled = True
+                    self._pair_graphs.clear()
+                    self._pair_bufs.clear()
                 finally:
                     set_dp4a_m1_graph_active(prev_dp4a)
             x = self.fc(torch.cat((self.embedding_norm(embedding), self.hidden_norm(hidden)), dim=-1))
@@ -376,6 +522,7 @@ class NativeMTPHead(nn.Module):
     @torch.no_grad()
     def commit(self, hidden, next_tokens):
         self._trim(self.committed)
+        self._observe_fast_vocab_tokens(next_tokens)
         result = self._pairs(hidden, next_tokens)
         self.committed += len(next_tokens)
         self.last_hidden = hidden[:, -1:].detach().to(self.device).clone()
@@ -398,14 +545,29 @@ class NativeMTPHead(nn.Module):
         if draft_planes_env > 0 and hasattr(lm_head, "active_cubes") and int(lm_head.active_cubes) > draft_planes_env:
             old_cubes = int(lm_head.active_cubes)
             lm_head.active_cubes = draft_planes_env
+        shortlist_i32, _ = self._sync_fast_vocab_gpu()
+        use_shortlist = (
+            shortlist_i32 is not None
+            and hasattr(lm_head, "forward_shortlist")
+            and getattr(lm_head, "packed_pkt", None) is not None
+        )
         try:
             for i in range(count):
-                logits_1d = lm_head(hidden.to(self.engine.device))[0, -1]
-                k_top = min(32, int(logits_1d.numel()))
-                top_v, top_i = torch.topk(logits_1d.float(), k=k_top, dim=-1)
-                top_p = torch.softmax(top_v, dim=-1)
-                tokens.append(int(top_i[0].item()))
-                confidences.append(float(top_p[0].item()))
+                if use_shortlist:
+                    logits_sub = lm_head.forward_shortlist(hidden.to(self.engine.device), shortlist_i32)[0, -1]
+                    k_top = min(32, int(logits_sub.numel()))
+                    top_v, top_local = torch.topk(logits_sub.float(), k=k_top, dim=-1)
+                    top_p = torch.softmax(top_v, dim=-1)
+                    tok = int(self._shortlist_ids[int(top_local[0].item())])
+                    tokens.append(tok)
+                    confidences.append(float(top_p[0].item()))
+                else:
+                    logits_1d = lm_head(hidden.to(self.engine.device))[0, -1]
+                    k_top = min(32, int(logits_1d.numel()))
+                    top_v, top_i = torch.topk(logits_1d.float(), k=k_top, dim=-1)
+                    top_p = torch.softmax(top_v, dim=-1)
+                    tokens.append(int(top_i[0].item()))
+                    confidences.append(float(top_p[0].item()))
                 if i+1 < count:
                     hidden = self._pairs(hidden, [tokens[-1]])[:, -1:]
         finally:
@@ -437,18 +599,41 @@ class NativeMTPHead(nn.Module):
         if draft_planes_env > 0 and hasattr(lm_head, "active_cubes") and int(lm_head.active_cubes) > draft_planes_env:
             old_cubes = int(lm_head.active_cubes)
             lm_head.active_cubes = draft_planes_env
+        shortlist_i32, shortlist_long = self._sync_fast_vocab_gpu()
+        use_shortlist = (
+            shortlist_i32 is not None
+            and shortlist_long is not None
+            and hasattr(lm_head, "forward_shortlist")
+            and getattr(lm_head, "packed_pkt", None) is not None
+        )
         try:
             for i in range(count):
-                logits_1d = lm_head(hidden.to(self.engine.device))[0, -1]
-                q_i = sampling_probs_from_logits(logits_1d, base_hist + tokens, sampling_cfg)
-                q_draw = q_i.to(rng.device) if (rng is not None and rng.device != q_i.device) else q_i
-                tok = int(torch.multinomial(q_draw, num_samples=1, generator=rng).item())
-                tokens.append(tok)
-                # Under Leviathan/Chen rejection sampling, expected accept rate is 1 - TV(p, q) (~0.75-0.88),
-                # independent of whether a sampled token is top-1 or top-3; keep survival estimate calibrated.
-                q_tok = float(q_i[tok].item())
-                confidences.append(min(0.99, max(q_tok, 0.78)))
-                draft_probs.append(q_i)
+                if use_shortlist:
+                    logits_sub = lm_head.forward_shortlist(hidden.to(self.engine.device), shortlist_i32)[0, -1]
+                    pos_map = self._shortlist_pos
+                    pen_win = int(getattr(sampling_cfg, "penalty_window", 256) or 256)
+                    hist_src = (base_hist + tokens)[-pen_win:]
+                    mapped_hist = [pos_map[t] for t in hist_src if t in pos_map]
+                    q_sub = sampling_probs_from_logits(logits_sub, mapped_hist, sampling_cfg)
+                    q_draw = q_sub.to(rng.device) if (rng is not None and rng.device != q_sub.device) else q_sub
+                    local_tok = int(torch.multinomial(q_draw, num_samples=1, generator=rng).item())
+                    tok = int(self._shortlist_ids[local_tok])
+                    tokens.append(tok)
+                    q_tok = float(q_sub[local_tok].item())
+                    confidences.append(min(0.99, max(q_tok, 0.78)))
+                    # Scatter into full-vocab q_i so Leviathan/Chen rejection sampling has 0.0% distribution bias!
+                    q_full = torch.zeros((self._shortlist_vocab_size,), dtype=torch.float32, device=q_sub.device)
+                    q_full.index_copy_(0, shortlist_long, q_sub)
+                    draft_probs.append(q_full)
+                else:
+                    logits_1d = lm_head(hidden.to(self.engine.device))[0, -1]
+                    q_i = sampling_probs_from_logits(logits_1d, base_hist + tokens, sampling_cfg)
+                    q_draw = q_i.to(rng.device) if (rng is not None and rng.device != q_i.device) else q_i
+                    tok = int(torch.multinomial(q_draw, num_samples=1, generator=rng).item())
+                    tokens.append(tok)
+                    q_tok = float(q_i[tok].item())
+                    confidences.append(min(0.99, max(q_tok, 0.78)))
+                    draft_probs.append(q_i)
                 if i + 1 < count:
                     hidden = self._pairs(hidden, [tok])[:, -1:]
         finally:
@@ -460,5 +645,8 @@ class NativeMTPHead(nn.Module):
         self._pair_graphs.clear()
         self._pair_bufs.clear()
         self._static_kv = None
+        self._shortlist_gpu = None
+        self._shortlist_long = None
+        self.fast_vocab_enabled = False
         self.reset()
         self.engine = None

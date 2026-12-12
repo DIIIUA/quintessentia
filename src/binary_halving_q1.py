@@ -8,9 +8,11 @@ execution on our Ampere 1-bit Tensor Core (`b1.mma.and.popc`) and FWHT GEMV NVRT
 """
 from __future__ import annotations
 
-from quintessentia_cli.host_memory_pool import pooled_empty, pooled_cpu, PoolExhausted
+from quintessentia_cli.host_memory_pool import active_pool, pooled_empty, pooled_cpu, PoolExhausted
 
 import math
+import os
+import threading
 import time
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -281,7 +283,15 @@ def clear_q1_prefill_scratch() -> None:
 
 
 class BinaryHalvingQ1Linear(nn.Module):
-    """Linear operator backed by a Binary Halving Q1 Tree (`root_bits` coarse Q1 cubes)."""
+    """Linear operator backed by a Binary Halving Q1 Tree (`root_bits` coarse Q1 cubes).
+
+    When eligible (`group_size == 64`, `use_fwht`, shared per-group `qscale`), stores all bit-planes
+    and `(qzero, qscale)` contiguously in ONE unified row-packed buffer `packed_pkt [N, row_bytes]`
+    with zero extra VRAM overhead, enabling 100% coalesced 128B warp loads, single-DMA PCIe packets,
+    and zero-allocation in-place buffer rebinding on streamed layers.
+    """
+
+    _is_binary_halving_q1_linear = True
 
     def __init__(
         self,
@@ -315,27 +325,137 @@ class BinaryHalvingQ1Linear(nn.Module):
         self._mirror_operator_signature: Optional[Tuple[Any, ...]] = None
         self.mirror_anchor_invalidations: int = 0
         self._fast_k6: Any = None
+        self._stored_planes: int = self.root_bits
 
-        self.register_buffer("packed_lo", tensors["packed_lo"])
-        self.register_buffer("qscale", tensors["qscale"])
-        self.register_buffer("qzero", tensors["qzero"])
+        pkt_in = tensors.get("packed_pkt")
+        if pkt_in is not None:
+            if "stored_planes" in tensors:
+                self._stored_planes = int(tensors["stored_planes"])
+            elif pkt_in.ndim == 2 and "col_scale" in tensors:
+                self._stored_planes = _pkt_dims_from_dict(tensors)[1]
+            else:
+                self._stored_planes = self.root_bits
+            self.register_buffer("packed_pkt", pkt_in)
+            self.register_buffer("_legacy_packed_lo", None)
+            self.register_buffer("_legacy_qscale", None)
+            self.register_buffer("_legacy_qzero", None)
+            ref_dev = pkt_in.device
+        else:
+            p_lo = tensors["packed_lo"]
+            qs = tensors["qscale"]
+            qz = tensors["qzero"]
+            self._stored_planes = int(p_lo.shape[0])
+            shared_sc = (qs.ndim == 2) or (qs.ndim == 3 and int(qs.shape[0]) == 1)
+            can_pack = (
+                self.use_fwht
+                and self.group_size == 64
+                and self.in_features % 64 == 0
+                and shared_sc
+                and p_lo.device.type in ("cuda", "cpu")
+            )
+            if can_pack:
+                from src.quintessentia_q1_cube_nvrtc import pack_q1_unified_packet
+                pkt = pack_q1_unified_packet(p_lo, qs, qz)
+                self.register_buffer("packed_pkt", pkt)
+                self.register_buffer("_legacy_packed_lo", None)
+                self.register_buffer("_legacy_qscale", None)
+                self.register_buffer("_legacy_qzero", None)
+                ref_dev = pkt.device
+            else:
+                self.register_buffer("packed_pkt", None)
+                self.register_buffer("_legacy_packed_lo", p_lo)
+                self.register_buffer("_legacy_qscale", qs)
+                self.register_buffer("_legacy_qzero", qz)
+                ref_dev = p_lo.device
+
         self.register_buffer("row_scale", tensors["row_scale"])
         self.register_buffer("col_scale", tensors["col_scale"])
         if bias is not None:
-            self.register_buffer("bias", bias.detach().to(device=self.packed_lo.device, dtype=torch.bfloat16).contiguous())
+            b_t = bias.detach()
+            if b_t.device != ref_dev or b_t.dtype != torch.bfloat16 or not b_t.is_contiguous():
+                b_t = b_t.to(device=ref_dev, dtype=torch.bfloat16).contiguous()
+            self.register_buffer("bias", b_t)
         else:
             self.bias = None
 
-        self.active_cubes: int = self.root_bits
+        self.active_cubes: int = self._stored_planes
         self.branch_stop_tol: Optional[float] = None
         self.record_geometry: bool = False
 
         # Runtime geometry telemetry
         self.calls: int = 0
         self.total_cubes_executed: int = 0
-        self.cube_contrib_energy: List[float] = [0.0] * self.root_bits
-        self.cube_rel_contrib_sum: List[float] = [0.0] * self.root_bits
-        self.last_used_cubes: int = self.root_bits
+        self.cube_contrib_energy: List[float] = [0.0] * max(1, self._stored_planes)
+        self.cube_rel_contrib_sum: List[float] = [0.0] * max(1, self._stored_planes)
+        self.last_used_cubes: int = self._stored_planes
+
+    @property
+    def packed_lo(self) -> torch.Tensor:
+        if self.packed_pkt is not None:
+            k8 = self.in_features >> 3
+            p = self._stored_planes
+            return self.packed_pkt[:, : p * k8].view(self.out_features, p, k8).transpose(0, 1)
+        return self._legacy_packed_lo
+
+    @property
+    def qzero(self) -> torch.Tensor:
+        if self.packed_pkt is not None:
+            k8 = self.in_features >> 3
+            ng = self.in_features >> 6
+            off = self._stored_planes * k8
+            return self.packed_pkt[:, off : off + 4 * ng].view(torch.bfloat16).view(self.out_features, ng, 2)[..., 0]
+        return self._legacy_qzero
+
+    @property
+    def qscale(self) -> torch.Tensor:
+        if self.packed_pkt is not None:
+            k8 = self.in_features >> 3
+            ng = self.in_features >> 6
+            off = self._stored_planes * k8
+            return self.packed_pkt[:, off : off + 4 * ng].view(torch.bfloat16).view(self.out_features, ng, 2)[..., 1].unsqueeze(0)
+        return self._legacy_qscale
+
+    @torch.no_grad()
+    def rebind_packet_views(
+        self,
+        packed_pkt: torch.Tensor,
+        row_scale: torch.Tensor,
+        col_scale: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        *,
+        stored_planes: int,
+        active_cubes: int,
+        meta: Optional[BinaryHalvingTreeMeta] = None,
+    ) -> None:
+        """Rebind zero-copy GPU slab slices in-place without allocating a new nn.Module."""
+        self._buffers["packed_pkt"] = packed_pkt
+        self._buffers["_legacy_packed_lo"] = None
+        self._buffers["_legacy_qscale"] = None
+        self._buffers["_legacy_qzero"] = None
+        self._buffers["row_scale"] = row_scale
+        self._buffers["col_scale"] = col_scale
+        if bias is not None:
+            self._buffers["bias"] = bias
+        elif "bias" in self._buffers:
+            self._buffers["bias"] = None
+        else:
+            self.bias = None
+        self._stored_planes = int(stored_planes)
+        self.root_bits = int(stored_planes)
+        self.active_cubes = int(active_cubes)
+        if meta is not None:
+            self.meta = meta
+        self._fast_k6 = None
+
+    @torch.no_grad()
+    def detach_packet_views(self) -> None:
+        """Release references to transient GPU slab slices while keeping the Python module shell alive."""
+        self._buffers["packed_pkt"] = None
+        self._buffers["row_scale"] = None
+        self._buffers["col_scale"] = None
+        if "bias" in self._buffers:
+            self._buffers["bias"] = None
+        self._fast_k6 = None
 
     def reset_telemetry(self) -> None:
         self.calls = 0
@@ -347,7 +467,7 @@ class BinaryHalvingQ1Linear(nn.Module):
     @torch.no_grad()
     def seed_mirror_anchor(self, x_anchor: torch.Tensor, y_anchor: torch.Tensor) -> None:
         """Seed physical (x_last, y_last) tensor anchor for differential Kernel #6 (e.g., from a recycled M7 draft scar)."""
-        dev = self.packed_lo.device
+        dev = self.packed_pkt.device if self.packed_pkt is not None else self.packed_lo.device
         # Always .clone() the single row so we never pin an entire [M, K]/[M, N] prefill buffer in VRAM.
         self._mirror_x_last = x_anchor.detach().reshape(-1, self.in_features)[-1].to(device=dev, dtype=torch.bfloat16).clone()
         self._mirror_y_last = y_anchor.detach().reshape(-1, self.out_features)[-1].to(device=dev, dtype=torch.bfloat16).clone()
@@ -369,8 +489,12 @@ class BinaryHalvingQ1Linear(nn.Module):
             self.root_bits, self.group_size, self.use_fwht, self.law,
             self.mirror_diff_tol, self.branch_stop_tol,
         ]
-        for value in (self.packed_lo, self.qscale, self.qzero,
-                      self.row_scale, self.col_scale, self.bias):
+        check_vals = (
+            (self.packed_pkt, self.row_scale, self.col_scale, self.bias)
+            if self.packed_pkt is not None
+            else (self.packed_lo, self.qscale, self.qzero, self.row_scale, self.col_scale, self.bias)
+        )
+        for value in check_vals:
             if value is None:
                 signature.append(None)
                 continue
@@ -428,6 +552,7 @@ class BinaryHalvingQ1Linear(nn.Module):
         """Fast batched prefill path: FWHT(X * col_scale) + 32 MiB tiled Q1->BF16 unpack + cuBLAS Tensor Core GEMM."""
         from src.quintessentia_q1_cube_nvrtc import (
             launch_ideal_q1_fwht_scale_x_bf16,
+            launch_ideal_q1_pkt_unpack_tile_bf16,
             launch_ideal_q1_unpack_tile_bf16,
         )
         m, k = int(flat.shape[0]), self.in_features
@@ -440,21 +565,34 @@ class BinaryHalvingQ1Linear(nn.Module):
         scratch = _get_q1_prefill_scratch(dev)
         max_rows = max(1, int(scratch.numel()) // k)
         tile_n = min(n, max(64, (max_rows // 64) * 64) if max_rows >= 64 else max_rows)
+        use_pkt = self.packed_pkt is not None
 
         if tile_n >= n:
             w_tile = scratch[: n * k].view(n, k)
-            launch_ideal_q1_unpack_tile_bf16(
-                self.packed_lo,
-                self.qscale,
-                self.qzero,
-                self.row_scale,
-                w_tile,
-                r0=0,
-                r_len=n,
-                group_size=self.group_size,
-                total_planes=self.root_bits,
-                active_planes=p_use,
-            )
+            if use_pkt:
+                launch_ideal_q1_pkt_unpack_tile_bf16(
+                    self.packed_pkt,
+                    self.row_scale,
+                    w_tile,
+                    r0=0,
+                    r_len=n,
+                    in_features=k,
+                    stored_planes=self._stored_planes,
+                    active_planes=p_use,
+                )
+            else:
+                launch_ideal_q1_unpack_tile_bf16(
+                    self.packed_lo,
+                    self.qscale,
+                    self.qzero,
+                    self.row_scale,
+                    w_tile,
+                    r0=0,
+                    r_len=n,
+                    group_size=self.group_size,
+                    total_planes=self.root_bits,
+                    active_planes=p_use,
+                )
             y_out = F.linear(x_rot, w_tile, self.bias)
             del x_rot
             return y_out
@@ -464,18 +602,30 @@ class BinaryHalvingQ1Linear(nn.Module):
             r1 = min(n, r0 + tile_n)
             r_len = r1 - r0
             w_tile = scratch[: r_len * k].view(r_len, k)
-            launch_ideal_q1_unpack_tile_bf16(
-                self.packed_lo,
-                self.qscale,
-                self.qzero,
-                self.row_scale,
-                w_tile,
-                r0=r0,
-                r_len=r_len,
-                group_size=self.group_size,
-                total_planes=self.root_bits,
-                active_planes=p_use,
-            )
+            if use_pkt:
+                launch_ideal_q1_pkt_unpack_tile_bf16(
+                    self.packed_pkt,
+                    self.row_scale,
+                    w_tile,
+                    r0=r0,
+                    r_len=r_len,
+                    in_features=k,
+                    stored_planes=self._stored_planes,
+                    active_planes=p_use,
+                )
+            else:
+                launch_ideal_q1_unpack_tile_bf16(
+                    self.packed_lo,
+                    self.qscale,
+                    self.qzero,
+                    self.row_scale,
+                    w_tile,
+                    r0=r0,
+                    r_len=r_len,
+                    group_size=self.group_size,
+                    total_planes=self.root_bits,
+                    active_planes=p_use,
+                )
             b_tile = None if self.bias is None else self.bias[r0:r1]
             y_tile = F.linear(x_rot, w_tile, b_tile)
             y_out[:, r0:r1].copy_(y_tile)
@@ -483,8 +633,46 @@ class BinaryHalvingQ1Linear(nn.Module):
         del x_rot
         return y_out
 
+    def forward_shortlist(self, x: torch.Tensor, cand_rows: torch.Tensor) -> torch.Tensor:
+        """Compact shortlist projection `[..., len(cand_rows)]` for FastVocab Native MTP drafting (15x less GDDR6)."""
+        p_use = max(1, min(self.root_bits, int(self.active_cubes)))
+        flat = x.reshape(-1, self.in_features)
+        cand_cnt = int(cand_rows.numel())
+        if flat.shape[0] == 0 or cand_cnt == 0:
+            return torch.empty((*x.shape[:-1], cand_cnt), dtype=x.dtype, device=x.device)
+        if (
+            self.packed_pkt is not None
+            and flat.device.type == "cuda"
+            and flat.dtype == torch.bfloat16
+            and flat.shape[0] <= 7
+            and p_use <= 7
+            and self.in_features <= 32768
+        ):
+            from src.quintessentia_q1_cube_nvrtc import launch_ideal_q1_pkt_gemv
+            cand_i32 = cand_rows if (cand_rows.dtype == torch.int32 and cand_rows.is_contiguous()) else cand_rows.to(device=flat.device, dtype=torch.int32).contiguous()
+            y_out = torch.empty((flat.shape[0], cand_cnt), dtype=torch.bfloat16, device=flat.device)
+            launch_ideal_q1_pkt_gemv(
+                flat if flat.is_contiguous() else flat.contiguous(),
+                self.packed_pkt,
+                self.row_scale,
+                self.col_scale,
+                y_out,
+                stored_planes=self._stored_planes,
+                plane_count=p_use,
+                cand_rows=cand_i32,
+                compact_out=True,
+                bias=self.bias,
+            )
+            return y_out.view(*x.shape[:-1], cand_cnt)
+        full = self.forward(x)
+        return full.index_select(-1, cand_rows.to(device=full.device, dtype=torch.long))
+
     def _forward_cuda_fast(self, flat: torch.Tensor, p_use: int) -> torch.Tensor:
-        from src.quintessentia_q1_cube_nvrtc import launch_ideal_q1_b1_mma, launch_ideal_q1_fwht_gemv
+        from src.quintessentia_q1_cube_nvrtc import (
+            launch_ideal_q1_b1_mma,
+            launch_ideal_q1_fwht_gemv,
+            launch_ideal_q1_pkt_gemv,
+        )
         if flat.shape[0] == 0:
             return torch.empty((0, self.out_features), dtype=torch.bfloat16, device=flat.device)
         if (self.micro_agent_tol is not None and flat.shape[0] == 1 and self.group_size == 64
@@ -492,7 +680,7 @@ class BinaryHalvingQ1Linear(nn.Module):
             from src.mirror_micro_agents_nvrtc import launch_coupled_micro_agent_q1_reader
             y_out = torch.empty((1, self.out_features), dtype=torch.bfloat16, device=flat.device)
             launch_coupled_micro_agent_q1_reader(
-                flat.contiguous(), self.packed_lo, self.qscale, self.qzero,
+                flat.contiguous(), self.packed_lo.contiguous(), self.qscale.contiguous(), self.qzero.contiguous(),
                 self.row_scale, self.col_scale, y_out, max_planes=p_use,
                 base_tol=self.micro_agent_tol, bias=self.bias)
             self.micro_agent_calls += 1
@@ -503,15 +691,28 @@ class BinaryHalvingQ1Linear(nn.Module):
             y_out = torch.empty((flat.shape[0], self.out_features), dtype=torch.bfloat16, device=flat.device)
             launch_ideal_q1_b1_mma(
                 flat.contiguous(),
-                self.packed_lo,
-                self.qscale,
-                self.qzero,
+                self.packed_lo.contiguous(),
+                self.qscale.contiguous(),
+                self.qzero.contiguous(),
                 self.row_scale,
                 self.col_scale,
                 y_out,
                 group_size=self.group_size,
                 total_planes=self.root_bits,
                 active_planes=p_use,
+                bias=self.bias,
+            )
+            return y_out
+        if self.packed_pkt is not None and p_use <= 7 and self.in_features <= 32768:
+            y_out = torch.empty((flat.shape[0], self.out_features), dtype=torch.bfloat16, device=flat.device)
+            launch_ideal_q1_pkt_gemv(
+                flat if flat.is_contiguous() else flat.contiguous(),
+                self.packed_pkt,
+                self.row_scale,
+                self.col_scale,
+                y_out,
+                stored_planes=self._stored_planes,
+                plane_count=p_use,
                 bias=self.bias,
             )
             return y_out
@@ -621,7 +822,7 @@ class BinaryHalvingQ1Linear(nn.Module):
             if self.mirror_diff_tol is not None and self.group_size == 64:
                 if flat.shape[0] == 1:
                     fk = self._fast_k6
-                    if fk is None and self.in_features <= 32768 and int(self.qscale.shape[0]) == 1:
+                    if fk is None and self.packed_pkt is None and self.in_features <= 32768 and int(self.qscale.shape[0]) == 1:
                         from src.pure_mirror_agents_nvrtc import _get_fast_ext, _get_pm_fn_ptrs
                         fast_ext = _get_fast_ext()
                         if fast_ext is not None:
@@ -673,9 +874,9 @@ class BinaryHalvingQ1Linear(nn.Module):
                         _DIFF_Q1_GEMV_FN = launch_pure_mirror_diff_q1_gemv
                     y = _DIFF_Q1_GEMV_FN(
                         flat if flat.is_contiguous() else flat.contiguous(),
-                        self.packed_lo,
-                        self.qscale,
-                        self.qzero,
+                        self.packed_lo.contiguous(),
+                        self.qscale.contiguous(),
+                        self.qzero.contiguous(),
                         self.row_scale,
                         self.col_scale,
                         x_last=self._mirror_x_last,
@@ -1876,6 +2077,256 @@ def _tensor_dict_bytes(d: Dict[str, torch.Tensor]) -> int:
     return sum(int(t.numel()) * int(t.element_size()) for t in d.values() if isinstance(t, torch.Tensor))
 
 
+def _align16(n: int) -> int:
+    return (int(n) + 15) & ~15
+
+
+def _pkt_dims_from_dict(t: Dict[str, torch.Tensor]) -> Tuple[int, int]:
+    """Derive exact `(in_features, stored_planes)` purely from `packed_pkt` and `col_scale` tensor shapes."""
+    in_features = int(t["col_scale"].numel())
+    k8 = in_features >> 3
+    ng = in_features >> 6
+    scale_bytes = (4 * ng + 7) & ~7
+    row_bytes = int(t["packed_pkt"].shape[1])
+    stored_planes = max(1, (row_bytes - scale_bytes) // max(1, k8))
+    return in_features, stored_planes
+
+
+def _pack_q1_dict_in_place(t: Dict[str, torch.Tensor], *, group_size: int, use_fwht: bool) -> Dict[str, torch.Tensor]:
+    """Convert a standard Q1 tensor dict (`packed_lo/qscale/qzero`) into unified `packed_pkt` (0 extra VRAM).
+
+    Returns a strictly tensor-only dict so `.to()`, `pooled_cpu()`, and `safetensors.save_file()`
+    work unconditionally across CPU, GPU, L2 Host RAM, and L3 Disk cache.
+    """
+    if "packed_pkt" in t or not use_fwht or int(group_size) != 64:
+        return t
+    p_lo = t.get("packed_lo")
+    qs = t.get("qscale")
+    qz = t.get("qzero")
+    if p_lo is None or qs is None or qz is None:
+        return t
+    shared_sc = (qs.ndim == 2) or (qs.ndim == 3 and int(qs.shape[0]) == 1)
+    if not shared_sc or (int(p_lo.shape[2]) * 8) % 64 != 0:
+        return t
+    from src.quintessentia_q1_cube_nvrtc import pack_q1_unified_packet
+    pkt = pack_q1_unified_packet(p_lo, qs, qz)
+    return {
+        "packed_pkt": pkt,
+        "row_scale": t["row_scale"].contiguous(),
+        "col_scale": t["col_scale"].contiguous(),
+    }
+
+
+def _alloc_pinned_host_blob(total_bytes: int, *, tag: str = "q1_layer_blob") -> Tuple[torch.Tensor, bool]:
+    """Allocate ONE contiguous DMA-ready uint8 host slab (prefers active locked pool, else safe pinned RAM)."""
+    nb = max(1, int(total_bytes))
+    pool = active_pool()
+    if pool is not None:
+        t = pooled_empty((nb,), dtype=torch.uint8, device="cpu", pool_tag=tag)
+        return t, bool(getattr(getattr(pool, "locker", None), "cuda_registered", False))
+    use_pin = False
+    if torch.cuda.is_available():
+        try:
+            from quintessentia_cli.cache_budget import read_host_cache_memory
+            mem = read_host_cache_memory()
+            avail = int(mem.available_bytes)
+            if mem.commit_available_bytes is not None:
+                avail = min(avail, int(mem.commit_available_bytes))
+            if avail - nb >= int(1.5 * (1024**3)):
+                use_pin = True
+        except Exception:
+            use_pin = False
+    try:
+        return torch.empty((nb,), dtype=torch.uint8, device="cpu", pin_memory=use_pin), use_pin
+    except RuntimeError:
+        return torch.empty((nb,), dtype=torch.uint8, device="cpu", pin_memory=False), False
+
+
+def _pack_layer_pkg_to_host_blob(
+    pkg: Dict[str, Any],
+    *,
+    device: torch.device,
+    group_size: int,
+    use_fwht: bool,
+) -> Tuple[Optional[torch.Tensor], Optional[Dict[str, Any]], int]:
+    """Pack an entire streamed layer's Q1 packets + norms + buffers into ONE contiguous 16B-aligned host blob.
+
+    Enables 1 single `cudaMemcpyAsync` per layer over PCIe instead of ~40 fragmented tensor copies.
+    """
+    entries: List[Tuple[str, str, Optional[str], int, int, Tuple[int, ...], torch.dtype]] = []
+    q1_meta: Dict[str, Tuple[Any, int, int]] = {}
+    tensors_to_copy: List[Tuple[int, int, torch.Tensor]] = []
+    offset = 0
+
+    def _add(kind: str, name: str, subkey: Optional[str], tensor: torch.Tensor) -> None:
+        nonlocal offset
+        t_c = tensor.detach().contiguous()
+        nb = int(t_c.numel()) * int(t_c.element_size())
+        if nb <= 0:
+            return
+        off = _align16(offset)
+        entries.append((kind, name, subkey, off, nb, tuple(t_c.shape), t_c.dtype))
+        tensors_to_copy.append((off, nb, t_c))
+        offset = off + nb
+
+    for sub_name, ent in pkg["q1"].items():
+        t_dict = _pack_q1_dict_in_place(ent["tensors"], group_size=group_size, use_fwht=use_fwht)
+        ent["tensors"] = t_dict
+        if "packed_pkt" in t_dict:
+            _, stored_p = _pkt_dims_from_dict(t_dict)
+        elif "packed_lo" in t_dict:
+            stored_p = int(t_dict["packed_lo"].shape[0])
+        else:
+            stored_p = int(ent["meta"].root_bits)
+        k_used = int(ent.get("k_used", stored_p))
+        q1_meta[sub_name] = (ent["meta"], k_used, stored_p)
+        for tk, tv in t_dict.items():
+            if isinstance(tv, torch.Tensor):
+                _add("q1", sub_name, tk, tv)
+        if ent.get("bias") is not None:
+            _add("q1_bias", sub_name, None, ent["bias"])
+
+    for pname, pv in pkg.get("other", {}).items():
+        if isinstance(pv, torch.Tensor):
+            _add("other", pname, None, pv)
+    for bname, bv in pkg.get("buffers", {}).items():
+        if isinstance(bv, torch.Tensor):
+            _add("buffer", bname, None, bv)
+
+    total_bytes = _align16(offset)
+    if total_bytes <= 0:
+        return None, None, 0
+
+    try:
+        host_blob, is_pinned = _alloc_pinned_host_blob(total_bytes, tag="q1_layer_blob")
+    except PoolExhausted:
+        return None, None, total_bytes
+
+    if device.type == "cuda":
+        # Assemble ONCE into a single contiguous GPU slab (<0.1 ms), then ONE single bulk D2H DMA!
+        gpu_tmp = torch.empty((total_bytes,), dtype=torch.uint8, device=device)
+        for off, nb, t_c in tensors_to_copy:
+            src_u8 = t_c.to(device=device).view(torch.uint8).reshape(-1)
+            gpu_tmp[off : off + nb].copy_(src_u8)
+        host_blob.copy_(gpu_tmp, non_blocking=is_pinned)
+        if is_pinned:
+            # Fence the stream that populated host_blob so readers always see complete bytes.
+            torch.cuda.current_stream(device).synchronize()
+        del gpu_tmp
+    else:
+        for off, nb, t_c in tensors_to_copy:
+            src_u8 = t_c.cpu().view(torch.uint8).reshape(-1)
+            host_blob[off : off + nb].copy_(src_u8)
+
+    manifest = {
+        "entries": entries,
+        "q1_meta": q1_meta,
+        "total_bytes": total_bytes,
+        "is_pinned": is_pinned,
+    }
+    return host_blob, manifest, total_bytes
+
+
+def _slice_gpu_slab_to_pkg(gpu_slab: torch.Tensor, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Build zero-copy tensor views over a pre-allocated GPU slab using its static manifest."""
+    pkg: Dict[str, Any] = {"q1": {}, "other": {}, "buffers": {}, "_blob_backed": True}
+    for sub_name, (meta, k_used, stored_p) in manifest["q1_meta"].items():
+        pkg["q1"][sub_name] = {
+            "tensors": {},
+            "bias": None,
+            "meta": meta,
+            "k_used": k_used,
+            "stored_planes": stored_p,
+        }
+    for kind, name, subkey, off, nb, shape, dtype in manifest["entries"]:
+        view = gpu_slab[off : off + nb].view(dtype).view(shape)
+        if kind == "q1":
+            pkg["q1"][name]["tensors"][subkey] = view
+        elif kind == "q1_bias":
+            pkg["q1"][name]["bias"] = view
+        elif kind == "other":
+            pkg["other"][name] = view
+        elif kind == "buffer":
+            pkg["buffers"][name] = view
+    return pkg
+
+
+class _StreamedLayerSlabPool:
+    """Zero-malloc pre-allocated GPU uint8 slab ring for single-DMA PCIe layer streaming."""
+
+    def __init__(self, device: torch.device, num_slots: int = 2, init_bytes: int = 0) -> None:
+        self.device = device
+        self.num_slots = max(1, int(num_slots))
+        self._lock = threading.Lock()
+        self._slots: List[Optional[torch.Tensor]] = [None] * self.num_slots
+        self._cap: List[int] = [0] * self.num_slots
+        self._busy: List[bool] = [False] * self.num_slots
+        self._free_events: List[Optional[torch.cuda.Event]] = [None] * self.num_slots
+        self._cursor: int = 0
+        if init_bytes > 0 and device.type == "cuda":
+            cap = _align16(init_bytes)
+            for i in range(self.num_slots):
+                try:
+                    self._slots[i] = torch.empty((cap,), dtype=torch.uint8, device=device)
+                    self._cap[i] = cap
+                except torch.cuda.OutOfMemoryError:
+                    if i == 0:
+                        raise
+                    self.num_slots = i
+                    self._slots = self._slots[:i]
+                    self._cap = self._cap[:i]
+                    self._busy = self._busy[:i]
+                    self._free_events = self._free_events[:i]
+                    break
+
+    def acquire(self, need_bytes: int, copy_stream: Optional[torch.cuda.Stream]) -> Tuple[int, torch.Tensor]:
+        need = _align16(max(1, int(need_bytes)))
+        slot_id = -1
+        wait_ev = None
+        with self._lock:
+            for step in range(self.num_slots):
+                cand = (self._cursor + step) % self.num_slots
+                if not self._busy[cand]:
+                    slot_id = cand
+                    self._busy[cand] = True
+                    self._cursor = (cand + 1) % self.num_slots
+                    wait_ev = self._free_events[cand]
+                    self._free_events[cand] = None
+                    break
+        if slot_id < 0:
+            # All ring slots currently held by in-flight lookahead; allocate transient slab safely
+            return -1, torch.empty((need,), dtype=torch.uint8, device=self.device)
+        if wait_ev is not None and copy_stream is not None and self.device.type == "cuda":
+            copy_stream.wait_event(wait_ev)
+        buf = self._slots[slot_id]
+        if buf is None or self._cap[slot_id] < need:
+            if wait_ev is not None and self.device.type == "cuda":
+                wait_ev.synchronize()
+            self._slots[slot_id] = None
+            buf = torch.empty((need,), dtype=torch.uint8, device=self.device)
+            self._slots[slot_id] = buf
+            self._cap[slot_id] = need
+        return slot_id, buf[:need]
+
+    def release(self, slot_id: int, compute_stream: Optional[torch.cuda.Stream]) -> None:
+        if slot_id < 0 or slot_id >= self.num_slots:
+            return
+        ev = None
+        if compute_stream is not None and self.device.type == "cuda":
+            ev = torch.cuda.Event(enable_timing=False)
+            ev.record(compute_stream)
+        with self._lock:
+            self._free_events[slot_id] = ev
+            self._busy[slot_id] = False
+
+    def clear(self) -> None:
+        with self._lock:
+            self._slots = [None] * self.num_slots
+            self._cap = [0] * self.num_slots
+            self._busy = [False] * self.num_slots
+            self._free_events = [None] * self.num_slots
+
+
 class LazyMoEBinaryHalvingCache:
     """Demand-driven AirLLM Q1 cube carver & bounded cache for MoE experts read from disk.
 
@@ -1992,6 +2443,27 @@ class LazyMoEBinaryHalvingCache:
         self.cold_experts_rested: int = 0
         self.cold_disk_reads_avoided: int = 0
         self.host_admission_failures: int = 0
+        self.l3_hits: int = 0
+        self.enable_l3_cache: bool = True
+        self._own_l3_cache: Any = None
+        self._evict_stream: Any = (
+            torch.cuda.Stream(device=self.device)
+            if (self.device.type == "cuda" and torch.cuda.is_available())
+            else None
+        )
+        # Pre-gating lookahead (`L+1..L+3`) via tiny resident layer routers + 2-worker CPU staging pool
+        self._router_modules: Dict[int, nn.Module] = {}
+        self._pregating_lock = threading.Lock()
+        self._pregating_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="quintessentia-moe-pregate")
+            if self.num_layers > 1
+            else None
+        )
+        self._pregating_futures: Dict[Tuple[int, int], Any] = {}
+        self._pregating_ready: Dict[Tuple[int, int], Tuple[str, Any, Any, int]] = {}
+        self._pregating_lookahead: int = 3
+        self.pregating_submitted: int = 0
+        self.pregating_hits: int = 0
         if self.imprint_puzzle_enabled:
             ck, mk, rk, sk = self.imprint_depths
             if self.feedback_mode == "mirror_scales":
@@ -2056,6 +2528,170 @@ class LazyMoEBinaryHalvingCache:
             return mirror_cube_depth_math(p_body, p_tail, min_k=min_k, max_k=self.store_cubes)
         return self.store_cubes
 
+    def _ensure_own_l3(self) -> Any:
+        """Lazily create a bounded, auto-cleaned session L3 cache when L2 Host RAM overflows."""
+        if self._own_l3_cache is not None:
+            return self._own_l3_cache
+        if (not self.enable_l3_cache) or (self._host_eviction_sink is not None) or self.host_cache_bytes <= 0:
+            return None
+        try:
+            from src.mirror_scales_v4 import Q1DiskL3Cache
+            self._own_l3_cache = Q1DiskL3Cache(max_bytes=2 * 1024**3)
+            if self._own_l3_cache.max_bytes <= 0:
+                self._own_l3_cache.close()
+                self._own_l3_cache = None
+                return None
+            self._host_eviction_sink = self._own_l3_cache.spill_async
+            return self._own_l3_cache
+        except Exception:
+            self._own_l3_cache = None
+            return None
+
+    def _active_l3(self) -> Any:
+        if self._own_l3_cache is not None:
+            return self._own_l3_cache
+        if self._imprint_overlay is not None:
+            return getattr(self._imprint_overlay, "l3_cache", None)
+        return None
+
+    def bind_router_modules(self, router_map: Dict[int, nn.Module]) -> None:
+        """Register tiny resident MoE router modules for L+1..L+3 pre-gating lookahead."""
+        self._router_modules = {int(k): v for k, v in router_map.items()}
+
+    def _pregate_worker(self, key: Tuple[int, int]) -> Optional[Tuple[str, Any, Any, int]]:
+        """Background CPU worker: stage a predicted future expert from L2/L3/disk without touching GPU compute."""
+        li, eid = key
+        l3 = self._active_l3()
+        if l3 is not None and l3.contains(key):
+            hit = l3.load(key)
+            if hit is not None:
+                return ("l3_q1", hit[0], hit[1], int(hit[2]))
+        if self.expert_reader is not None:
+            try:
+                gu_raw, dn_raw = self.expert_reader(li, eid)
+                return ("raw", gu_raw, dn_raw, 0)
+            except Exception:
+                return None
+        return None
+
+    @torch.no_grad()
+    def _schedule_pre_gating(self, layer_idx: int, hidden_states: torch.Tensor, top_k: int) -> None:
+        """Apply tiny resident routers of layers L+1..L+3 to layer L's hidden state to stage upcoming experts."""
+        if (
+            self._pregating_pool is None
+            or not self._router_modules
+            or int(hidden_states.shape[0]) != 1
+            or top_k <= 0
+        ):
+            return
+        # Harvest any completed background staging results and prune stale past layers
+        with self._pregating_lock:
+            keep_layers = {layer_idx + d for d in range(self._pregating_lookahead + 1)}
+            for k_old in list(self._pregating_ready.keys()):
+                if k_old[0] not in keep_layers:
+                    self._pregating_ready.pop(k_old, None)
+            for k_f in list(self._pregating_futures.keys()):
+                fut = self._pregating_futures[k_f]
+                if fut.done():
+                    self._pregating_futures.pop(k_f, None)
+                    try:
+                        res = fut.result()
+                        if res is not None and k_f[0] in keep_layers:
+                            self._pregating_ready[k_f] = res
+                    except Exception:
+                        pass
+
+        h_in = hidden_states.detach()
+        budget_submits = 4
+        for off in range(1, self._pregating_lookahead + 1):
+            if budget_submits <= 0:
+                break
+            tl = int(layer_idx) + off
+            router = self._router_modules.get(tl)
+            if router is None:
+                continue
+            try:
+                w_r = getattr(router, "weight", None)
+                if w_r is None or w_r.is_meta:
+                    continue
+                logits = router(h_in.to(device=w_r.device, dtype=w_r.dtype))
+                if isinstance(logits, tuple):
+                    logits = logits[0]
+                k_sel = min(int(top_k), int(logits.shape[-1]))
+                top_eids = torch.topk(logits.reshape(-1), k=k_sel, dim=-1).indices.tolist()
+            except Exception:
+                continue
+            for eid in top_eids:
+                if budget_submits <= 0:
+                    break
+                key = (tl, int(eid))
+                if key in self._lru or key in self._host_lru:
+                    continue
+                with self._pregating_lock:
+                    if key in self._pregating_ready or key in self._pregating_futures:
+                        continue
+                    if len(self._pregating_futures) >= 6:
+                        break
+                    try:
+                        self._pregating_futures[key] = self._pregating_pool.submit(self._pregate_worker, key)
+                        self.pregating_submitted += 1
+                        budget_submits -= 1
+                    except RuntimeError:
+                        break
+
+    def _take_pregated(self, key: Tuple[int, int]) -> Optional[Tuple[str, Any, Any, int]]:
+        fut = None
+        with self._pregating_lock:
+            ready = self._pregating_ready.pop(key, None)
+            if ready is not None:
+                self.pregating_hits += 1
+                return ready
+            fut = self._pregating_futures.pop(key, None)
+        if fut is not None:
+            try:
+                res = fut.result()
+                if res is not None:
+                    self.pregating_hits += 1
+                return res
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _q1_stored_planes(t: Dict[str, Any]) -> int:
+        if "packed_pkt" in t:
+            return _pkt_dims_from_dict(t)[1]
+        return int(t["packed_lo"].shape[0])
+
+    def _copy_dict_to_host_async(self, d: Dict[str, Any]) -> Dict[str, Any]:
+        """Copy Q1 tensor dict to Host RAM non-blockingly when backed by CUDA-registered pinned pool."""
+        pool = active_pool()
+        use_async = (
+            self._evict_stream is not None
+            and pool is not None
+            and bool(getattr(getattr(pool, "locker", None), "cuda_registered", False))
+        )
+        if use_async:
+            cur_st = torch.cuda.current_stream(self.device)
+            ev = torch.cuda.Event(enable_timing=False)
+            ev.record(cur_st)
+            with torch.cuda.device(self.device), torch.cuda.stream(self._evict_stream):
+                self._evict_stream.wait_event(ev)
+                out: Dict[str, Any] = {}
+                for k, v in d.items():
+                    if isinstance(v, torch.Tensor):
+                        dst = pooled_empty(tuple(v.shape), dtype=v.dtype, device="cpu", pool_tag="host_cache")
+                        dst.copy_(v.detach(), non_blocking=True)
+                        v.record_stream(self._evict_stream)
+                        out[k] = dst
+                    else:
+                        out[k] = v
+                done_ev = torch.cuda.Event(enable_timing=False)
+                done_ev.record(self._evict_stream)
+                out["_host_ready_ev"] = done_ev
+            return out
+        return {k: (pooled_cpu(v) if isinstance(v, torch.Tensor) else v) for k, v in d.items()}
+
     def _put_host(
         self,
         key: Tuple[int, int],
@@ -2072,14 +2708,20 @@ class LazyMoEBinaryHalvingCache:
             ev_key, (ev_gu, ev_dn, old_b) = self._host_lru.popitem(last=False)
             self._host_cached_bytes -= old_b
             self.host_evictions += 1
+            if self._host_eviction_sink is None:
+                self._ensure_own_l3()
             if self._host_eviction_sink is not None:
                 try:
+                    for ev_d in (ev_gu, ev_dn):
+                        rev = ev_d.pop("_host_ready_ev", None)
+                        if rev is not None:
+                            rev.synchronize()
                     self._host_eviction_sink(ev_key, ev_gu, ev_dn, old_b)
                 except Exception:
                     pass
         try:
-            cpu_gu = {k: pooled_cpu(v) for k, v in gu_t.items()}
-            cpu_dn = {k: pooled_cpu(v) for k, v in dn_t.items()}
+            cpu_gu = self._copy_dict_to_host_async(gu_t)
+            cpu_dn = self._copy_dict_to_host_async(dn_t)
         except PoolExhausted:
             # This copy is optional caching, not required model execution.
             # Keep computation's original tensors and decline cache admission.
@@ -2143,13 +2785,46 @@ class LazyMoEBinaryHalvingCache:
             self.host_hits += 1
             h_gu, h_dn, entry_bytes = host_hit
             self._host_cached_bytes -= entry_bytes
-            gu_t = {k: v.to(self.device, non_blocking=True) for k, v in h_gu.items()}
-            dn_t = {k: v.to(self.device, non_blocking=True) for k, v in h_dn.items()}
+            for hd in (h_gu, h_dn):
+                rev = hd.pop("_host_ready_ev", None)
+                if rev is not None and self.device.type == "cuda":
+                    torch.cuda.current_stream(self.device).wait_event(rev)
+            gu_t = {k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in h_gu.items()}
+            dn_t = {k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in h_dn.items()}
             self._put_primary(key, gu_t, dn_t, entry_bytes)
             return gu_t, dn_t
 
+        # Check pre-gated staging first (L3 or disk read already done in background!)
+        pg = self._take_pregated(key)
+        if pg is not None and pg[0] == "l3_q1":
+            _, l3_gu, l3_dn, entry_bytes = pg
+            self.host_hits += 1
+            self.l3_hits += 1
+            gu_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_gu.items() if isinstance(v, torch.Tensor)}
+            dn_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_dn.items() if isinstance(v, torch.Tensor)}
+            self._put_primary(key, gu_t, dn_t, entry_bytes)
+            return gu_t, dn_t
+
+        # Check session L3 SSD cache before ever re-carving! (Zero in-session re-carves!)
+        l3 = self._active_l3()
+        if l3 is not None and l3.contains(key):
+            l3_hit = l3.load(key)
+            if l3_hit is not None:
+                l3_gu, l3_dn, entry_bytes = l3_hit
+                self.host_hits += 1
+                self.l3_hits += 1
+                gu_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_gu.items() if isinstance(v, torch.Tensor)}
+                dn_t = {k: v.to(self.device, non_blocking=True) for k, v in l3_dn.items() if isinstance(v, torch.Tensor)}
+                self._put_primary(key, gu_t, dn_t, entry_bytes)
+                return gu_t, dn_t
+
         self.misses += 1
-        gu_raw, dn_raw = prefetched if prefetched is not None else self.expert_reader(layer_idx, eid)
+        if prefetched is not None:
+            gu_raw, dn_raw = prefetched
+        elif pg is not None and pg[0] == "raw":
+            gu_raw, dn_raw = pg[1], pg[2]
+        else:
+            gu_raw, dn_raw = self.expert_reader(layer_idx, eid)
         gu_gpu = gu_raw.to(device=self.device, dtype=torch.bfloat16)
         dn_gpu = dn_raw.to(device=self.device, dtype=torch.bfloat16)
         gu_depth, dn_depth = self.expert_cubes.get(key, (self.store_cubes, self.store_cubes))
@@ -2170,6 +2845,9 @@ class LazyMoEBinaryHalvingCache:
             sinkhorn_iters=self.sinkhorn_iters,
         )
         del gu_raw, dn_raw, gu_gpu, dn_gpu
+        if not self.moe_fabric and self.use_fwht and self.group_size == 64:
+            gu_t = _pack_q1_dict_in_place(gu_t, group_size=self.group_size, use_fwht=self.use_fwht)
+            dn_t = _pack_q1_dict_in_place(dn_t, group_size=self.group_size, use_fwht=self.use_fwht)
         self.unique_experts_carved.add(key)
         self.total_cubes_carved += gu_depth + dn_depth
 
@@ -2179,7 +2857,66 @@ class LazyMoEBinaryHalvingCache:
         return gu_t, dn_t
 
     @torch.no_grad()
-    def _run_proj(self, x: torch.Tensor, t: Dict[str, torch.Tensor], p_use: int) -> torch.Tensor:
+    def _run_proj(self, x: torch.Tensor, t: Dict[str, Any], p_use: int) -> torch.Tensor:
+        if "packed_pkt" in t:
+            pkt = t["packed_pkt"]
+            in_features, stored = _pkt_dims_from_dict(t)
+            p_use = min(p_use, stored)
+            out_features = int(pkt.shape[0])
+            flat = x.reshape(-1, in_features)
+            if flat.shape[0] == 0:
+                return torch.empty((*x.shape[:-1], out_features), dtype=x.dtype, device=x.device)
+            if self.use_fwht and flat.device.type == "cuda" and flat.dtype == torch.bfloat16:
+                from src.quintessentia_q1_cube_nvrtc import (
+                    launch_ideal_q1_fwht_scale_x_bf16,
+                    launch_ideal_q1_pkt_gemv,
+                    launch_ideal_q1_pkt_unpack_tile_bf16,
+                )
+                if flat.shape[0] <= 7 and p_use <= 7 and in_features <= 32768:
+                    y_out = torch.empty((flat.shape[0], out_features), dtype=torch.bfloat16, device=flat.device)
+                    launch_ideal_q1_pkt_gemv(
+                        flat if flat.is_contiguous() else flat.contiguous(),
+                        pkt, t["row_scale"], t["col_scale"], y_out,
+                        stored_planes=stored, plane_count=p_use, bias=None,
+                    )
+                    return y_out.view(*x.shape[:-1], out_features)
+                # Batched prefill (M >= 8): tiled unpack into 32 MiB BF16 scratch + cuBLAS GEMM
+                x_rot = torch.empty((flat.shape[0], in_features), dtype=torch.bfloat16, device=flat.device)
+                launch_ideal_q1_fwht_scale_x_bf16(
+                    flat if flat.is_contiguous() else flat.contiguous(), t["col_scale"], x_rot, group_size=64
+                )
+                scratch = _get_q1_prefill_scratch(flat.device)
+                chunk_rows = max(1, int(scratch.numel()) // max(1, in_features))
+                if out_features <= chunk_rows:
+                    w_tile = scratch[: out_features * in_features].view(out_features, in_features)
+                    launch_ideal_q1_pkt_unpack_tile_bf16(
+                        pkt, t["row_scale"], w_tile, r0=0, r_len=out_features,
+                        in_features=in_features, stored_planes=stored, active_planes=p_use,
+                    )
+                    y_out = F.linear(x_rot, w_tile)
+                else:
+                    y_out = torch.empty((flat.shape[0], out_features), dtype=torch.bfloat16, device=flat.device)
+                    for r0 in range(0, out_features, chunk_rows):
+                        r_len = min(chunk_rows, out_features - r0)
+                        w_tile = scratch[: r_len * in_features].view(r_len, in_features)
+                        launch_ideal_q1_pkt_unpack_tile_bf16(
+                            pkt, t["row_scale"], w_tile, r0=r0, r_len=r_len,
+                            in_features=in_features, stored_planes=stored, active_planes=p_use,
+                        )
+                        torch.mm(x_rot, w_tile.t(), out=y_out[:, r0 : r0 + r_len])
+                return y_out.view(*x.shape[:-1], out_features)
+            # CPU fallback unpacking unified packet
+            k8 = in_features >> 3
+            ng = in_features >> 6
+            p_lo = pkt[:, : stored * k8].contiguous().view(out_features, stored, k8).transpose(0, 1)
+            sz = pkt[:, stored * k8 : stored * k8 + 4 * ng].contiguous().view(torch.bfloat16).view(out_features, ng, 2)
+            qz, qs = sz[..., 0], sz[..., 1].unsqueeze(0)
+            u = qz.to(torch.float32).unsqueeze(-1).expand(out_features, ng, 64).reshape(out_features, in_features).clone()
+            for p in range(p_use):
+                s_f = _unpack_sign_bits_f32(p_lo[p]).reshape(out_features, ng, 64)
+                u.add_((s_f * _plane_scale_f32(qs, p).unsqueeze(-1)).reshape(out_features, in_features))
+            w = fwht_block(u, 64) * t["row_scale"].float().unsqueeze(1) * t["col_scale"].float().unsqueeze(0) if self.use_fwht else u
+            return F.linear(x, w.to(x.dtype))
         stored = int(t["packed_lo"].shape[0])
         p_use = min(p_use, stored)
         out_features = int(t["packed_lo"].shape[1])
@@ -2585,13 +3322,18 @@ class LazyMoEBinaryHalvingCache:
         use_relay = (self._expert_relay is not None) and (not self.moe_fabric)
         prefetched_map: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         if (not use_relay) and self.expert_batch_reader is not None:
+            l3_cur = self._active_l3()
             missing_eids = [
                 eid
                 for eid in sorted_eids
-                if (int(layer_idx), int(eid)) not in self._lru and (int(layer_idx), int(eid)) not in self._host_lru
+                if (int(layer_idx), int(eid)) not in self._lru
+                and (int(layer_idx), int(eid)) not in self._host_lru
+                and not (l3_cur is not None and l3_cur.contains((int(layer_idx), int(eid))))
             ]
             if missing_eids:
                 prefetched_map = self.expert_batch_reader(int(layer_idx), missing_eids)
+        if int(hidden_states.shape[0]) == 1 and int(top_k_index.shape[-1]) > 0:
+            self._schedule_pre_gating(int(layer_idx), hidden_states, int(top_k_index.shape[-1]))
         activation_name = getattr(act_fn, '__name__', act_fn.__class__.__name__).lower()
         if (self.moe_fabric and hidden_states.device.type == 'cuda'
                 and hidden_states.dtype == torch.bfloat16 and hidden_states.shape[0] == 1
@@ -2649,7 +3391,9 @@ class LazyMoEBinaryHalvingCache:
             y_e = y_e * top_k_weights[tok_t, kpos_t, None]
             out_flat.index_add_(0, tok_t, y_e.to(out_flat.dtype))
             self.expert_calls += 1
-            self.expert_cubes_executed += (min(p_use, gu_t['packed_lo'].shape[0]) + min(p_use, dn_t['packed_lo'].shape[0])) / 2
+            self.expert_cubes_executed += (
+                min(p_use, self._q1_stored_planes(gu_t)) + min(p_use, self._q1_stored_planes(dn_t))
+            ) / 2
             if use_relay:
                 self.expert_relay_trace = {"layer": int(layer_idx), "completed_expert": int(eid), "tokens": len(toks)}
                 self._expert_relay.release_active_A()
@@ -2689,6 +3433,9 @@ class LazyMoEBinaryHalvingCache:
             "total_cubes_carved": self.total_cubes_carved,
             "hits": self.hits,
             "host_hits": self.host_hits,
+            "l3_hits": self.l3_hits,
+            "pregating_submitted": self.pregating_submitted,
+            "pregating_hits": self.pregating_hits,
             "misses": self.misses,
             "evictions": self.evictions,
             "host_evictions": self.host_evictions,
@@ -2710,9 +3457,20 @@ class LazyMoEBinaryHalvingCache:
         }
 
     def close(self) -> None:
+        if self._pregating_pool is not None:
+            self._pregating_pool.shutdown(wait=True, cancel_futures=True)
+            self._pregating_pool = None
+        with self._pregating_lock:
+            self._pregating_futures.clear()
+            self._pregating_ready.clear()
         if self._imprint_overlay is not None:
             self._imprint_overlay.close()
             self._imprint_overlay = None
+        if self._own_l3_cache is not None:
+            if self._host_eviction_sink == self._own_l3_cache.spill_async:
+                self._host_eviction_sink = None
+            self._own_l3_cache.close()
+            self._own_l3_cache = None
         self._host_eviction_sink = None
         if self._expert_relay_pool is not None:
             self._expert_relay_pool.shutdown(wait=True, cancel_futures=True)
@@ -2764,7 +3522,7 @@ class AirLLMLazyBinaryHalvingRunner:
         enable_relay: bool = True,
         micro_agent_tol: Optional[float] = None,
         mirror_v4_trunk: bool = False,
-        trunk_mirror_tol: float = 0.015,
+        trunk_mirror_tol: float = 0.0,
         # Intentional V4 M0 trunk early-stop tolerance (entry cone L0..L3 keeps full depth; deeper plateaus cap drop at 1 plane)
         trunk_carve_tol: float = 0.045,
         layer_tensor_keys: Optional[Callable[[int], set[str]]] = None,
@@ -2788,7 +3546,12 @@ class AirLLMLazyBinaryHalvingRunner:
         self.relay_enabled = bool(enable_relay)
         self.micro_agent_tol = micro_agent_tol
         self.mirror_v4_trunk = bool(mirror_v4_trunk)
-        self.trunk_mirror_tol = float(trunk_mirror_tol)
+        if float(trunk_mirror_tol) > 0.0:
+            self.trunk_mirror_tol: Optional[float] = float(trunk_mirror_tol)
+        elif os.environ.get("QUINTESSENTIA_TRUNK_DIFF_K6") == "1":
+            self.trunk_mirror_tol = 0.015
+        else:
+            self.trunk_mirror_tol = None
         self.trunk_carve_tol = float(trunk_carve_tol)
         self.layer_tensor_keys = layer_tensor_keys
         self.trunk_projections_carved: int = 0
@@ -2814,12 +3577,17 @@ class AirLLMLazyBinaryHalvingRunner:
         self.relay_handoffs = 0
         self.relay_trace = {}
         self._relay_prepare_stream = None
+        self._relay_slab_pool: Optional[_StreamedLayerSlabPool] = None
+        self._relay_active_slabs: Dict[int, int] = {}
         self.relay_gpu_prepares = 0
         # Real V4 M1 + M2 Streaming Cube Breather (replaces A->B->C(0)->A conveyor when mirror_v4_trunk=True)
         self._v4_m1 = None
         self._v4_m2 = None
         self._v4_prepare_stream = None
         self._v4_pool = None
+        self._v4_slab_pool: Optional[_StreamedLayerSlabPool] = None
+        self._v4_active_slabs: Dict[int, int] = {}
+        self._persistent_q1_shells: Dict[int, Dict[str, BinaryHalvingQ1Linear]] = {}
         self._v4_futures: Dict[int, Any] = {}
         self._v4_window_depth: int = 1
         self._v4_plane_shed: int = 0
@@ -2925,6 +3693,7 @@ class AirLLMLazyBinaryHalvingRunner:
                         except Exception:
                             pass
 
+        moe_router_map: Dict[int, nn.Module] = {}
         for l_idx, layer in enumerate(self.layers):
             linear_map: Dict[str, Tuple[int, int, bool, int]] = {}
             transposed_linears: set[str] = set()
@@ -2953,6 +3722,8 @@ class AirLLMLazyBinaryHalvingRunner:
                     continue
                 if isinstance(sub_mod, nn.Linear):
                     if _is_router_module(f"layers.{l_idx}.{sub_name}", sub_mod):
+                        if self.moe_cache is not None and l_idx not in moe_router_map:
+                            moe_router_map[l_idx] = sub_mod
                         continue
                     if sub_mod.in_features % self.group_size == 0:
                         linear_map[sub_name] = (
@@ -3083,6 +3854,15 @@ class AirLLMLazyBinaryHalvingRunner:
             )
             self._v4_prepare_stream = torch.cuda.Stream(device=self.device)
             self._v4_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quintessentia-v4-cube")
+            # Pre-allocate 2 fixed GPU uint8 slabs (or 1 on ultra-tight VRAM) for zero-malloc single-DMA PCIe transfers!
+            n_slabs = 2 if (init_pool_b >= 2 * self._v4_est_layer_bytes and streamed_count >= 2) else 1
+            try:
+                self._v4_slab_pool = _StreamedLayerSlabPool(
+                    self.device, num_slots=n_slabs, init_bytes=int(self._v4_est_layer_bytes * 1.05)
+                )
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                self._v4_slab_pool = _StreamedLayerSlabPool(self.device, num_slots=1, init_bytes=0)
         elif self.relay_enabled and self.resident_layers < self.num_layers:
             from src.q1_cube_engine import Q1RoleCycleArena
             # Only a bound: Q1RoleCycleArena does not allocate three full slots.
@@ -3099,7 +3879,16 @@ class AirLLMLazyBinaryHalvingRunner:
             self._relay = Q1RoleCycleArena(max(1, max_bytes), self.device)
             if self.device.type == "cuda":
                 self._relay_prepare_stream = torch.cuda.Stream(device=self.device)
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(self.device)
+                except Exception:
+                    free_b = 0
+                streamed_n = max(1, self.num_layers - self.resident_layers)
+                n_slabs = 2 if (streamed_n >= 2 and free_b >= 2 * max_bytes + 384 * 1024**2) else 1
+                self._relay_slab_pool = _StreamedLayerSlabPool(self.device, num_slots=n_slabs, init_bytes=0)
             self._relay_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quintessentia-cube-B")
+        if self.moe_cache is not None and moe_router_map and hasattr(self.moe_cache, "bind_router_modules"):
+            self.moe_cache.bind_router_modules(moe_router_map)
         return self
 
     def _prepare_relay(self, layer_idx: int) -> None:
@@ -3110,6 +3899,39 @@ class AirLLMLazyBinaryHalvingRunner:
         cached = self._host_cache.get(layer_idx)
         if cached is not None:
             pkg, nbytes = cached
+            if (
+                self.device.type == "cuda"
+                and self._relay_prepare_stream is not None
+                and isinstance(pkg, tuple)
+                and len(pkg) == 3
+                and pkg[0] == "blob"
+                and (
+                    self._relay_slab_pool is None
+                    or len(self._relay_active_slabs) < self._relay_slab_pool.num_slots
+                )
+            ):
+                # True compute-overlapped single-DMA PCIe H2D into alternate GPU slab slot on background stream!
+                _, host_blob, manifest = pkg
+                total_b = int(manifest["total_bytes"])
+                with torch.cuda.device(self.device), torch.cuda.stream(self._relay_prepare_stream):
+                    if self._relay_slab_pool is not None:
+                        slot_id, gpu_slab = self._relay_slab_pool.acquire(total_b, self._relay_prepare_stream)
+                    else:
+                        slot_id = -1
+                        gpu_slab = torch.empty((total_b,), dtype=torch.uint8, device=self.device)
+                    gpu_slab.copy_(host_blob, non_blocking=bool(manifest.get("is_pinned", False)))
+                    gpu_pkg = _slice_gpu_slab_to_pkg(gpu_slab, manifest)
+                    gpu_pkg["_slab_slot"] = slot_id
+                    gpu_pkg["_slab_buf"] = gpu_slab
+                    ready = torch.cuda.Event(enable_timing=False)
+                    ready.record(self._relay_prepare_stream)
+                if slot_id >= 0:
+                    self._relay_active_slabs[int(layer_idx)] = slot_id
+                self._relay.stage_payload_into_B(("gpu_blob", gpu_pkg, ready), total_b)
+                self._relay_staged = True
+                self.relay_cache_prepares += 1
+                self.relay_gpu_prepares += 1
+                return
             self._relay.stage_payload_into_B(("cached", pkg), nbytes)
             self._relay_staged = True
             self.relay_cache_prepares += 1
@@ -3175,6 +3997,7 @@ class AirLLMLazyBinaryHalvingRunner:
                 w, b = self._load_linear_weight_and_bias(raw, name, transposed_set, self.device)
                 tree, meta = carve_q1_cubes_incremental(w, depth, root_bits=self.root_bits,
                     group_size=self.group_size, use_fwht=self.use_fwht, sinkhorn_iters=self.sinkhorn_iters)
+                tree = _pack_q1_dict_in_place(tree, group_size=self.group_size, use_fwht=self.use_fwht)
                 pkg['q1'][name] = dict(tensors=tree, bias=b, meta=meta, k_used=int(depth))
                 del w
             for name, dtype in spec['other_params']:
@@ -3188,12 +4011,19 @@ class AirLLMLazyBinaryHalvingRunner:
                          for v in pkg['q1'].values()) + _tensor_dict_bytes(pkg['other'])
             host = None
             if nbytes <= self.host_cache_bytes:
-                host = {'q1': {name: dict(tensors={k:pooled_cpu(v) for k,v in ent['tensors'].items()},
-                         bias=None if ent['bias'] is None else pooled_cpu(ent['bias']), meta=ent['meta'],
-                         k_used=int(ent.get('k_used', ent['meta'].root_bits)))
-                         for name,ent in pkg['q1'].items()},
-                        'other': {k:pooled_cpu(v) for k,v in pkg['other'].items()},
-                        'buffers': {k:pooled_cpu(v) for k,v in pkg['buffers'].items()}}
+                host_blob, manifest, blob_b = _pack_layer_pkg_to_host_blob(
+                    pkg, device=self.device, group_size=self.group_size, use_fwht=self.use_fwht
+                )
+                if host_blob is not None and manifest is not None:
+                    host = ("blob", host_blob, manifest)
+                    nbytes = blob_b
+                else:
+                    host = {'q1': {name: dict(tensors={k:pooled_cpu(v) for k,v in ent['tensors'].items()},
+                             bias=None if ent['bias'] is None else pooled_cpu(ent['bias']), meta=ent['meta'],
+                             k_used=int(ent.get('k_used', ent['meta'].root_bits)))
+                             for name,ent in pkg['q1'].items()},
+                            'other': {k:pooled_cpu(v) for k,v in pkg['other'].items()},
+                            'buffers': {k:pooled_cpu(v) for k,v in pkg['buffers'].items()}}
             ready = torch.cuda.Event(enable_timing=False)
             ready.record(self._relay_prepare_stream)
         self.relay_gpu_prepares += 1
@@ -3206,6 +4036,9 @@ class AirLLMLazyBinaryHalvingRunner:
             # prepared work. Finish the single bounded read before reusing B.
             if self._relay_future is not None:
                 self._relay_future.result()
+            stale_slot = self._relay_active_slabs.pop(int(self._relay_layer), -1)
+            if stale_slot >= 0 and self._relay_slab_pool is not None:
+                self._relay_slab_pool.release(stale_slot, self._relay_prepare_stream or torch.cuda.current_stream(self.device))
             self._relay.buffers[self._relay.warm_area] = None
             self._relay.area_used_bytes[self._relay.warm_area] = 0
             self._relay_layer = self._relay_future = None
@@ -3224,19 +4057,36 @@ class AirLLMLazyBinaryHalvingRunner:
 
     @torch.no_grad()
     def _v4_prepare_layer(self, layer_idx: int, plane_shed: int = 0):
-        """Background worker: load from prefix-pinned Host Q1 cache OR disk + 5ms GPU ballot carve."""
+        """Background worker: single-DMA bulk copy from pinned unified layer blob OR disk + GPU ballot carve."""
         t0 = time.perf_counter()
         spec = self._layer_specs[layer_idx]
         cached = self._host_cache.get(layer_idx)
         in_cone = (self.num_layers >= 8 and layer_idx < 4)
         with torch.cuda.device(self.device), torch.cuda.stream(self._v4_prepare_stream):
             if cached is not None:
-                h_pkg, _ = cached
+                h_pkg, nbytes_cached = cached
+                if isinstance(h_pkg, tuple) and len(h_pkg) == 3 and h_pkg[0] == "blob":
+                    _, host_blob, manifest = h_pkg
+                    total_b = int(manifest["total_bytes"])
+                    if self._v4_slab_pool is not None:
+                        slot_id, gpu_slab = self._v4_slab_pool.acquire(total_b, self._v4_prepare_stream)
+                    else:
+                        slot_id = -1
+                        gpu_slab = torch.empty((total_b,), dtype=torch.uint8, device=self.device)
+                    # ONE single bulk async DMA across PCIe for the ENTIRE layer!
+                    gpu_slab.copy_(host_blob, non_blocking=bool(manifest.get("is_pinned", False)))
+                    pkg = _slice_gpu_slab_to_pkg(gpu_slab, manifest)
+                    pkg["_slab_slot"] = slot_id
+                    pkg["_slab_buf"] = gpu_slab
+                    ready = torch.cuda.Event(enable_timing=False)
+                    ready.record(self._v4_prepare_stream)
+                    return pkg, None, total_b, ready, (time.perf_counter() - t0) * 1000.0, True, 0
+
                 pkg = {"q1": {}, "other": {}, "buffers": {}}
                 for sub_name in spec["linear_map"]:
                     he = h_pkg["q1"][sub_name]
                     pkg["q1"][sub_name] = {
-                        "tensors": {k: v.to(self.device, non_blocking=True) for k, v in he["tensors"].items()},
+                        "tensors": {k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in he["tensors"].items()},
                         "bias": None if he["bias"] is None else he["bias"].to(self.device, non_blocking=True),
                         "meta": he["meta"],
                         "k_used": int(he.get("k_used", he["meta"].root_bits)),
@@ -3279,6 +4129,7 @@ class AirLLMLazyBinaryHalvingRunner:
                 if _m0_b:
                     self._record_m0_rssf_balance(_m0_b)
                 del w_raw
+                t_gpu = _pack_q1_dict_in_place(t_gpu, group_size=self.group_size, use_fwht=self.use_fwht)
                 carved_cubes += int(k_used)
                 pkg["q1"][sub_name] = {"tensors": t_gpu, "bias": b_gpu, "meta": meta, "k_used": int(k_used)}
             for pname, dt in spec["other_params"]:
@@ -3293,27 +4144,20 @@ class AirLLMLazyBinaryHalvingRunner:
                 + (0 if v["bias"] is None else v["bias"].numel() * v["bias"].element_size())
                 for v in pkg["q1"].values()
             ) + _tensor_dict_bytes(pkg["other"])
-            ready = torch.cuda.Event(enable_timing=False)
-            ready.record(self._v4_prepare_stream)
-            host_pkg = None
+            host_pkg: Any = None
             if (
                 self.host_cache_bytes > 0
                 and layer_idx not in self._host_cache
                 and (self._host_cached_bytes + nbytes) <= self.host_cache_bytes
             ):
-                host_pkg = {
-                    "q1": {
-                        sn: {
-                            "tensors": {k: pooled_cpu(v) for k, v in ent["tensors"].items()},
-                            "bias": None if ent["bias"] is None else pooled_cpu(ent["bias"]),
-                            "meta": ent["meta"],
-                            "k_used": ent["k_used"],
-                        }
-                        for sn, ent in pkg["q1"].items()
-                    },
-                    "other": {k: pooled_cpu(v) for k, v in pkg["other"].items()},
-                    "buffers": {k: pooled_cpu(v) for k, v in pkg["buffers"].items()},
-                }
+                host_blob, manifest, blob_b = _pack_layer_pkg_to_host_blob(
+                    pkg, device=self.device, group_size=self.group_size, use_fwht=self.use_fwht
+                )
+                if host_blob is not None and manifest is not None:
+                    host_pkg = ("blob", host_blob, manifest)
+                    nbytes = blob_b
+            ready = torch.cuda.Event(enable_timing=False)
+            ready.record(self._v4_prepare_stream)
         return pkg, host_pkg, nbytes, ready, (time.perf_counter() - t0) * 1000.0, False, carved_cubes
 
     def _v4_schedule_ahead(self, cur_layer_idx: int) -> None:
@@ -3339,6 +4183,12 @@ class AirLLMLazyBinaryHalvingRunner:
             self._v4_window_depth = max_fit
             self._v4_plane_shed = 0
         self._v4_m2.max_warm_regions = self._v4_window_depth
+
+        # When using the pre-allocated slab pool, cap in-flight lookahead to available free ring slots
+        if self._v4_slab_pool is not None:
+            busy_slabs = len(self._v4_active_slabs)
+            free_slabs = max(0, self._v4_slab_pool.num_slots - busy_slabs)
+            self._v4_window_depth = min(self._v4_window_depth, free_slabs)
 
         # Queue upcoming streamed layers ahead of the wave up to M1's live window_depth
         cur = cur_layer_idx
@@ -3371,8 +4221,11 @@ class AirLLMLazyBinaryHalvingRunner:
                 self.cancel_check()
             if layer_idx in self._resident_ready:
                 self.resident_layer_hits += 1
-                if self._v4_m2 is not None and layer_idx == self.resident_layers - 1:
-                    self._v4_schedule_ahead(layer_idx)
+                if layer_idx == self.resident_layers - 1 and self.resident_layers < self.num_layers:
+                    if self._v4_m2 is not None:
+                        self._v4_schedule_ahead(layer_idx)
+                    elif self._relay is not None:
+                        self._prepare_relay(self.resident_layers)
                 return args, kwargs
 
             spec = self._layer_specs[layer_idx]
@@ -3428,18 +4281,48 @@ class AirLLMLazyBinaryHalvingRunner:
                         ready_event=ready_ev,
                         recurring_hint=(self._v4_window_depth >= streamed_count),
                     )
+                slab_slot = int(pkg.get("_slab_slot", -1))
+                if slab_slot >= 0:
+                    self._v4_active_slabs[layer_idx] = slab_slot
+                layer_shells = self._persistent_q1_shells.setdefault(layer_idx, {})
+                eff_tol = (
+                    ((0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol)
+                    if self.trunk_mirror_tol is not None
+                    else None
+                )
                 for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
                     ent = pkg["q1"][sub_name]
                     k_used = int(ent.get("k_used", ent["meta"].root_bits))
-                    q1_mod = BinaryHalvingQ1Linear(
-                        in_f, out_f, ent["tensors"], ent["meta"],
-                        bias=ent["bias"], layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
-                    )
-                    q1_mod.active_cubes = min(n_cubes, k_used)
-                    q1_mod.micro_agent_tol = self.micro_agent_tol
-                    q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol
-                    self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
-                    _set_submodule(module, sub_name, q1_mod)
+                    t_dict = ent["tensors"]
+                    shell_mod = layer_shells.get(sub_name)
+                    if shell_mod is not None and "packed_pkt" in t_dict:
+                        stored_p = int(ent.get("stored_planes") or _pkt_dims_from_dict(t_dict)[1])
+                        shell_mod.rebind_packet_views(
+                            t_dict["packed_pkt"],
+                            t_dict["row_scale"],
+                            t_dict["col_scale"],
+                            ent["bias"],
+                            stored_planes=stored_p,
+                            active_cubes=min(n_cubes, k_used),
+                            meta=ent["meta"],
+                        )
+                        shell_mod.micro_agent_tol = self.micro_agent_tol
+                        shell_mod.mirror_diff_tol = eff_tol
+                        if eff_tol is not None:
+                            self._restore_trunk_anchor_if_any(shell_mod, layer_idx, sub_name)
+                    else:
+                        q1_mod = BinaryHalvingQ1Linear(
+                            in_f, out_f, t_dict, ent["meta"],
+                            bias=ent["bias"], layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
+                        )
+                        q1_mod.active_cubes = min(n_cubes, k_used)
+                        q1_mod.micro_agent_tol = self.micro_agent_tol
+                        q1_mod.mirror_diff_tol = eff_tol
+                        if eff_tol is not None:
+                            self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
+                        _set_submodule(module, sub_name, q1_mod)
+                        if q1_mod.packed_pkt is not None:
+                            layer_shells[sub_name] = q1_mod
                 for pname, dt in other_params:
                     if pname in pkg["other"]:
                         set_module_tensor_to_device(module, pname, self.device, value=pkg["other"][pname], dtype=dt, clear_cache=False)
@@ -3476,44 +4359,151 @@ class AirLLMLazyBinaryHalvingRunner:
                         self.host_cache_evictions += 1
                     self._host_cache[layer_idx] = (host, entry_b)
                     self._host_cached_bytes += entry_b
-            if prepared is not None and prepared[0] in ("cached", "prepared"):
+            if prepared is not None and prepared[0] == "gpu_blob":
+                gpu_pkg, ready_ev = prepared[1], prepared[2]
+                if ready_ev is not None and self.device.type == "cuda":
+                    torch.cuda.current_stream(self.device).wait_event(ready_ev)
+                self.host_cache_hits += 1
+                if layer_idx in self._host_cache:
+                    self._host_cache.move_to_end(layer_idx)
+                q1_gpu = gpu_pkg["q1"]
+                other_gpu = gpu_pkg["other"]
+                buffers_gpu = gpu_pkg.get("buffers", {})
+                layer_shells = self._persistent_q1_shells.setdefault(layer_idx, {})
+                for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
+                    ent = q1_gpu[sub_name]
+                    t_gpu = ent["tensors"]
+                    b_gpu = ent["bias"]
+                    k_used = int(ent.get("k_used", ent["meta"].root_bits))
+                    active_bytes += _tensor_dict_bytes(t_gpu) + (0 if b_gpu is None else b_gpu.numel() * b_gpu.element_size())
+                    shell_mod = layer_shells.get(sub_name)
+                    if shell_mod is not None and "packed_pkt" in t_gpu:
+                        stored_p = int(ent.get("stored_planes") or _pkt_dims_from_dict(t_gpu)[1])
+                        shell_mod.rebind_packet_views(
+                            t_gpu["packed_pkt"], t_gpu["row_scale"], t_gpu["col_scale"], b_gpu,
+                            stored_planes=stored_p, active_cubes=min(n_cubes, k_used), meta=ent["meta"],
+                        )
+                        shell_mod.micro_agent_tol = self.micro_agent_tol
+                    else:
+                        q1_mod = BinaryHalvingQ1Linear(
+                            in_f, out_f, t_gpu, ent["meta"],
+                            bias=b_gpu, layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
+                        )
+                        q1_mod.active_cubes = min(n_cubes, k_used)
+                        q1_mod.micro_agent_tol = self.micro_agent_tol
+                        _set_submodule(module, sub_name, q1_mod)
+                        if q1_mod.packed_pkt is not None:
+                            layer_shells[sub_name] = q1_mod
+                for pname, dt in other_params:
+                    if pname in other_gpu:
+                        t_g = other_gpu[pname]
+                        active_bytes += t_g.numel() * t_g.element_size()
+                        set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
+                for bname, bdt in other_buffers:
+                    if bname in buffers_gpu:
+                        set_module_tensor_to_device(module, bname, self.device, value=buffers_gpu[bname], dtype=bdt, clear_cache=False)
+            elif prepared is not None and prepared[0] in ("cached", "prepared"):
                 cached = (prepared[1], 0)
-            if cached is not None:
+            if (prepared is None or prepared[0] != "gpu_blob") and cached is not None:
                 if prepared is None or prepared[0] != "prepared":
                     self.host_cache_hits += 1
                 if layer_idx in self._host_cache:
                     self._host_cache.move_to_end(layer_idx)
                 pkg, _ = cached
-                q1_host = pkg["q1"]
-                other_host = pkg["other"]
-                buffers_host = pkg.get("buffers", {})
-                for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
-                    h_entry = q1_host[sub_name]
-                    t_gpu = {k: v.to(self.device, non_blocking=True) for k, v in h_entry["tensors"].items()}
-                    b_gpu = None if h_entry["bias"] is None else h_entry["bias"].to(self.device, non_blocking=True)
-                    active_bytes += _tensor_dict_bytes(t_gpu) + (0 if b_gpu is None else b_gpu.numel() * b_gpu.element_size())
-                    q1_mod = BinaryHalvingQ1Linear(
-                        in_f, out_f, t_gpu, h_entry["meta"],
-                        bias=b_gpu, layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
-                    )
-                    k_used = int(h_entry.get("k_used", h_entry["meta"].root_bits))
-                    q1_mod.active_cubes = min(n_cubes, k_used)
-                    q1_mod.micro_agent_tol = self.micro_agent_tol
-                    if self.mirror_v4_trunk:
-                        in_cone_c = (self.num_layers >= 8 and layer_idx < 4)
-                        q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone_c else self.trunk_mirror_tol
-                        self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
-                    _set_submodule(module, sub_name, q1_mod)
-                for pname, dt in other_params:
-                    if pname in other_host:
-                        t_g = other_host[pname].to(self.device, dtype=dt, non_blocking=True)
-                        active_bytes += t_g.numel() * t_g.element_size()
-                        set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
-                for bname, bdt in other_buffers:
-                    if bname in buffers_host:
-                        b_g = buffers_host[bname].to(self.device, dtype=bdt, non_blocking=True)
-                        set_module_tensor_to_device(module, bname, self.device, value=b_g, dtype=bdt, clear_cache=False)
-            else:
+                if isinstance(pkg, tuple) and len(pkg) == 3 and pkg[0] == "blob":
+                    _, host_blob, manifest = pkg
+                    total_b = int(manifest["total_bytes"])
+                    if self.device.type == "cuda" and self._relay_slab_pool is not None:
+                        slot_id, gpu_slab = self._relay_slab_pool.acquire(total_b, torch.cuda.current_stream(self.device))
+                        self._relay_active_slabs[layer_idx] = slot_id
+                    else:
+                        gpu_slab = torch.empty((total_b,), dtype=torch.uint8, device=self.device)
+                    gpu_slab.copy_(host_blob, non_blocking=bool(manifest.get("is_pinned", False)) and self.device.type == "cuda")
+                    gpu_pkg = _slice_gpu_slab_to_pkg(gpu_slab, manifest)
+                    q1_host = gpu_pkg["q1"]
+                    other_host = gpu_pkg["other"]
+                    buffers_host = gpu_pkg.get("buffers", {})
+                    layer_shells = self._persistent_q1_shells.setdefault(layer_idx, {})
+                    for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
+                        ent = q1_host[sub_name]
+                        t_gpu = ent["tensors"]
+                        b_gpu = ent["bias"]
+                        k_used = int(ent.get("k_used", ent["meta"].root_bits))
+                        active_bytes += _tensor_dict_bytes(t_gpu) + (0 if b_gpu is None else b_gpu.numel() * b_gpu.element_size())
+                        shell_mod = layer_shells.get(sub_name)
+                        if shell_mod is not None and "packed_pkt" in t_gpu:
+                            stored_p = int(ent.get("stored_planes") or _pkt_dims_from_dict(t_gpu)[1])
+                            shell_mod.rebind_packet_views(
+                                t_gpu["packed_pkt"], t_gpu["row_scale"], t_gpu["col_scale"], b_gpu,
+                                stored_planes=stored_p, active_cubes=min(n_cubes, k_used), meta=ent["meta"],
+                            )
+                            shell_mod.micro_agent_tol = self.micro_agent_tol
+                        else:
+                            q1_mod = BinaryHalvingQ1Linear(
+                                in_f, out_f, t_gpu, ent["meta"],
+                                bias=b_gpu, layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
+                            )
+                            q1_mod.active_cubes = min(n_cubes, k_used)
+                            q1_mod.micro_agent_tol = self.micro_agent_tol
+                            _set_submodule(module, sub_name, q1_mod)
+                            if q1_mod.packed_pkt is not None:
+                                layer_shells[sub_name] = q1_mod
+                    for pname, dt in other_params:
+                        if pname in other_host:
+                            t_g = other_host[pname]
+                            active_bytes += t_g.numel() * t_g.element_size()
+                            set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
+                    for bname, bdt in other_buffers:
+                        if bname in buffers_host:
+                            set_module_tensor_to_device(module, bname, self.device, value=buffers_host[bname], dtype=bdt, clear_cache=False)
+                else:
+                    q1_host = pkg["q1"]
+                    other_host = pkg["other"]
+                    buffers_host = pkg.get("buffers", {})
+                    layer_shells = self._persistent_q1_shells.setdefault(layer_idx, {})
+                    for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
+                        h_entry = q1_host[sub_name]
+                        t_gpu = {k: (v.to(self.device, non_blocking=True) if v.device != self.device else v) for k, v in h_entry["tensors"].items()}
+                        b_gpu = None if h_entry["bias"] is None else (h_entry["bias"].to(self.device, non_blocking=True) if h_entry["bias"].device != self.device else h_entry["bias"])
+                        active_bytes += _tensor_dict_bytes(t_gpu) + (0 if b_gpu is None else b_gpu.numel() * b_gpu.element_size())
+                        k_used = int(h_entry.get("k_used", h_entry["meta"].root_bits))
+                        shell_mod = layer_shells.get(sub_name)
+                        if shell_mod is not None and "packed_pkt" in t_gpu:
+                            stored_p = _pkt_dims_from_dict(t_gpu)[1]
+                            shell_mod.rebind_packet_views(
+                                t_gpu["packed_pkt"], t_gpu["row_scale"], t_gpu["col_scale"], b_gpu,
+                                stored_planes=stored_p, active_cubes=min(n_cubes, k_used), meta=h_entry["meta"],
+                            )
+                            shell_mod.micro_agent_tol = self.micro_agent_tol
+                        else:
+                            q1_mod = BinaryHalvingQ1Linear(
+                                in_f, out_f, t_gpu, h_entry["meta"],
+                                bias=b_gpu, layer_idx=layer_idx, proj_name=sub_name.rsplit(".", 1)[-1],
+                            )
+                            q1_mod.active_cubes = min(n_cubes, k_used)
+                            q1_mod.micro_agent_tol = self.micro_agent_tol
+                            if self.mirror_v4_trunk:
+                                in_cone_c = (self.num_layers >= 8 and layer_idx < 4)
+                                q1_mod.mirror_diff_tol = (
+                                    ((0.5 * self.trunk_mirror_tol) if in_cone_c else self.trunk_mirror_tol)
+                                    if self.trunk_mirror_tol is not None
+                                    else None
+                                )
+                                if q1_mod.mirror_diff_tol is not None:
+                                    self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
+                            _set_submodule(module, sub_name, q1_mod)
+                            if q1_mod.packed_pkt is not None:
+                                layer_shells[sub_name] = q1_mod
+                    for pname, dt in other_params:
+                        if pname in other_host:
+                            t_g = other_host[pname].to(self.device, dtype=dt, non_blocking=True)
+                            active_bytes += t_g.numel() * t_g.element_size()
+                            set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
+                    for bname, bdt in other_buffers:
+                        if bname in buffers_host:
+                            b_g = buffers_host[bname].to(self.device, dtype=bdt, non_blocking=True)
+                            set_module_tensor_to_device(module, bname, self.device, value=b_g, dtype=bdt, clear_cache=False)
+            elif prepared is None or prepared[0] != "gpu_blob":
                 self.disk_layer_reads += 1
                 raw_tensors = prepared[1] if prepared is not None else self.layer_reader(layer_idx)
                 q1_for_host: Dict[str, Any] = {}
@@ -3564,19 +4554,37 @@ class AirLLMLazyBinaryHalvingRunner:
                     q1_mod.active_cubes = k_used
                     q1_mod.micro_agent_tol = self.micro_agent_tol
                     if self.mirror_v4_trunk:
-                        q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol
+                        q1_mod.mirror_diff_tol = (
+                            ((0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol)
+                            if self.trunk_mirror_tol is not None
+                            else None
+                        )
                         if is_resident_target:
                             self._trunk_q1_modules.append(q1_mod)
-                        else:
+                        elif q1_mod.mirror_diff_tol is not None:
                             self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
                     _set_submodule(module, sub_name, q1_mod)
+                    if (not is_resident_target) and q1_mod.packed_pkt is not None:
+                        self._persistent_q1_shells.setdefault(layer_idx, {})[sub_name] = q1_mod
                     if keep_in_host:
-                        q1_for_host[sub_name] = {
-                            "tensors": {k: pooled_cpu(v) for k, v in t_gpu.items()},
-                            "bias": None if b_gpu is None else pooled_cpu(b_gpu),
-                            "meta": meta,
-                            "k_used": int(k_used),
-                        }
+                        if self.device.type == "cuda" and q1_mod.packed_pkt is not None:
+                            q1_for_host[sub_name] = {
+                                "tensors": {
+                                    "packed_pkt": q1_mod.packed_pkt,
+                                    "row_scale": q1_mod.row_scale,
+                                    "col_scale": q1_mod.col_scale,
+                                },
+                                "bias": b_gpu,
+                                "meta": meta,
+                                "k_used": int(k_used),
+                            }
+                        else:
+                            q1_for_host[sub_name] = {
+                                "tensors": {k: pooled_cpu(v) for k, v in t_gpu.items()},
+                                "bias": None if b_gpu is None else pooled_cpu(b_gpu),
+                                "meta": meta,
+                                "k_used": int(k_used),
+                            }
 
                 for pname, dt in other_params:
                     if pname in raw_tensors:
@@ -3585,7 +4593,7 @@ class AirLLMLazyBinaryHalvingRunner:
                         active_bytes += t_g.numel() * t_g.element_size()
                         set_module_tensor_to_device(module, pname, self.device, value=t_g, dtype=dt, clear_cache=False)
                         if keep_in_host:
-                            other_for_host[pname] = pooled_cpu(t_raw)
+                            other_for_host[pname] = t_g if self.device.type == "cuda" else pooled_cpu(t_raw)
 
                 for bname, bdt in other_buffers:
                     if bname in raw_tensors:
@@ -3593,23 +4601,43 @@ class AirLLMLazyBinaryHalvingRunner:
                         b_g = b_raw.to(device=self.device, dtype=bdt)
                         set_module_tensor_to_device(module, bname, self.device, value=b_g, dtype=bdt, clear_cache=False)
                         if keep_in_host:
-                            buffers_for_host[bname] = pooled_cpu(b_raw)
+                            buffers_for_host[bname] = b_g if self.device.type == "cuda" else pooled_cpu(b_raw)
 
                 del raw_tensors
                 if keep_in_host:
+                    raw_pkg_for_host = {"q1": q1_for_host, "other": other_for_host, "buffers": buffers_for_host}
                     entry_b = sum(
                         _tensor_dict_bytes(v["tensors"]) + (0 if v["bias"] is None else v["bias"].numel() * v["bias"].element_size())
                         for v in q1_for_host.values()
                     ) + _tensor_dict_bytes(other_for_host)
                     if entry_b <= self.host_cache_bytes:
+                        host_entry: Any = None
+                        if self.device.type == "cuda":
+                            host_blob, manifest, blob_b = _pack_layer_pkg_to_host_blob(
+                                raw_pkg_for_host, device=self.device, group_size=self.group_size, use_fwht=self.use_fwht
+                            )
+                            if host_blob is not None and manifest is not None:
+                                host_entry = ("blob", host_blob, manifest)
+                                entry_b = blob_b
+                        if host_entry is None:
+                            host_entry = {
+                                "q1": {
+                                    sn: {
+                                        "tensors": {k: pooled_cpu(v) for k, v in ent["tensors"].items()},
+                                        "bias": None if ent["bias"] is None else pooled_cpu(ent["bias"]),
+                                        "meta": ent["meta"],
+                                        "k_used": int(ent.get("k_used", ent["meta"].root_bits)),
+                                    }
+                                    for sn, ent in q1_for_host.items()
+                                },
+                                "other": {k: pooled_cpu(v) for k, v in other_for_host.items()},
+                                "buffers": {k: pooled_cpu(v) for k, v in buffers_for_host.items()},
+                            }
                         while self._host_cache and (self._host_cached_bytes + entry_b > self.host_cache_bytes):
                             _, (_, old_b) = self._host_cache.popitem(last=False)
                             self._host_cached_bytes -= old_b
                             self.host_cache_evictions += 1
-                        self._host_cache[layer_idx] = (
-                            {"q1": q1_for_host, "other": other_for_host, "buffers": buffers_for_host},
-                            entry_b,
-                        )
+                        self._host_cache[layer_idx] = (host_entry, entry_b)
                         self._host_cached_bytes += entry_b
 
             if is_resident_target:
@@ -3661,20 +4689,33 @@ class AirLLMLazyBinaryHalvingRunner:
                         items_dispatched=1,
                     )
                 streamed_count = max(1, self.num_layers - self.resident_layers)
+                keep_reusable = (self._v4_window_depth >= streamed_count) and (self._v4_slab_pool is None)
                 self._v4_m2.finish_region(
                     ("trunk_layer", layer_idx),
-                    keep_if_reusable=(self._v4_window_depth >= streamed_count),
+                    keep_if_reusable=keep_reusable,
                 )
                 pinned_tied_pfxs = spec.get("pinned_tied_prefixes", ())
+                layer_shells = self._persistent_q1_shells.get(layer_idx, {})
                 for sub_name, (in_f, out_f, has_bias, _) in linear_map.items():
                     if pinned_tied_pfxs and sub_name.startswith(pinned_tied_pfxs):
                         continue
-                    shell = nn.Linear(in_f, out_f, bias=has_bias, device="meta", dtype=torch.bfloat16)
-                    self._save_and_retire_submodule(module, layer_idx, sub_name, shell)
+                    shell_mod = layer_shells.get(sub_name)
+                    if shell_mod is not None:
+                        # Zero-churn retirement: detach GPU slab slice views while keeping Python shell mounted!
+                        shell_mod.detach_packet_views()
+                    else:
+                        shell = nn.Linear(in_f, out_f, bias=has_bias, device="meta", dtype=torch.bfloat16)
+                        self._save_and_retire_submodule(module, layer_idx, sub_name, shell)
                 for pname, _ in other_params:
                     if pinned_tied_pfxs and pname.startswith(pinned_tied_pfxs):
                         continue
                     set_module_tensor_to_device(module, pname, "meta", clear_cache=False)
+                slab_slot = self._v4_active_slabs.pop(layer_idx, -1)
+                if slab_slot >= 0 and self._v4_slab_pool is not None:
+                    self._v4_slab_pool.release(slab_slot, torch.cuda.current_stream(self.device))
+                    if self._v4_slab_pool.num_slots == 1:
+                        # On 1-slot ring, immediately kick off L+1 DMA on copy_stream right after freeing the slot
+                        self._v4_schedule_ahead(layer_idx)
                 self._active_layer = None
                 self.standby_bytes = 0
                 return output
@@ -3689,17 +4730,24 @@ class AirLLMLazyBinaryHalvingRunner:
             # A -> B (retire active layer) -> C(0) (zero standby bytes in VRAM)
             self.transitions["A->B"] += 1
             pinned_tied_pfxs = spec.get("pinned_tied_prefixes", ())
+            layer_shells = self._persistent_q1_shells.get(layer_idx, {})
             for sub_name, (in_f, out_f, has_bias, _) in linear_map.items():
                 if pinned_tied_pfxs and sub_name.startswith(pinned_tied_pfxs):
                     continue
-                # Replace active BinaryHalvingQ1Linear with zero-byte meta nn.Linear shell
-                shell = nn.Linear(in_f, out_f, bias=has_bias, device="meta", dtype=torch.bfloat16)
-                self._save_and_retire_submodule(module, layer_idx, sub_name, shell)
+                shell_mod = layer_shells.get(sub_name)
+                if shell_mod is not None:
+                    shell_mod.detach_packet_views()
+                else:
+                    # Replace active BinaryHalvingQ1Linear with zero-byte meta nn.Linear shell
+                    shell = nn.Linear(in_f, out_f, bias=has_bias, device="meta", dtype=torch.bfloat16)
+                    self._save_and_retire_submodule(module, layer_idx, sub_name, shell)
             for pname, _ in other_params:
                 if pinned_tied_pfxs and pname.startswith(pinned_tied_pfxs):
                     continue
                 set_module_tensor_to_device(module, pname, "meta", clear_cache=False)
-
+            r_slot = self._relay_active_slabs.pop(layer_idx, -1)
+            if r_slot >= 0 and self._relay_slab_pool is not None and self.device.type == "cuda":
+                self._relay_slab_pool.release(r_slot, torch.cuda.current_stream(self.device))
             self.transitions["B->C"] += 1
             self.rotations += 1
             self._active_layer = None
@@ -3770,7 +4818,11 @@ class AirLLMLazyBinaryHalvingRunner:
             q1_mod.active_cubes = k_used
             q1_mod.micro_agent_tol = self.micro_agent_tol
             if self.mirror_v4_trunk:
-                q1_mod.mirror_diff_tol = (0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol
+                q1_mod.mirror_diff_tol = (
+                    ((0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol)
+                    if self.trunk_mirror_tol is not None
+                    else None
+                )
                 self._trunk_q1_modules.append(q1_mod)
             _set_submodule(module, sub_name, q1_mod)
 
@@ -3884,6 +4936,38 @@ class AirLLMLazyBinaryHalvingRunner:
             self.moe_cache._mirror_anchors.clear()
         clear_q1_prefill_scratch()
 
+    def reset_after_abort(self) -> None:
+        """Release any in-flight slab slots and detach streamed shells after an interrupted forward."""
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:
+                pass
+        interrupted_layers = set(self._v4_active_slabs.keys()) | set(self._relay_active_slabs.keys())
+        if self._active_layer is not None:
+            interrupted_layers.add(int(self._active_layer))
+        for l_idx in interrupted_layers:
+            if l_idx in self._resident_ready:
+                continue
+            layer_shells = self._persistent_q1_shells.get(l_idx, {})
+            for shell_mod in layer_shells.values():
+                try:
+                    shell_mod.detach_packet_views()
+                except Exception:
+                    pass
+        if self._v4_slab_pool is not None:
+            for l_idx, slot_id in list(self._v4_active_slabs.items()):
+                if slot_id >= 0:
+                    self._v4_slab_pool.release(slot_id, None)
+        self._v4_active_slabs.clear()
+        if self._relay_slab_pool is not None:
+            for l_idx, slot_id in list(self._relay_active_slabs.items()):
+                if slot_id >= 0:
+                    self._relay_slab_pool.release(slot_id, None)
+        self._relay_active_slabs.clear()
+        self._active_layer = None
+        self.standby_bytes = 0
+
     def close(self) -> None:
         self.clear_mirror_anchors()
         if self._v4_pool is not None:
@@ -3902,6 +4986,15 @@ class AirLLMLazyBinaryHalvingRunner:
             self._v4_m2 = None
         self._v4_m1 = None
         self._v4_prepare_stream = None
+        if self._v4_slab_pool is not None:
+            self._v4_slab_pool.clear()
+            self._v4_slab_pool = None
+        self._v4_active_slabs.clear()
+        if self._relay_slab_pool is not None:
+            self._relay_slab_pool.clear()
+            self._relay_slab_pool = None
+        self._relay_active_slabs.clear()
+        self._persistent_q1_shells.clear()
         if self._relay_pool is not None:
             self._relay_pool.shutdown(wait=True, cancel_futures=True)
             self._relay_pool = None

@@ -27,7 +27,7 @@ class StaticHybridKVCache:
     GPU tensors so `torch.cuda.CUDAGraph` can replay every decode step with 0 host syncs.
     """
 
-    def __init__(self, ref_cache: Any, max_seq: int, device: torch.device) -> None:
+    def __init__(self, ref_cache: Any, max_seq: int, device: torch.device, *, skip_pinned: bool = False) -> None:
         self.max_seq = int(max_seq)
         if device.type == "cuda" and device.index is None:
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -61,6 +61,13 @@ class StaticHybridKVCache:
                     self._conv[li] = cs.clone() if cs is not None else None
                     self._rec[li] = rs.clone() if rs is not None else None
                 self._layer_kinds[li] = "linear"
+            elif skip_pinned and ("PinnedOffloaded" in cname or getattr(lyr, "is_quintessentia_pinned_layer", False)):
+                # Leave offloaded pinned-RAM KV layers managed live on ref_cache (executed eagerly between segments).
+                p_len = int(lyr.get_seq_length()) if hasattr(lyr, "get_seq_length") else 0
+                if p_len >= self.max_seq:
+                    raise ValueError(f"Initial pinned seq_len {p_len} >= max_seq {self.max_seq}")
+                self.seq_len_init = max(self.seq_len_init, p_len)
+                self._layer_kinds[li] = "pinned"
             else:
                 k_src = lyr.keys
                 v_src = lyr.values
@@ -125,6 +132,9 @@ class StaticHybridKVCache:
         """Copy updated GPU states back into the original HF/Preallocated cache for multi-turn KV prefix reuse."""
         seq = min(int(final_seq_len), self.max_seq)
         for li, kind in self._layer_kinds.items():
+            if kind == "pinned":
+                # Pinned offloaded KV layers were updated live in ref_cache during segmented decode.
+                continue
             if kind == "linear":
                 if li in self._direct_linear_layers:
                     # Live conv/recurrent tensors were updated in-place inside ref_cache (0 MiB copy!).
@@ -347,7 +357,7 @@ class StaticDenseGraphRunner:
         # onto the 2-stage INT8 __dp4a path (restored cleanly on close()).
         self._orig_tols.clear()
         for m in self.model.modules():
-            if hasattr(m, "mirror_diff_tol") and hasattr(m, "packed_lo"):
+            if hasattr(m, "mirror_diff_tol") and (getattr(m, "_is_binary_halving_q1_linear", False) or hasattr(m, "packed_lo")):
                 if getattr(m, "record_geometry", False) or getattr(m, "branch_stop_tol", None) is not None:
                     continue
                 self._orig_tols.append((m, m.mirror_diff_tol))
@@ -516,7 +526,7 @@ class StaticDenseMTPGraphRunner:
 
         self._orig_tols.clear()
         for mod in self.model.modules():
-            if hasattr(mod, "mirror_diff_tol") and hasattr(mod, "packed_lo"):
+            if hasattr(mod, "mirror_diff_tol") and (getattr(mod, "_is_binary_halving_q1_linear", False) or hasattr(mod, "packed_lo")):
                 if getattr(mod, "record_geometry", False) or getattr(mod, "branch_stop_tol", None) is not None:
                     continue
                 self._orig_tols.append((mod, mod.mirror_diff_tol))
@@ -596,6 +606,437 @@ class StaticDenseMTPGraphRunner:
             self._orig_tols.clear()
 
 
+class SegmentedHybridMTPGraphRunner:
+    """Segmented CUDAGraph runner for 100%-weight-resident models with partially offloaded KV layers.
+
+    Fixes the long-context throughput cliff (e.g. 63 -> 16 tok/s when even 1/8 full-attention KV
+    layers overflows to pinned RAM):
+      - Captures every contiguous GPU-resident layer segment + final `norm + lm_head` as CUDA Graphs
+        (sharing one `graph_pool_handle` across all segments and batch sizes `m in 1..max_m`).
+      - Runs ONLY the `1..K` offloaded KV layers eagerly between graph replays.
+      - Overlaps PCIe H2D prefetch of the next offloaded KV layer on `ref_cache.prefetch_stream`
+        behind the preceding GPU CUDAGraph segment (including `n_off == 1` via `prefetch_layer`!).
+      - Supports both Native MTP (`verify_step` for `M=1..4` + instant rollback of linear & pinned KV)
+        and plain M=1 decode (`step`).
+    """
+
+    def __init__(
+        self,
+        unified_engine: Any,
+        ref_cache: Any,
+        *,
+        max_seq: int,
+        max_drafts: int = 3,
+    ) -> None:
+        self.unified = unified_engine
+        self.engine = unified_engine.engine
+        self.model = self.engine.model
+        self.cfg = self.model.config
+        dev = self.engine.device
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+        self.dev = dev
+        self.dtype = getattr(self.engine, "dtype", torch.bfloat16)
+        self.ref_cache = ref_cache
+        self.max_seq = int(max_seq)
+        self.snap_mgr = getattr(self.engine, "_q1_snap_mgr", None)
+        req_d = max(0, min(3, int(max_drafts)))
+        if req_d > 0 and self.snap_mgr is not None:
+            req_d = min(req_d, int(self.snap_mgr.max_slots))
+        self.max_drafts = req_d
+        self.max_m = 1 + req_d
+
+        self.cache = StaticHybridKVCache(ref_cache, self.max_seq, self.dev, skip_pinned=True)
+        self.offload_indices: list[int] = [
+            i for i, k in sorted(self.cache._layer_kinds.items()) if k == "pinned"
+        ]
+        if not self.offload_indices:
+            raise ValueError("SegmentedHybridMTPGraphRunner requires >= 1 pinned offloaded KV layer")
+        num_layers = len(self.model.model.layers)
+        off_set = set(self.offload_indices)
+
+        # Build ordered execution plan: ("graph", seg_id, layer_indices, include_rotary, include_head) | ("offload", li)
+        self._ops: list[tuple] = []
+        seg_id = 0
+        cur_seg: list[int] = []
+        rotary_assigned = False
+        for li in range(num_layers):
+            if li in off_set:
+                if cur_seg:
+                    self._ops.append(("graph", seg_id, cur_seg, not rotary_assigned, False))
+                    rotary_assigned = True
+                    seg_id += 1
+                    cur_seg = []
+                self._ops.append(("offload", li))
+            else:
+                cur_seg.append(li)
+        if cur_seg:
+            self._ops.append(("graph", seg_id, cur_seg, not rotary_assigned, True))
+            rotary_assigned = True
+            seg_id += 1
+        else:
+            self._ops.append(("graph", seg_id, [], not rotary_assigned, True))
+            rotary_assigned = True
+            seg_id += 1
+        self._first_op_is_offload = bool(self._ops and self._ops[0][0] == "offload")
+
+        # Map each offload op index -> next offload layer index (for lookahead prefetching)
+        self._next_offload_after: dict[int, int | None] = {}
+        for pos_i, oi in enumerate(self.offload_indices):
+            self._next_offload_after[oi] = (
+                self.offload_indices[pos_i + 1] if pos_i + 1 < len(self.offload_indices) else None
+            )
+
+        self._seg_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
+        self._closed = False
+        self._orig_tols: list[tuple[Any, Any]] = []
+        self._prev_dp4a_active: bool = False
+        self._last_pos: int = self.cache.seq_len_init
+
+        vocab_size = int(getattr(self.cfg, "vocab_size", 0))
+        hidden_size = int(getattr(self.cfg, "hidden_size", 0))
+        self._h_m: dict[int, torch.Tensor] = {}
+        self._pos_m: dict[int, torch.Tensor] = {}
+        self._off_m: dict[int, torch.Tensor] = {}
+        self._fm_m: dict[int, torch.Tensor] = {}
+        self._cos_m: dict[int, torch.Tensor] = {}
+        self._sin_m: dict[int, torch.Tensor] = {}
+        self._logits_m: dict[int, torch.Tensor] = {}
+        self._hidden_m: dict[int, torch.Tensor] = {}
+        self._z0 = torch.zeros((), dtype=self.dtype, device=self.dev)
+        self._ni = torch.tensor(torch.finfo(self.dtype).min, dtype=self.dtype, device=self.dev)
+        self._ltypes = list(getattr(self.cfg, "layer_types", ["full_attention"] * num_layers))
+
+        with torch.no_grad():
+            for m in range(1, self.max_m + 1):
+                h_buf = torch.zeros((1, m, hidden_size), dtype=self.dtype, device=self.dev)
+                p_buf = torch.zeros((m,), dtype=torch.long, device=self.dev)
+                self._h_m[m] = h_buf
+                self._pos_m[m] = p_buf
+                self._off_m[m] = torch.arange(m, dtype=torch.long, device=self.dev)
+                self._fm_m[m] = torch.zeros((1, 1, m, self.max_seq), dtype=self.dtype, device=self.dev)
+                c0, s0 = self.model.model.rotary_emb(h_buf, p_buf.view(1, m))
+                self._cos_m[m] = torch.zeros_like(c0)
+                self._sin_m[m] = torch.zeros_like(s0)
+                self._logits_m[m] = torch.zeros((1, m, vocab_size), dtype=self.dtype, device=self.dev)
+                self._hidden_m[m] = torch.zeros((1, m, hidden_size), dtype=self.dtype, device=self.dev)
+
+    @staticmethod
+    def can_use(
+        unified_engine: Any,
+        ref_cache: Any,
+        target_seq: int,
+        *,
+        for_mtp: bool = True,
+        min_headroom_mib: int = 192,
+    ) -> bool:
+        if os.environ.get("QUINTESSENTIA_DISABLE_CUDAGRAPH") == "1":
+            return False
+        if os.environ.get("QUINTESSENTIA_DISABLE_SEGMENTED_CUDAGRAPH") == "1":
+            return False
+        eng = getattr(unified_engine, "engine", None)
+        if eng is None or getattr(eng, "device", None) is None or eng.device.type != "cuda":
+            return False
+        if getattr(unified_engine.model_source, "_expert_loader", None) is not None:
+            return False
+        anchor = getattr(unified_engine, "_active_thought_anchor", None)
+        if anchor is not None and not getattr(anchor, "observer_only", False):
+            return False
+        if ref_cache is None or not hasattr(ref_cache, "layers") or not ref_cache.layers:
+            return False
+        n_off = int(getattr(ref_cache, "offloaded_kv_layer_count", 0) or 0)
+        if n_off <= 0 or n_off >= len(ref_cache.layers):
+            return False
+        sched = getattr(unified_engine, "anchor_schedule", None) or {}
+        if sched.get("streamed_layers"):
+            return False
+        model = getattr(eng, "model", None)
+        inner = getattr(model, "model", None)
+        if inner is None or not hasattr(inner, "layers") or not hasattr(inner, "rotary_emb") or not hasattr(inner, "norm"):
+            return False
+        if not hasattr(model, "lm_head"):
+            return False
+        for lyr in inner.layers:
+            first_t = None
+            for t in lyr.parameters():
+                first_t = t
+                break
+            if first_t is None:
+                for t in lyr.buffers():
+                    first_t = t
+                    break
+            if first_t is None or first_t.device.type != "cuda":
+                return False
+
+        tgt = int(target_seq)
+        if tgt > 65536:
+            return False
+        has_linear = False
+        extra_kv_bytes = 0
+        pinned_seen = 0
+        for c_lyr in ref_cache.layers:
+            cname = type(c_lyr).__name__
+            if "Sliding" in cname:
+                return False
+            if "Linear" in cname:
+                has_linear = True
+                continue
+            if "PinnedOffloaded" in cname or getattr(c_lyr, "is_quintessentia_pinned_layer", False):
+                pinned_seen += 1
+                continue
+            if not (hasattr(c_lyr, "keys") and hasattr(c_lyr, "values") and c_lyr.keys is not None):
+                return False
+            if getattr(c_lyr.keys, "device", None) is None or c_lyr.keys.device.type != "cuda":
+                return False
+            b, h, _, d = c_lyr.keys.shape
+            dv = int(c_lyr.values.shape[3])
+            elem = int(c_lyr.keys.element_size())
+            if getattr(c_lyr, "is_quintessentia_prealloc_layer", False):
+                cur_cap = int(getattr(c_lyr, "_cap", 0) or 0)
+                if tgt > cur_cap:
+                    extra_kv_bytes += b * h * tgt * (d + dv) * elem
+            else:
+                extra_kv_bytes += b * h * tgt * (d + dv) * elem
+        if pinned_seen <= 0:
+            return False
+        if for_mtp and has_linear:
+            snap_mgr = getattr(eng, "_q1_snap_mgr", None)
+            if snap_mgr is None or int(getattr(snap_mgr, "max_slots", 0)) < 1:
+                return False
+        try:
+            if torch.cuda.memory_reserved(eng.device) - torch.cuda.memory_allocated(eng.device) > 64 * 1024 * 1024:
+                torch.cuda.empty_cache()
+            avail_vram: int | None = None
+            try:
+                from quintessentia_cli.runtime_config import _query_physical_avail_vram
+                avail_vram, _ = _query_physical_avail_vram(eng.device, getattr(unified_engine, "plan", None))
+            except Exception:
+                avail_vram = None
+            if avail_vram is None:
+                free_vram, _ = torch.cuda.mem_get_info(eng.device)
+                avail_vram = int(free_vram)
+            if extra_kv_bytes + int(min_headroom_mib) * 1024 * 1024 > int(avail_vram):
+                return False
+        except Exception:
+            if tgt > 8192:
+                return False
+        return True
+
+    def _segment_body(
+        self,
+        m: int,
+        layer_indices: list[int],
+        include_rotary: bool,
+        include_head: bool,
+    ) -> None:
+        h = self._h_m[m]
+        p_vec = self._pos_m[m]
+        self.cache._active_pos_gpu = p_vec
+        p2d = p_vec.view(1, m)
+        if include_rotary:
+            cos, sin = self.model.model.rotary_emb(h, p2d)
+            self._cos_m[m].copy_(cos)
+            self._sin_m[m].copy_(sin)
+            fm = torch.where(
+                self.cache.arange_seq.unsqueeze(0) <= p_vec.unsqueeze(1),
+                self._z0,
+                self._ni,
+            ).view(1, 1, m, self.max_seq)
+            self._fm_m[m].copy_(fm)
+        pe = (self._cos_m[m], self._sin_m[m])
+        fm_buf = self._fm_m[m]
+        for li in layer_indices:
+            am = fm_buf if self._ltypes[li] == "full_attention" else None
+            h = self.model.model.layers[li](
+                h,
+                position_embeddings=pe,
+                attention_mask=am,
+                position_ids=p2d,
+                cache=self.cache,
+                cache_position=p_vec,
+                use_cache=True,
+            )
+            if isinstance(h, tuple):
+                h = h[0]
+        if include_head:
+            h = self.model.model.norm(h)
+            self._hidden_m[m].copy_(h)
+            lg = self.model.lm_head(h)
+            if lg.ndim == 2:
+                lg = lg.unsqueeze(0)
+            self._logits_m[m].copy_(lg)
+        else:
+            self._h_m[m].copy_(h)
+
+    def capture(self, sample_token_id: int, start_pos: int) -> None:
+        from src.quintessentia_q1_cube_nvrtc import set_dp4a_m1_graph_active
+
+        self._orig_tols.clear()
+        for mod in self.model.modules():
+            if hasattr(mod, "mirror_diff_tol") and (getattr(mod, "_is_binary_halving_q1_linear", False) or hasattr(mod, "packed_lo")):
+                if getattr(mod, "record_geometry", False) or getattr(mod, "branch_stop_tol", None) is not None:
+                    continue
+                self._orig_tols.append((mod, mod.mirror_diff_tol))
+                mod.mirror_diff_tol = None
+
+        self._prev_dp4a_active = set_dp4a_m1_graph_active(True)
+        snap = self.cache.snapshot_tensors(start_pos=int(start_pos), tail=max(4, self.max_m + 2))
+        prev_snap_active = bool(getattr(self.snap_mgr, "active_capture", False))
+        # Single shared CUDA graph memory pool across all segments and batch sizes -> minimal extra VRAM.
+        shared_pool = torch.cuda.graph_pool_handle()
+        try:
+            s = torch.cuda.Stream(device=self.dev)
+            for m in range(1, self.max_m + 1):
+                if self.snap_mgr is not None:
+                    self.snap_mgr.active_capture = (m >= 2)
+                toks = [int(sample_token_id)] * m
+                self._h_m[m].copy_(self.engine._embed_step_tokens(torch.tensor([toks], dtype=torch.long)))
+                self._pos_m[m].copy_(self._off_m[m] + int(start_pos))
+                # Pre-populate cos/sin/fm once so downstream segments see valid tensors during warmup.
+                c0, s0 = self.model.model.rotary_emb(self._h_m[m], self._pos_m[m].view(1, m))
+                self._cos_m[m].copy_(c0)
+                self._sin_m[m].copy_(s0)
+                self._fm_m[m].copy_(
+                    torch.where(
+                        self.cache.arange_seq.unsqueeze(0) <= self._pos_m[m].unsqueeze(1),
+                        self._z0,
+                        self._ni,
+                    ).view(1, 1, m, self.max_seq)
+                )
+                seg_map: dict[int, torch.cuda.CUDAGraph] = {}
+                for op in self._ops:
+                    if op[0] != "graph":
+                        continue
+                    _, seg_id, layer_indices, inc_rot, inc_head = op
+                    s.wait_stream(torch.cuda.current_stream(self.dev))
+                    with torch.cuda.stream(s):
+                        for _ in range(2):
+                            self._segment_body(m, layer_indices, inc_rot, inc_head)
+                    torch.cuda.current_stream(self.dev).wait_stream(s)
+                    self.cache.restore_tensors(snap)
+
+                    g = torch.cuda.CUDAGraph()
+                    try:
+                        ctx = torch.cuda.graph(g, pool=shared_pool, capture_error_mode="thread_local")
+                    except TypeError:
+                        ctx = torch.cuda.graph(g, pool=shared_pool)
+                    with ctx:
+                        self._segment_body(m, layer_indices, inc_rot, inc_head)
+                    torch.cuda.synchronize(self.dev)
+                    seg_map[seg_id] = g
+                    self.cache.restore_tensors(snap)
+                self._seg_graphs[m] = seg_map
+        except Exception:
+            self.close(sync_back=False)
+            raise
+        finally:
+            if self.snap_mgr is not None:
+                self.snap_mgr.active_capture = prev_snap_active
+            self.cache._active_pos_gpu = self.cache.pos_gpu
+            self.cache.restore_tensors(snap)
+            del snap
+            self._last_pos = int(start_pos)
+
+    def _run_offloaded_layer(self, li: int, m: int, pos: int) -> None:
+        pf_stream = getattr(self.ref_cache, "prefetch_stream", None)
+        if pf_stream is not None:
+            torch.cuda.current_stream(self.dev).wait_stream(pf_stream)
+        p_vec = self._pos_m[m]
+        p2d = p_vec.view(1, m)
+        if m == 1:
+            off_am = None
+        else:
+            kv_len = int(pos) + m
+            ar = self.cache.arange_seq[:kv_len]
+            off_am = torch.where(
+                ar.unsqueeze(0) <= p_vec.unsqueeze(1),
+                self._z0,
+                self._ni,
+            ).view(1, 1, m, kv_len)
+        pe = (self._cos_m[m], self._sin_m[m])
+        h_out = self.model.model.layers[li](
+            self._h_m[m],
+            position_embeddings=pe,
+            attention_mask=off_am,
+            position_ids=p2d,
+            cache=self.ref_cache,
+            cache_position=p_vec,
+            use_cache=True,
+        )
+        if isinstance(h_out, tuple):
+            h_out = h_out[0]
+        self._h_m[m].copy_(h_out)
+        # Release staging view reference for this layer (staging buffer stays pooled in VRAM).
+        off_lyr = self.ref_cache.layers[li]
+        if hasattr(off_lyr, "offload"):
+            off_lyr.offload()
+        # Overlap next offloaded layer's PCIe H2D behind the upcoming GPU CUDAGraph segment.
+        nxt_oi = self._next_offload_after.get(li)
+        if nxt_oi is not None and hasattr(self.ref_cache, "prefetch_layer"):
+            self.ref_cache.prefetch_layer(nxt_oi)
+
+    def verify_step(self, token_ids: list[int], pos: int) -> tuple[torch.Tensor, torch.Tensor]:
+        m = len(token_ids)
+        if m not in self._seg_graphs:
+            raise RuntimeError(f"SegmentedHybridMTPGraphRunner has no captured graphs for M={m} (max_m={self.max_m})")
+        if int(pos) + m > self.max_seq:
+            raise RuntimeError(f"Segmented MTP verify pos {pos}+{m} exceeds static graph max_seq={self.max_seq}")
+        self._h_m[m].copy_(self.engine._embed_step_tokens(torch.tensor([token_ids], dtype=torch.long)))
+        self._pos_m[m].copy_(self._off_m[m] + int(pos))
+        if self._first_op_is_offload:
+            c0, s0 = self.model.model.rotary_emb(self._h_m[m], self._pos_m[m].view(1, m))
+            self._cos_m[m].copy_(c0)
+            self._sin_m[m].copy_(s0)
+        # Launch async PCIe prefetch of the FIRST offloaded KV layer BEFORE replaying Segment 0!
+        if hasattr(self.ref_cache, "prefetch_layer"):
+            self.ref_cache.prefetch_layer(self.offload_indices[0])
+        seg_map = self._seg_graphs[m]
+        for op in self._ops:
+            if op[0] == "graph":
+                seg_map[op[1]].replay()
+            else:
+                self._run_offloaded_layer(op[1], m, int(pos))
+        return self._logits_m[m], self._hidden_m[m]
+
+    def step(self, token_id: int, pos: int) -> torch.Tensor:
+        lg, _ = self.verify_step([int(token_id)], int(pos))
+        self._last_pos = int(pos) + 1
+        return lg[:, -1, :]
+
+    def rollback_to_accepted(self, accepted_drafts: int, total_drafts: int, new_pos: int) -> bool:
+        tgt = int(new_pos)
+        self._last_pos = tgt
+        for oi in self.offload_indices:
+            off_lyr = self.ref_cache.layers[oi]
+            cur_len = int(off_lyr.get_seq_length()) if hasattr(off_lyr, "get_seq_length") else tgt
+            if cur_len > tgt and hasattr(off_lyr, "crop"):
+                off_lyr.crop(-(cur_len - tgt))
+        if accepted_drafts >= total_drafts:
+            return True
+        if self.snap_mgr is not None:
+            return bool(self.snap_mgr.rollback_linear_only(self.cache, accepted_drafts))
+        return True
+
+    def commit_pos(self, new_pos: int) -> None:
+        self._last_pos = int(new_pos)
+
+    def close(self, *, sync_back: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if sync_back and self._seg_graphs:
+                torch.cuda.synchronize(self.dev)
+                self.cache.sync_back_to(self.ref_cache, self._last_pos)
+        finally:
+            self._seg_graphs.clear()
+            from src.quintessentia_q1_cube_nvrtc import set_dp4a_m1_graph_active
+            set_dp4a_m1_graph_active(self._prev_dp4a_active)
+            for mod, orig_tol in self._orig_tols:
+                mod.mirror_diff_tol = orig_tol
+            self._orig_tols.clear()
+
+
 class RollingDenseGraphs:
     """Keep bounded decode graphs across window boundaries, preserving committed KV.
 
@@ -655,6 +1096,33 @@ class RollingDenseGraphs:
                 if self.mtp is not None:
                     self.mtp.close(sync_back=False)
                     self.mtp = None
+        # Partially offloaded KV (long-context cliff fix): capture GPU-resident segments around pinned KV layers!
+        try:
+            seg_mtp_eligible = native_ready and SegmentedHybridMTPGraphRunner.can_use(
+                self.unified, past, target, for_mtp=True, min_headroom_mib=192
+            )
+        except Exception as exc:
+            seg_mtp_eligible = False
+            self._note_failure(event, 'segmented_mtp', exc)
+            self.counters['cudagraph_mtp_eligibility_failures'] += 1
+        if seg_mtp_eligible:
+            try:
+                self.mtp = SegmentedHybridMTPGraphRunner(
+                    self.unified, past, max_seq=target,
+                    max_drafts=min(3, max(1, int(self.unified.max_drafts))),
+                )
+                self.mtp.capture(token, cursor)
+                self.counters['cudagraph_mtp_captures'] += 1
+                self.counters['cudagraph_segmented_kv_captures'] += 1
+                event['route'] = 'segmented_mtp'
+                self.retry_at = 0
+                return self.mtp, None
+            except Exception as exc:
+                self._note_failure(event, 'segmented_mtp', exc)
+                self.counters['cudagraph_mtp_capture_failures'] += 1
+                if self.mtp is not None:
+                    self.mtp.close(sync_back=False)
+                    self.mtp = None
         try:
             plain_eligible = StaticDenseGraphRunner.can_use(self.unified,past,target,min_headroom_mib=160)
         except Exception as exc:
@@ -675,8 +1143,36 @@ class RollingDenseGraphs:
                 if self.plain is not None:
                     self.plain.close(sync_back=False)
                     self.plain = None
+        try:
+            seg_plain_eligible = SegmentedHybridMTPGraphRunner.can_use(
+                self.unified, past, target, for_mtp=False, min_headroom_mib=160
+            )
+        except Exception as exc:
+            seg_plain_eligible = False
+            self._note_failure(event, 'segmented_plain', exc)
+            self.counters['cudagraph_plain_eligibility_failures'] += 1
+        if seg_plain_eligible:
+            try:
+                self.plain = SegmentedHybridMTPGraphRunner(self.unified, past, max_seq=target, max_drafts=0)
+                self.plain.capture(token, cursor)
+                self.counters['cudagraph_plain_captures'] += 1
+                self.counters['cudagraph_segmented_kv_captures'] += 1
+                event['route'] = 'segmented_plain'
+                self.retry_at = 0
+                return None, self.plain
+            except Exception as exc:
+                self._note_failure(event, 'segmented_plain', exc)
+                self.counters['cudagraph_plain_capture_failures'] += 1
+                if self.plain is not None:
+                    self.plain.close(sync_back=False)
+                    self.plain = None
         self.counters['cudagraph_unavailable_attempts'] += 1
-        error = event.get('plain_error') or event.get('mtp_error')
+        error = (
+            event.get('segmented_plain_error')
+            or event.get('plain_error')
+            or event.get('segmented_mtp_error')
+            or event.get('mtp_error')
+        )
         if error:
             from quintessentia_cli.unified_runtime import _warn_runtime_once
             reason = getattr(self.unified, '_diagnostics', {}).get('cudagraph_fallback_reason', error)

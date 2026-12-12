@@ -1602,6 +1602,7 @@ class Q1DiskL3Cache:
         cache_dir: Optional[str | Path] = None,
         *,
         max_bytes: int = 2 * 1024**3,
+        persist: Optional[bool] = None,
     ) -> None:
         if cache_dir is not None:
             base_dir = Path(cache_dir)
@@ -1609,9 +1610,27 @@ class Q1DiskL3Cache:
             env_dir = os.environ.get("QUINTESSENTIA_L3_CACHE_DIR")
             base_dir = Path(env_dir) if env_dir else (Path.home() / "q1_l3_cache")
         self.base_dir = base_dir
-        self.session_dir = base_dir / f"session_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self._persist = (
+            bool(persist)
+            if persist is not None
+            else (os.environ.get("QUINTESSENTIA_L3_PERSIST") == "1")
+        )
+        self.session_dir = (
+            (base_dir / "persistent_q1")
+            if self._persist
+            else (base_dir / f"session_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+        )
         self.session_dir.mkdir(parents=True, exist_ok=True)
-        self.max_bytes = max(0, int(max_bytes))
+        req_max = max(0, int(max_bytes))
+        # Auto-cap session L3 budget against actual free disk space so tight SSDs never fill up.
+        if req_max > 64 * 1024**2:
+            try:
+                free_disk = int(shutil.disk_usage(self.session_dir).free)
+                safe_cap = max(0, (free_disk - 4 * 1024**3) // 2)
+                req_max = min(req_max, safe_cap)
+            except OSError:
+                pass
+        self.max_bytes = req_max
 
         self._lock = threading.Lock()
         self._pending: Dict[
@@ -1639,8 +1658,18 @@ class Q1DiskL3Cache:
 
     @staticmethod
     def _depth_sig(gu_t: Dict[str, torch.Tensor], dn_t: Dict[str, torch.Tensor]) -> Tuple[int, int]:
-        kg = int(gu_t["packed_lo"].shape[0]) if "packed_lo" in gu_t else 0
-        kd = int(dn_t["packed_lo"].shape[0]) if "packed_lo" in dn_t else 0
+        if "packed_pkt" in gu_t:
+            kg = int(gu_t["packed_pkt"].shape[1])
+        elif "packed_lo" in gu_t:
+            kg = int(gu_t["packed_lo"].shape[0])
+        else:
+            kg = 0
+        if "packed_pkt" in dn_t:
+            kd = int(dn_t["packed_pkt"].shape[1])
+        elif "packed_lo" in dn_t:
+            kd = int(dn_t["packed_lo"].shape[0])
+        else:
+            kd = 0
         return (kg, kd)
 
     def spill_async(
@@ -1667,10 +1696,12 @@ class Q1DiskL3Cache:
         cpu_gu = {
             k: (v.detach().contiguous() if v.device.type == "cpu" else v.detach().cpu().contiguous())
             for k, v in gu_t.items()
+            if isinstance(v, torch.Tensor)
         }
         cpu_dn = {
             k: (v.detach().contiguous() if v.device.type == "cpu" else v.detach().cpu().contiguous())
             for k, v in dn_t.items()
+            if isinstance(v, torch.Tensor)
         }
         with self._lock:
             if self._closed or self._pool is None:
@@ -1855,10 +1886,11 @@ class Q1DiskL3Cache:
                 pool.shutdown(wait=True, cancel_futures=True)
             except Exception:
                 pass
-        try:
-            shutil.rmtree(self.session_dir, ignore_errors=True)
-        except Exception:
-            pass
+        if not self._persist:
+            try:
+                shutil.rmtree(self.session_dir, ignore_errors=True)
+            except Exception:
+                pass
         try:
             atexit.unregister(self.close)
         except Exception:
@@ -2064,12 +2096,12 @@ class MirrorIsolatedMoEOverlayV4:
         self.post_prefill_bg_adoptions: int = 0
         self.last_trace: Dict[str, Any] = {}
 
-        # Physical L3 SSD Q1 Crystal Cache (ext4 on POSIX by default; NEVER /tmp tmpfs!)
+        # Physical L3 SSD Q1 Crystal Cache (temporary auto-cleaned session buffer on both Linux & Windows!)
         self.l3_cache: Optional[Q1DiskL3Cache] = None
         if enable_l3_cache is None:
             use_l3 = (
                 (l3_cache_dir is not None)
-                or (os.name == "posix" and int(getattr(cache, "host_cache_bytes", 0)) > 0)
+                or (int(getattr(cache, "host_cache_bytes", 0)) > 0)
             )
         else:
             use_l3 = bool(enable_l3_cache)

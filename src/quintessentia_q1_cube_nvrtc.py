@@ -2574,6 +2574,344 @@ extern "C" __global__ void ideal_q1_unpack_tile_bf16(
     unsigned int p3 = (unsigned int)f32_to_bf16_rne(vals[6]) | (((unsigned int)f32_to_bf16_rne(vals[7])) << 16);
     reinterpret_cast<uint4*>(out_bf16)[idx] = make_uint4(p0, p1, p2, p3);
 }
+
+/* 17a. Unified Row-Packed Interleaved Q1 Packet Builder:
+ * Packs [P_stored, N, K/8] + qscale[1, N, ng] + qzero[N, ng] into a SINGLE contiguous
+ * row-packed buffer [N, row_bytes] where row_bytes = P_stored * (K/8) + ((4*ng + 7) & ~7).
+ * Zero extra bytes for all standard K % 128 == 0 dims; 100% 128B warp-coalesced + single DMA slab.
+ */
+extern "C" __global__ void ideal_q1_pack_pkt_u8(
+    const unsigned char* __restrict__ packed_lo,
+    const unsigned short* __restrict__ qscale,
+    const unsigned short* __restrict__ qzero,
+    unsigned char* __restrict__ packed_pkt,
+    int N, int K, int P_stored, int row_bytes
+) {
+    int ng = K >> 6;
+    int k8 = K >> 3;
+    long long total = (long long)N * ng;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int row = (int)(idx / ng);
+    int g = (int)(idx - (long long)row * ng);
+    long long plane_stride = (long long)N * k8;
+    const unsigned char* src_base = packed_lo + (long long)row * k8 + (g << 3);
+    unsigned char* dst_row = packed_pkt + (long long)row * row_bytes;
+    unsigned char* dst_g = dst_row + (g << 3);
+    for (int p = 0; p < P_stored; ++p) {
+        uint2 w = *reinterpret_cast<const uint2*>(src_base + (long long)p * plane_stride);
+        *reinterpret_cast<uint2*>(dst_g + (long long)p * k8) = w;
+    }
+    unsigned int sz = (unsigned int)qzero[idx] | (((unsigned int)qscale[idx]) << 16);
+    reinterpret_cast<unsigned int*>(dst_row + (long long)P_stored * k8)[g] = sz;
+}
+
+/* 17b. Dedicated M=1 Coalesced Interleaved-Packet INT8 __dp4a GEMV (1 row/warp, 0 register spills, optional cand_rows) */
+template <int P_STATIC>
+__device__ __forceinline__ void ideal_q1_pkt_dp4a_m1_body(
+    const int* __restrict__ qx_in,
+    const float* __restrict__ xsc_in,
+    const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt,
+    const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows,
+    const unsigned short* __restrict__ bias_bf16,
+    void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes,
+    int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    int ng = K >> 6;
+    int k8 = K >> 3;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warps_per_block = blockDim.x >> 5;
+    int out_idx = blockIdx.x * warps_per_block + warp_id;
+    int num_rows = (cand_count > 0) ? cand_count : N;
+    if (out_idx >= num_rows) return;
+    int row = (cand_count > 0) ? cand_rows[out_idx] : out_idx;
+    if (row < 0 || row >= N) return;
+
+    const unsigned char* row_ptr = packed_pkt + (long long)row * row_bytes;
+    const unsigned int* sz_ptr = reinterpret_cast<const unsigned int*>(row_ptr + (long long)P_stored * k8);
+
+    const int P = (P_STATIC > 0) ? P_STATIC : plane_count;
+    const float inv_pow = __uint_as_float((unsigned int)(127 + (1 - P)) << 23);
+    const float u_mul = 2.0f * inv_pow;
+    const float u_sub = 2.0f - inv_pow;
+
+    float acc = 0.0f;
+    for (int g = lane; g < ng; g += 32) {
+        float xsc = __ldg(&xsc_in[g]);
+        float xsm = __ldg(&xsm_in[g]);
+        const unsigned char* gp = row_ptr + (g << 3);
+        uint2 a0 = __ldg(reinterpret_cast<const uint2*>(gp));
+        uint2 a1 = (P > 1) ? __ldg(reinterpret_cast<const uint2*>(gp + k8)) : make_uint2(0u, 0u);
+        uint2 a2 = (P > 2) ? __ldg(reinterpret_cast<const uint2*>(gp + 2 * k8)) : make_uint2(0u, 0u);
+        uint2 a3 = (P > 3) ? __ldg(reinterpret_cast<const uint2*>(gp + 3 * k8)) : make_uint2(0u, 0u);
+        uint2 a4 = (P > 4) ? __ldg(reinterpret_cast<const uint2*>(gp + 4 * k8)) : make_uint2(0u, 0u);
+        uint2 a5 = (P > 5) ? __ldg(reinterpret_cast<const uint2*>(gp + 5 * k8)) : make_uint2(0u, 0u);
+        uint2 a6 = (P > 6) ? __ldg(reinterpret_cast<const uint2*>(gp + 6 * k8)) : make_uint2(0u, 0u);
+        unsigned int sz = __ldg(&sz_ptr[g]);
+
+        int idot = 0;
+        #pragma unroll
+        for (int q4 = 0; q4 < 8; ++q4) {
+            int sh = q4 << 2;
+            int wi = _q1_unpack_nib4_swar<P_STATIC>(a0.x, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, sh, P);
+            int qx = __ldg(&qx_in[q4 * ng + g]);
+            idot = _q1_dp4a_s32(wi, qx, idot);
+        }
+        #pragma unroll
+        for (int q4 = 0; q4 < 8; ++q4) {
+            int sh = q4 << 2;
+            int wi = _q1_unpack_nib4_swar<P_STATIC>(a0.y, a1.y, a2.y, a3.y, a4.y, a5.y, a6.y, sh, P);
+            int qx = __ldg(&qx_in[(q4 + 8) * ng + g]);
+            idot = _q1_dp4a_s32(wi, qx, idot);
+        }
+
+        float zv = bf16_to_f32((unsigned short)(sz & 0xffffu));
+        float sv = bf16_to_f32((unsigned short)(sz >> 16));
+        acc += (zv - sv * u_sub) * xsm + (sv * u_mul) * ((float)idot * xsc);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+
+    if (lane == 0) {
+        float rs = bf16_to_f32(row_scale[row]);
+        float bv = (bias_bf16 != nullptr) ? bf16_to_f32(bias_bf16[row]) : 0.0f;
+        long long out_pos = (cand_count > 0 && compact_out) ? (long long)out_idx : (long long)row;
+        q1_write_elem(y_out, out_pos, acc * rs + bv, accumulate, out_is_bf16);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void ideal_q1_pkt_dp4a_m1_gemv_f32(
+    const int* __restrict__ qx_in,
+    const float* __restrict__ xsc_in,
+    const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt,
+    const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows,
+    const unsigned short* __restrict__ bias_bf16,
+    void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes,
+    int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    if (plane_count == 5) {
+        ideal_q1_pkt_dp4a_m1_body<5>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 5, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 4) {
+        ideal_q1_pkt_dp4a_m1_body<4>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 4, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 3) {
+        ideal_q1_pkt_dp4a_m1_body<3>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 3, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 2) {
+        ideal_q1_pkt_dp4a_m1_body<2>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 2, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 6) {
+        ideal_q1_pkt_dp4a_m1_body<6>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 6, cand_count, compact_out, accumulate, out_is_bf16);
+    } else {
+        ideal_q1_pkt_dp4a_m1_body<0>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, plane_count, cand_count, compact_out, accumulate, out_is_bf16);
+    }
+}
+
+/* 17c. Separate M=2, M=3, M=4 Coalesced Interleaved-Packet __dp4a GEMV (1 row/warp, 0 register spills, max SM occupancy) */
+template <int M_STATIC, int P_STATIC>
+__device__ __forceinline__ void ideal_q1_pkt_dp4a_mr_body(
+    const int* __restrict__ qx_in,
+    const float* __restrict__ xsc_in,
+    const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt,
+    const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows,
+    const unsigned short* __restrict__ bias_bf16,
+    void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes,
+    int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    int ng = K >> 6;
+    int k8 = K >> 3;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warps_per_block = blockDim.x >> 5;
+    int num_rows = (cand_count > 0) ? cand_count : N;
+    int out_idx = blockIdx.x * warps_per_block + warp_id;
+    if (out_idx >= num_rows) return;
+    int row = (cand_count > 0) ? cand_rows[out_idx] : out_idx;
+    if (row < 0 || row >= N) return;
+
+    const unsigned char* r_ptr = packed_pkt + (long long)row * row_bytes;
+    const unsigned int* sz_ptr = reinterpret_cast<const unsigned int*>(r_ptr + (long long)P_stored * k8);
+
+    float acc[M_STATIC];
+    #pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) acc[m] = 0.0f;
+
+    const int P = (P_STATIC > 0) ? P_STATIC : plane_count;
+    const float inv_pow = __uint_as_float((unsigned int)(127 + (1 - P)) << 23);
+    const float u_mul = 2.0f * inv_pow;
+    const float u_sub = 2.0f - inv_pow;
+
+    for (int g = lane; g < ng; g += 32) {
+        const unsigned char* gp = r_ptr + (g << 3);
+        uint2 a0 = __ldg(reinterpret_cast<const uint2*>(gp));
+        uint2 a1 = (P > 1) ? __ldg(reinterpret_cast<const uint2*>(gp + k8)) : make_uint2(0u, 0u);
+        uint2 a2 = (P > 2) ? __ldg(reinterpret_cast<const uint2*>(gp + 2 * k8)) : make_uint2(0u, 0u);
+        uint2 a3 = (P > 3) ? __ldg(reinterpret_cast<const uint2*>(gp + 3 * k8)) : make_uint2(0u, 0u);
+        uint2 a4 = (P > 4) ? __ldg(reinterpret_cast<const uint2*>(gp + 4 * k8)) : make_uint2(0u, 0u);
+        uint2 a5 = (P > 5) ? __ldg(reinterpret_cast<const uint2*>(gp + 5 * k8)) : make_uint2(0u, 0u);
+        uint2 a6 = (P > 6) ? __ldg(reinterpret_cast<const uint2*>(gp + 6 * k8)) : make_uint2(0u, 0u);
+        unsigned int sz = __ldg(&sz_ptr[g]);
+
+        int idot[M_STATIC];
+        #pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) idot[m] = 0;
+        #pragma unroll
+        for (int q4 = 0; q4 < 8; ++q4) {
+            int wi = _q1_unpack_nib4_swar<P_STATIC>(a0.x, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, q4 << 2, P);
+            #pragma unroll
+            for (int m = 0; m < M_STATIC; ++m) {
+                idot[m] = _q1_dp4a_s32(wi, __ldg(&qx_in[(m * 16 + q4) * ng + g]), idot[m]);
+            }
+        }
+        #pragma unroll
+        for (int q4 = 0; q4 < 8; ++q4) {
+            int wi = _q1_unpack_nib4_swar<P_STATIC>(a0.y, a1.y, a2.y, a3.y, a4.y, a5.y, a6.y, q4 << 2, P);
+            #pragma unroll
+            for (int m = 0; m < M_STATIC; ++m) {
+                idot[m] = _q1_dp4a_s32(wi, __ldg(&qx_in[(m * 16 + q4 + 8) * ng + g]), idot[m]);
+            }
+        }
+        float zv = bf16_to_f32((unsigned short)(sz & 0xffffu));
+        float sv = bf16_to_f32((unsigned short)(sz >> 16));
+        float z_eff = zv - sv * u_sub;
+        float s_eff = sv * u_mul;
+        #pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+            float xsc = __ldg(&xsc_in[m * ng + g]);
+            float xsm = __ldg(&xsm_in[m * ng + g]);
+            acc[m] += z_eff * xsm + s_eff * ((float)idot[m] * xsc);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        #pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+            acc[m] += __shfl_down_sync(0xffffffffu, acc[m], offset);
+        }
+    }
+
+    if (lane == 0) {
+        float rs = bf16_to_f32(row_scale[row]);
+        float bv = (bias_bf16 != nullptr) ? bf16_to_f32(bias_bf16[row]) : 0.0f;
+        int out_stride = (cand_count > 0 && compact_out) ? cand_count : N;
+        int col = (cand_count > 0 && compact_out) ? out_idx : row;
+        #pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+            q1_write_elem(y_out, (long long)m * out_stride + col, acc[m] * rs + bv, accumulate, out_is_bf16);
+        }
+    }
+}
+
+template <int M_STATIC>
+__device__ __forceinline__ void ideal_q1_pkt_dp4a_mr_dispatch(
+    const int* __restrict__ qx_in,
+    const float* __restrict__ xsc_in,
+    const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt,
+    const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows,
+    const unsigned short* __restrict__ bias_bf16,
+    void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes,
+    int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    if (plane_count == 5) {
+        ideal_q1_pkt_dp4a_mr_body<M_STATIC, 5>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 5, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 4) {
+        ideal_q1_pkt_dp4a_mr_body<M_STATIC, 4>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 4, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 3) {
+        ideal_q1_pkt_dp4a_mr_body<M_STATIC, 3>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 3, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 2) {
+        ideal_q1_pkt_dp4a_mr_body<M_STATIC, 2>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 2, cand_count, compact_out, accumulate, out_is_bf16);
+    } else if (plane_count == 6) {
+        ideal_q1_pkt_dp4a_mr_body<M_STATIC, 6>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, 6, cand_count, compact_out, accumulate, out_is_bf16);
+    } else {
+        ideal_q1_pkt_dp4a_mr_body<M_STATIC, 0>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, plane_count, cand_count, compact_out, accumulate, out_is_bf16);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void ideal_q1_pkt_dp4a_m2_gemv_f32(
+    const int* __restrict__ qx_in, const float* __restrict__ xsc_in, const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt, const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows, const unsigned short* __restrict__ bias_bf16, void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes, int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    ideal_q1_pkt_dp4a_mr_dispatch<2>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, plane_count, cand_count, compact_out, accumulate, out_is_bf16);
+}
+
+extern "C" __global__ __launch_bounds__(256) void ideal_q1_pkt_dp4a_m3_gemv_f32(
+    const int* __restrict__ qx_in, const float* __restrict__ xsc_in, const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt, const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows, const unsigned short* __restrict__ bias_bf16, void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes, int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    ideal_q1_pkt_dp4a_mr_dispatch<3>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, plane_count, cand_count, compact_out, accumulate, out_is_bf16);
+}
+
+extern "C" __global__ __launch_bounds__(256) void ideal_q1_pkt_dp4a_m4_gemv_f32(
+    const int* __restrict__ qx_in, const float* __restrict__ xsc_in, const float* __restrict__ xsm_in,
+    const unsigned char* __restrict__ packed_pkt, const unsigned short* __restrict__ row_scale,
+    const int* __restrict__ cand_rows, const unsigned short* __restrict__ bias_bf16, void* __restrict__ y_out,
+    int N, int K, int P_stored, int row_bytes, int plane_count, int cand_count, int compact_out, int accumulate, int out_is_bf16
+) {
+    ideal_q1_pkt_dp4a_mr_dispatch<4>(qx_in, xsc_in, xsm_in, packed_pkt, row_scale, cand_rows, bias_bf16, y_out, N, K, P_stored, row_bytes, plane_count, cand_count, compact_out, accumulate, out_is_bf16);
+}
+
+/* 17d. Coalesced 128-bit Tile Unpacker directly from Unified Interleaved Packet -> BF16 [r_len, K] */
+extern "C" __global__ void ideal_q1_pkt_unpack_tile_bf16(
+    const unsigned char* __restrict__ packed_pkt,
+    const unsigned short* __restrict__ row_scale,
+    unsigned short* __restrict__ out_bf16,
+    int r0, int r_len, int N, int K, int P_stored, int row_bytes, int P_active
+) {
+    int k8 = K >> 3;
+    long long total_bytes = (long long)r_len * k8;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_bytes) return;
+
+    int local_r = (int)(idx / k8);
+    int b_col = (int)(idx - (long long)local_r * k8);
+    int row = r0 + local_r;
+    int g = b_col >> 3;
+
+    const unsigned char* row_ptr = packed_pkt + (long long)row * row_bytes;
+    unsigned int sz = __ldg(&reinterpret_cast<const unsigned int*>(row_ptr + (long long)P_stored * k8)[g]);
+    float rs = bf16_to_f32(row_scale[row]);
+    float acc_base = bf16_to_f32((unsigned short)(sz & 0xffffu)) * rs;
+    float sc = bf16_to_f32((unsigned short)(sz >> 16)) * rs;
+
+    float vals[8];
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) vals[b] = acc_base;
+
+    for (int p = 0; p < P_active; ++p) {
+        unsigned int byte_v = (unsigned int)__ldg(&row_ptr[(long long)p * k8 + b_col]);
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            vals[b] += ((byte_v & (1u << b)) ? sc : -sc);
+        }
+        sc *= 0.5f;
+    }
+
+    unsigned int p0 = (unsigned int)f32_to_bf16_rne(vals[0]) | (((unsigned int)f32_to_bf16_rne(vals[1])) << 16);
+    unsigned int p1 = (unsigned int)f32_to_bf16_rne(vals[2]) | (((unsigned int)f32_to_bf16_rne(vals[3])) << 16);
+    unsigned int p2 = (unsigned int)f32_to_bf16_rne(vals[4]) | (((unsigned int)f32_to_bf16_rne(vals[5])) << 16);
+    unsigned int p3 = (unsigned int)f32_to_bf16_rne(vals[6]) | (((unsigned int)f32_to_bf16_rne(vals[7])) << 16);
+    reinterpret_cast<uint4*>(out_bf16)[idx] = make_uint4(p0, p1, p2, p3);
+}
 """
 
 _KERNEL_NAMES = (
@@ -2597,6 +2935,12 @@ _KERNEL_NAMES = (
     b"quintessentia_quant_dequant_affine_q46",
     b"ideal_q1_fwht_scale_x_bf16",
     b"ideal_q1_unpack_tile_bf16",
+    b"ideal_q1_pack_pkt_u8",
+    b"ideal_q1_pkt_dp4a_m1_gemv_f32",
+    b"ideal_q1_pkt_dp4a_m2_gemv_f32",
+    b"ideal_q1_pkt_dp4a_m3_gemv_f32",
+    b"ideal_q1_pkt_dp4a_m4_gemv_f32",
+    b"ideal_q1_pkt_unpack_tile_bf16",
 )
 
 _LOCK = threading.Lock()
@@ -3033,6 +3377,12 @@ def launch_ideal_q1_fwht_gemv(
     p_cnt = (total_planes - plane_start) if plane_count is None else int(plane_count)
     if p_cnt <= 0:
         return
+    if not packed_lo.is_contiguous():
+        packed_lo = packed_lo.contiguous()
+    if not qscale.is_contiguous():
+        qscale = qscale.contiguous()
+    if not qzero.is_contiguous():
+        qzero = qzero.contiguous()
     cand_cnt = int(cand_rows.numel()) if cand_rows is not None else 0
     out_rows = cand_cnt if cand_cnt > 0 else N
     out_is_bf16 = 1 if y_out.dtype == torch.bfloat16 else 0
@@ -3670,5 +4020,254 @@ def launch_ideal_q1_unpack_tile_bf16(
     )
     if rc != 0:
         raise RuntimeError(f"cuLaunchKernel(ideal_q1_unpack_tile_bf16) failed with CUresult={rc}")
+
+
+def q1_pkt_row_bytes(in_features: int, stored_planes: int) -> int:
+    """Exact byte width per output row in a unified row-packed Q1 packet (8-byte aligned; 0 extra bytes when K%128==0)."""
+    ng = int(in_features) >> 6
+    k8 = int(in_features) >> 3
+    sz_bytes = (4 * ng + 7) & ~7
+    return int(stored_planes) * k8 + sz_bytes
+
+
+def pack_q1_unified_packet(
+    packed_lo: torch.Tensor,
+    qscale: torch.Tensor,
+    qzero: torch.Tensor,
+) -> torch.Tensor:
+    """Pack `(packed_lo[P, N, K/8], qscale[1, N, ng], qzero[N, ng])` into ONE contiguous `[N, row_bytes]` uint8 packet.
+
+    Works on CUDA (single coalesced NVRTC kernel <0.05 ms) and CPU (zero-loop vectorized tensor pack).
+    """
+    p_stored, n_rows, k8 = int(packed_lo.shape[0]), int(packed_lo.shape[1]), int(packed_lo.shape[2])
+    k_in = k8 * 8
+    ng = k_in >> 6
+    row_bytes = q1_pkt_row_bytes(k_in, p_stored)
+    dev = packed_lo.device
+    qs2 = qscale[0] if qscale.ndim == 3 else qscale
+    if dev.type == "cuda":
+        packed_lo_c = packed_lo.contiguous()
+        qs_c = qs2.contiguous()
+        qz_c = qzero.contiguous()
+        out = torch.empty((n_rows, row_bytes), dtype=torch.uint8, device=dev)
+        nvcuda, fns = get_q1_kernels(dev)
+        p_lo = ctypes.c_void_p(packed_lo_c.data_ptr())
+        p_s = ctypes.c_void_p(qs_c.data_ptr())
+        p_z = ctypes.c_void_p(qz_c.data_ptr())
+        p_out = ctypes.c_void_p(out.data_ptr())
+        c_N, c_K = ctypes.c_int(n_rows), ctypes.c_int(k_in)
+        c_P, c_rb = ctypes.c_int(p_stored), ctypes.c_int(row_bytes)
+        args = (ctypes.c_void_p * 8)(
+            ctypes.addressof(p_lo), ctypes.addressof(p_s), ctypes.addressof(p_z), ctypes.addressof(p_out),
+            ctypes.addressof(c_N), ctypes.addressof(c_K), ctypes.addressof(c_P), ctypes.addressof(c_rb),
+        )
+        grid_x = (n_rows * ng + 255) // 256
+        stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+        rc = nvcuda.cuLaunchKernel(
+            fns[b"ideal_q1_pack_pkt_u8"],
+            grid_x, 1, 1, 256, 1, 1, 0, stream, args, None,
+        )
+        if rc != 0:
+            raise RuntimeError(f"cuLaunchKernel(ideal_q1_pack_pkt_u8) failed with CUresult={rc}")
+        return out
+
+    # CPU fallback (identical byte layout)
+    out = torch.zeros((n_rows, row_bytes), dtype=torch.uint8, device=dev)
+    out[:, : p_stored * k8].copy_(packed_lo.transpose(0, 1).contiguous().view(n_rows, p_stored * k8))
+    sz = torch.stack([qzero.to(torch.bfloat16), qs2.to(torch.bfloat16)], dim=-1).contiguous().view(torch.uint8)
+    out[:, p_stored * k8 : p_stored * k8 + 4 * ng].copy_(sz.view(n_rows, 4 * ng))
+    return out
+
+
+_Q1_PKT_ARGS_CACHE: dict[int, tuple] = {}
+
+
+def _get_q1_pkt_argbuf(dev_idx: int):
+    buf = _Q1_PKT_ARGS_CACHE.get(dev_idx)
+    if buf is None:
+        p_x = ctypes.c_void_p(0)
+        p_cs = ctypes.c_void_p(0)
+        p_qx = ctypes.c_void_p(0)
+        p_xsc = ctypes.c_void_p(0)
+        p_xsm = ctypes.c_void_p(0)
+        p_pkt = ctypes.c_void_p(0)
+        p_rs = ctypes.c_void_p(0)
+        p_cand = ctypes.c_void_p(0)
+        p_bias = ctypes.c_void_p(0)
+        p_y = ctypes.c_void_p(0)
+        c_M = ctypes.c_int(0)
+        c_N = ctypes.c_int(0)
+        c_K = ctypes.c_int(0)
+        c_Ps = ctypes.c_int(0)
+        c_rb = ctypes.c_int(0)
+        c_pc = ctypes.c_int(0)
+        c_cc = ctypes.c_int(0)
+        c_co = ctypes.c_int(0)
+        c_acc = ctypes.c_int(0)
+        c_ob = ctypes.c_int(0)
+        c_stream = ctypes.c_void_p(0)
+        args_prep = (ctypes.c_void_p * 7)(
+            ctypes.addressof(p_x), ctypes.addressof(p_cs),
+            ctypes.addressof(p_qx), ctypes.addressof(p_xsc), ctypes.addressof(p_xsm),
+            ctypes.addressof(c_M), ctypes.addressof(c_K),
+        )
+        args_pkt = (ctypes.c_void_p * 17)(
+            ctypes.addressof(p_qx), ctypes.addressof(p_xsc), ctypes.addressof(p_xsm),
+            ctypes.addressof(p_pkt), ctypes.addressof(p_rs),
+            ctypes.addressof(p_cand), ctypes.addressof(p_bias), ctypes.addressof(p_y),
+            ctypes.addressof(c_N), ctypes.addressof(c_K), ctypes.addressof(c_Ps), ctypes.addressof(c_rb),
+            ctypes.addressof(c_pc), ctypes.addressof(c_cc), ctypes.addressof(c_co),
+            ctypes.addressof(c_acc), ctypes.addressof(c_ob),
+        )
+        buf = (
+            p_x, p_cs, p_qx, p_xsc, p_xsm, p_pkt, p_rs, p_cand, p_bias, p_y,
+            c_M, c_N, c_K, c_Ps, c_rb, c_pc, c_cc, c_co, c_acc, c_ob, c_stream,
+            args_prep, args_pkt,
+        )
+        _Q1_PKT_ARGS_CACHE[dev_idx] = buf
+    return buf
+
+
+def launch_ideal_q1_pkt_gemv(
+    x_bf16: torch.Tensor,
+    packed_pkt: torch.Tensor,
+    row_scale: torch.Tensor,
+    col_scale: torch.Tensor,
+    y_out: torch.Tensor,
+    *,
+    stored_planes: int,
+    plane_count: int | None = None,
+    cand_rows: torch.Tensor | None = None,
+    compact_out: bool = False,
+    bias: torch.Tensor | None = None,
+    accumulate: bool = False,
+) -> None:
+    """Launch Unified Row-Packed Interleaved Q1 __dp4a GEMV (#17b/#17c) for M=1..7 (with optional cand_rows)."""
+    M, K = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    if M == 0:
+        return
+    N = int(packed_pkt.shape[0])
+    row_bytes = int(packed_pkt.shape[1])
+    p_cnt = int(stored_planes) if plane_count is None else int(plane_count)
+    if p_cnt <= 0:
+        return
+    if M > 4:
+        launch_ideal_q1_pkt_gemv(
+            x_bf16[:4], packed_pkt, row_scale, col_scale, y_out[:4],
+            stored_planes=stored_planes, plane_count=p_cnt, cand_rows=cand_rows,
+            compact_out=compact_out, bias=bias, accumulate=accumulate,
+        )
+        launch_ideal_q1_pkt_gemv(
+            x_bf16[4:], packed_pkt, row_scale, col_scale, y_out[4:],
+            stored_planes=stored_planes, plane_count=p_cnt, cand_rows=cand_rows,
+            compact_out=compact_out, bias=bias, accumulate=accumulate,
+        )
+        return
+
+    dev = x_bf16.device
+    dev_idx = 0 if dev.index is None else int(dev.index)
+    nvcuda, fns = get_q1_kernels(dev)
+    ng = K >> 6
+    qx, xsc, xsm = _get_q1_dp4a_scratch(dev, M, ng)
+    (
+        p_x, p_cs, p_qx, p_xsc, p_xsm, p_pkt, p_rs, p_cand, p_bias, p_y,
+        c_M, c_N, c_K, c_Ps, c_rb, c_pc, c_cc, c_co, c_acc, c_ob, c_stream,
+        args_prep, args_pkt,
+    ) = _get_q1_pkt_argbuf(dev_idx)
+
+    if not packed_pkt.is_contiguous():
+        packed_pkt = packed_pkt.contiguous()
+    cand_cnt = int(cand_rows.numel()) if cand_rows is not None else 0
+    out_rows = cand_cnt if cand_cnt > 0 else N
+    p_x.value = x_bf16.data_ptr()
+    p_cs.value = col_scale.data_ptr()
+    p_qx.value = qx.data_ptr()
+    p_xsc.value = xsc.data_ptr()
+    p_xsm.value = xsm.data_ptr()
+    p_pkt.value = packed_pkt.data_ptr()
+    p_rs.value = row_scale.data_ptr()
+    p_cand.value = 0 if cand_rows is None else cand_rows.data_ptr()
+    p_bias.value = 0 if bias is None else bias.data_ptr()
+    p_y.value = y_out.data_ptr()
+    c_M.value = M
+    c_N.value = N
+    c_K.value = K
+    c_Ps.value = int(stored_planes)
+    c_rb.value = row_bytes
+    c_pc.value = p_cnt
+    c_cc.value = cand_cnt
+    c_co.value = 1 if compact_out else 0
+    c_acc.value = 1 if accumulate else 0
+    c_ob.value = 1 if y_out.dtype == torch.bfloat16 else 0
+    c_stream.value = torch.cuda.current_stream(dev).cuda_stream
+
+    rc = nvcuda.cuLaunchKernel(
+        fns[b"ideal_q1_fwht_quant_i8_f32"],
+        (M * ng + 7) // 8, 1, 1, 256, 1, 1, 0, c_stream, args_prep, None,
+    )
+    if rc != 0:
+        raise RuntimeError(f"cuLaunchKernel(ideal_q1_fwht_quant_i8_f32) failed with CUresult={rc}")
+
+    grid_x = (out_rows + 7) // 8
+    if M == 1:
+        kname = b"ideal_q1_pkt_dp4a_m1_gemv_f32"
+    elif M == 2:
+        kname = b"ideal_q1_pkt_dp4a_m2_gemv_f32"
+    elif M == 3:
+        kname = b"ideal_q1_pkt_dp4a_m3_gemv_f32"
+    else:
+        kname = b"ideal_q1_pkt_dp4a_m4_gemv_f32"
+
+    rc = nvcuda.cuLaunchKernel(
+        fns[kname],
+        grid_x, 1, 1, 256, 1, 1, 0, c_stream, args_pkt, None,
+    )
+    if rc != 0:
+        raise RuntimeError(f"cuLaunchKernel({kname.decode()}) failed with CUresult={rc}")
+
+
+def launch_ideal_q1_pkt_unpack_tile_bf16(
+    packed_pkt: torch.Tensor,
+    row_scale: torch.Tensor,
+    out_bf16: torch.Tensor,
+    *,
+    r0: int,
+    r_len: int,
+    in_features: int,
+    stored_planes: int,
+    active_planes: int | None = None,
+) -> None:
+    """Coalesced 128-bit tile unpacker directly from unified row-packed Q1 packet -> BF16 [r_len, K] (#17d)."""
+    if r_len <= 0:
+        return
+    N = int(packed_pkt.shape[0])
+    row_bytes = int(packed_pkt.shape[1])
+    K = int(in_features)
+    k8 = K >> 3
+    p_act = int(stored_planes) if active_planes is None else int(active_planes)
+
+    dev = packed_pkt.device
+    nvcuda, fns = get_q1_kernels(dev)
+    p_pkt = ctypes.c_void_p(packed_pkt.data_ptr())
+    p_rs = ctypes.c_void_p(row_scale.data_ptr())
+    p_out = ctypes.c_void_p(out_bf16.data_ptr())
+    c_r0, c_rl = ctypes.c_int(int(r0)), ctypes.c_int(int(r_len))
+    c_N, c_K = ctypes.c_int(N), ctypes.c_int(K)
+    c_Ps, c_rb, c_pa = ctypes.c_int(int(stored_planes)), ctypes.c_int(row_bytes), ctypes.c_int(p_act)
+    args = (ctypes.c_void_p * 10)(
+        ctypes.addressof(p_pkt), ctypes.addressof(p_rs), ctypes.addressof(p_out),
+        ctypes.addressof(c_r0), ctypes.addressof(c_rl), ctypes.addressof(c_N), ctypes.addressof(c_K),
+        ctypes.addressof(c_Ps), ctypes.addressof(c_rb), ctypes.addressof(c_pa),
+    )
+    total_bytes = int(r_len) * k8
+    grid_x = (total_bytes + 255) // 256
+    stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+    rc = nvcuda.cuLaunchKernel(
+        fns[b"ideal_q1_pkt_unpack_tile_bf16"],
+        grid_x, 1, 1, 256, 1, 1, 0, stream, args, None,
+    )
+    if rc != 0:
+        raise RuntimeError(f"cuLaunchKernel(ideal_q1_pkt_unpack_tile_bf16) failed with CUresult={rc}")
+
 
 

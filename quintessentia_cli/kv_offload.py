@@ -555,8 +555,13 @@ def _build_kv_classes():
             v_dim = d if dv is None else int(dv)
             use_pin = self._pin_memory and torch.cuda.is_available()
             if active_pool() is not None:
-                return (pooled_empty((b, cap, h, d), dtype=dtype, device='cpu', pool_tag='kv'),
-                        pooled_empty((b, cap, h, v_dim), dtype=dtype, device='cpu', pool_tag='kv'))
+                nk = pooled_empty((b, cap, h, d), dtype=dtype, device='cpu', pool_tag='kv')
+                try:
+                    nv = pooled_empty((b, cap, h, v_dim), dtype=dtype, device='cpu', pool_tag='kv')
+                except BaseException:
+                    nk = None
+                    raise
+                return nk, nv
             if use_pin:
                 elem_b = torch.empty((), dtype=dtype).element_size()
                 need_b = int(b * cap * h * (d + v_dim) * elem_b)
@@ -601,7 +606,24 @@ def _build_kv_classes():
                 new_cap = max(need, self._initial_capacity)
             else:
                 new_cap = max(need, self._cap + max(4096, self._cap // 2))
-            new_cap = ((new_cap + 1023) // 1024) * 1024
+            pool = active_pool()
+            if pool is not None:
+                elem_b = torch.empty((), dtype=dtype).element_size()
+                per_tok_pair_b = max(1, int(b * h * (d + v_dim) * elem_b))
+                io_reserve = min(32 * _MIB, max(0, int(pool.capacity) // 16))
+                # Use 256-token granularity inside a fixed RAM pool so QuintessentiaOffloadedKVCache's
+                # fair-share per-layer initial_capacity is honored without layer 0 rounding up and starving layer N-1.
+                step = 256
+                cand_cap = ((new_cap + step - 1) // step) * step
+                if cand_cap > need and (cand_cap * per_tok_pair_b) > max(0, int(pool.available_bytes) - io_reserve):
+                    tight = ((need + 255) // 256) * 256
+                    if (tight * per_tok_pair_b) <= max(0, int(pool.available_bytes) - io_reserve):
+                        cand_cap = tight
+                    else:
+                        cand_cap = max(1, int(need))
+                new_cap = cand_cap
+            else:
+                new_cap = ((new_cap + 1023) // 1024) * 1024
             nk, nv = self._alloc_cpu_pair(b, h, new_cap, d, dtype, dv=v_dim)
             if self._cpu_k is not None and self._seq_len > 0:
                 if self.device is not None and self.device.type == "cuda":
@@ -657,6 +679,47 @@ def _build_kv_classes():
                 return None
             return self._cpu_k[:, :self._seq_len, :, :], self._cpu_v[:, :self._seq_len, :, :]
 
+        def export_bshd_backing(self) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+            if self._cpu_k is None or self._cpu_v is None or self._seq_len <= 0:
+                return None
+            return self._cpu_k, self._cpu_v, int(self._seq_len)
+
+        def adopt_cpu_buffers(
+            self,
+            k_buf: torch.Tensor,
+            v_buf: torch.Tensor,
+            seq_len: int,
+            target_device: torch.device,
+        ) -> bool:
+            """Adopt existing BSHD host buffers zero-copy when capacity covers `seq_len + chunk_pad`."""
+            n = int(seq_len)
+            if (
+                n <= 0
+                or k_buf is None
+                or v_buf is None
+                or k_buf.device.type != "cpu"
+                or v_buf.device.type != "cpu"
+                or k_buf.ndim != 4
+                or v_buf.ndim != 4
+                or not k_buf.is_contiguous()
+                or not v_buf.is_contiguous()
+                or k_buf.shape[:3] != v_buf.shape[:3]
+                or k_buf.shape[1] < n
+            ):
+                return False
+            self.device = target_device
+            self._cpu_k = k_buf
+            self._cpu_v = v_buf
+            self._cap = int(k_buf.shape[1])
+            self._seq_len = n
+            self._gpu_k_buf = None
+            self._gpu_v_buf = None
+            self._prefetched_len = 0
+            self.keys = self._cpu_k[:, :n, :, :].transpose(1, 2)
+            self.values = self._cpu_v[:, :n, :, :].transpose(1, 2)
+            self.is_initialized = True
+            return True
+
         def promote_to_gpu(self, extra_pad: int = 512) -> PreallocatedGPUDynamicLayer | None:
             """Promote this pinned-RAM layer into a resident GDDR6 `PreallocatedGPUDynamicLayer`."""
             if (
@@ -693,9 +756,9 @@ def _build_kv_classes():
             )
             return per_tok * self._seq_len
 
-        def prefetch(self) -> None:
+        def prefetch(self, *, force: bool = False) -> None:
             if (
-                self._disable_prefetch
+                (self._disable_prefetch and not force)
                 or not self.is_initialized
                 or self._seq_len <= 0
                 or self._cpu_k is None
@@ -857,6 +920,21 @@ def _build_kv_classes():
                 n_dyn = len(dyn_indices)
                 n_off = n_dyn if offload_layer_count is None else max(0, min(n_dyn, int(offload_layer_count)))
                 n_gpu = n_dyn - n_off
+                offload_kwargs = dict(self._offload_kwargs)
+                if n_off > 0:
+                    pool = active_pool()
+                    if pool is not None and config is not None:
+                        cfg_d = _extract_text_config_dict(config)
+                        kv_per_tok, _, _ = _kv_geometry_from_config_dict(cfg_d)
+                        n_full_cfg = max(1, _count_full_attention_layers(cfg_d))
+                        per_layer_tok_b = (kv_per_tok // n_full_cfg) if kv_per_tok else 0
+                        if per_layer_tok_b > 0:
+                            io_reserve = min(32 * _MIB, max(0, int(pool.capacity) // 16))
+                            usable_pool = max(0, int(pool.available_bytes) - io_reserve)
+                            max_fit_tok = (usable_pool // max(1, n_off * per_layer_tok_b))
+                            max_fit_cap = max(256, (max_fit_tok // 256) * 256)
+                            if max_fit_cap < offload_kwargs["initial_capacity"]:
+                                offload_kwargs["initial_capacity"] = max_fit_cap
                 # Keep the first `n_gpu` attention layers in GDDR6; place only overflow layers in pinned RAM.
                 for rank, idx in enumerate(dyn_indices):
                     if rank < n_gpu and use_cuda:
@@ -865,7 +943,7 @@ def _build_kv_classes():
                             target_device=device,
                         )
                     else:
-                        self.layers[idx] = PinnedOffloadedDynamicLayer(**self._offload_kwargs)
+                        self.layers[idx] = PinnedOffloadedDynamicLayer(**offload_kwargs)
                 if n_off == 0:
                     self.offloading = False
                     self._staging_pool.release_all()
@@ -897,6 +975,28 @@ def _build_kv_classes():
         @property
         def is_quintessentia_offloaded(self) -> bool:
             return self.offloaded_kv_layer_count > 0
+
+        def prefetch_layer(self, layer_idx: int) -> None:
+            """Explicitly prefetch one offloaded KV layer onto `prefetch_stream` (works even when n_off == 1!)."""
+            if not (0 <= int(layer_idx) < len(self.layers)):
+                return
+            lay = self.layers[int(layer_idx)]
+            if not isinstance(lay, PinnedOffloadedDynamicLayer):
+                return
+            if self._target_device is None or self._target_device.type != "cuda" or not torch.cuda.is_available():
+                return
+            st = getattr(self, "prefetch_stream", None)
+            if st is None:
+                st = torch.cuda.Stream(device=self._target_device)
+                self.prefetch_stream = st
+            # Ensure any prior SDPA / D2H on the compute stream finished before refilling the staging slot.
+            st.wait_stream(torch.cuda.current_stream(self._target_device))
+            try:
+                stream_ctx = st if hasattr(st, "__enter__") else torch.cuda.stream(st)
+            except Exception:
+                stream_ctx = torch.cuda.stream(st)
+            with stream_ctx:
+                lay.prefetch(force=True)
 
         def prefetch(self, layer_idx: int, only_non_sliding: bool = True):
             """Prefetch ONLY the next pinned-RAM offloaded layer, skipping resident GDDR6 layers."""

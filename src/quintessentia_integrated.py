@@ -200,19 +200,40 @@ def _cleanup_failed_init(init):
     return wrapped
 
 
+def _is_recoverable_memory_error(exc: BaseException) -> bool:
+    return isinstance(exc, torch.cuda.OutOfMemoryError) or type(exc).__name__ == "PoolExhausted"
+
+
+def _cleanup_recoverable_memory_error() -> None:
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
+        from quintessentia_cli.host_memory_pool import active_pool
+        pool = active_pool()
+        if pool is not None:
+            pool.reclaim()
+    except Exception:
+        pass
+
+
 def _fail_runtime_on_error(forward):
     @wraps(forward)
     def wrapped(self, *args, **kwargs):
         try:
             return forward(self, *args, **kwargs)
-        except torch.cuda.OutOfMemoryError:
-            # Recoverable transient OOM (e.g. long KV request): clear allocator cache and keep server runtime alive!
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-            raise
         except BaseException as exc:
+            if _is_recoverable_memory_error(exc):
+                # Recoverable transient VRAM OOM or fixed RAM PoolExhausted (e.g. oversized KV request):
+                # reclaim transient caches and keep the server runtime alive!
+                _cleanup_recoverable_memory_error()
+                raise
             if not getattr(exc, "_is_cooperative_cancel", False):
                 # Initial embedding / ring preparation can already own resources,
                 # so non-cancel failures before model.forward require close and reopen.
@@ -425,7 +446,7 @@ class QuintessentiaModel:
             model_source=model_source,
             quantized_projections=quantized_projections,
             staging_device=(self.device if cpu_first_plan is not None else (torch.device("cpu") if (self.sub_layer_cubes or self.puzzle_overlay) else None)),
-            defer_staging=bool(cpu_first_plan is not None or self.sub_layer_cubes or self.puzzle_overlay),
+            defer_staging=bool(cpu_first_plan is not None or self.sub_layer_cubes or self.puzzle_overlay or self.defer_q1_cube_head),
             q1_planes=self.q1_planes,
         )
 
@@ -523,7 +544,7 @@ class QuintessentiaModel:
         # 5. Инициализация GPU Ring Pipeline на едином layout без union-раздувания.
         # When every layer is resident nothing is streamed, so no ring arena is allocated
         # (it used to waste 120-475 MiB of VRAM on 8 GB cards).
-        if all_layers_resident or cpu_first_plan is not None or self.sub_layer_cubes or self.puzzle_overlay:
+        if all_layers_resident or cpu_first_plan is not None or self.sub_layer_cubes or self.puzzle_overlay or self.defer_q1_cube_head:
             self.pipeline = _NoStreamingPipeline()
         else:
             self.pipeline = GPURingPipeline(
@@ -541,7 +562,7 @@ class QuintessentiaModel:
             self._load_resident_layer(r_idx)
 
         # 7. Установка стриминговых хуков на декодер-слои
-        if cpu_first_plan is None and not self.sub_layer_cubes and not self.puzzle_overlay:
+        if cpu_first_plan is None and not self.sub_layer_cubes and not self.puzzle_overlay and not self.defer_q1_cube_head:
             self._install_pipeline_hooks()
         if cpu_first_plan is None and self.puzzle_overlay:
             self._install_q1_puzzle_overlay()
@@ -1432,13 +1453,10 @@ class QuintessentiaModel:
                     tracker.end_prefill_chunk()
                     if is_last_chunk and not is_aux:
                         tracker.sync_draft_vocab()
-        except torch.cuda.OutOfMemoryError:
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-            raise
         except BaseException as exc:
+            if _is_recoverable_memory_error(exc):
+                _cleanup_recoverable_memory_error()
+                raise
             if not getattr(exc, "_is_cooperative_cancel", False):
                 self._failed = True
             raise

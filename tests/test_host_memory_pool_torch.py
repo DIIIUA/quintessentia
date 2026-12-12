@@ -211,3 +211,177 @@ def test_host_pinning_keeps_commit_for_measured_gpu_work(monkeypatch):
     sample['commit_available'] = 14*memory.GiB
     admit = memory.live_admission(plan)
     assert admit(0, 6*memory.GiB)
+
+
+def test_pool_exhausted_inside_forward_keeps_engine_alive():
+    from src.quintessentia_integrated import QuintessentiaModel
+
+    calls = {"n": 0}
+
+    class DummyModel:
+        def __call__(self, inputs_embeds=None, input_ids=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise memory.PoolExhausted("simulated oversized KV request")
+            if calls["n"] == 3:
+                raise ValueError("fatal non-memory corruption")
+            return SimpleNamespace(logits=torch.zeros(1, 1, 8), past_key_values=kwargs.get("past_key_values"))
+
+    eng = object.__new__(QuintessentiaModel)
+    eng._failed = False
+    eng.model = DummyModel()
+    eng.device = torch.device("cpu")
+    eng.dtype = torch.float32
+    eng.progressive = None
+    eng.config = SimpleNamespace(num_hidden_layers=1)
+    eng.num_slots = 1
+    eng.pipeline_mode = "sequential"
+    eng.sub_layer_cubes = False
+    eng.puzzle_overlay = False
+    eng.pipeline = SimpleNamespace(num_slots=0)
+    eng.survivor_tracker = None
+    eng.probability_warmup = None
+    eng._cache_kwarg = "past_key_values"
+    eng._supports_use_cache = True
+    eng._supports_cache_position = False
+    eng._supports_logits_to_keep = False
+    eng._embed_step_tokens = lambda toks: torch.zeros(1, toks.shape[-1], 4)
+    eng._compute_per_layer_inputs = lambda toks: None
+
+    toks = torch.tensor([[1]], dtype=torch.long)
+    with pytest.raises(memory.PoolExhausted):
+        eng._forward_step(toks, past_key_values=None, prefetch_next=False)
+    assert eng._failed is False
+
+    # Next request MUST still succeed cleanly (engine was NOT bricked!)
+    logits, _ = eng._forward_step(toks, past_key_values=None, prefetch_next=False)
+    assert tuple(logits.shape) == (1, 8)
+    assert eng._failed is False
+
+    # Genuine non-memory corruption MUST still fail-closed!
+    with pytest.raises(ValueError, match="fatal non-memory corruption"):
+        eng._forward_step(toks, past_key_values=None, prefetch_next=False)
+    assert eng._failed is True
+
+
+def test_kv_offload_reserves_io_headroom_inside_fixed_pool():
+    from transformers import PretrainedConfig
+    from quintessentia_cli.kv_offload import make_offloaded_kv_cache
+
+    # 4 full-attention layers, 4 kv heads, head_dim=256, bf16 => 4 KiB/tok/layer => 16 KiB/tok total.
+    # 16 MiB pool with 1 MiB I/O reserve => 15 MiB usable => 960 tokens fit across all 4 layers.
+    # Requesting initial_capacity=1024 (exact 16.00 MiB = 0.00 MiB left!) must shrink speculative
+    # padding so small I/O slices (0.01 MiB embed_tokens reads) still succeed!
+    cfg = PretrainedConfig(
+        num_hidden_layers=4,
+        num_key_value_heads=4,
+        num_attention_heads=4,
+        head_dim=256,
+        hidden_size=1024,
+        layer_types=["full_attention"] * 4,
+    )
+    p = memory.HostMemoryPool(16 * memory.MiB, locker=TestOnlyLocker())
+    try:
+        with memory.using_pool(p):
+            cache = make_offloaded_kv_cache(
+                cfg,
+                initial_capacity=1024,
+                chunk_pad=128,
+                pin_memory=False,
+                device=torch.device("cpu"),
+                offload_layer_count=4,
+            )
+            k = torch.randn(1, 4, 512, 256, dtype=torch.bfloat16)
+            v = torch.randn(1, 4, 512, 256, dtype=torch.bfloat16)
+            for idx in range(4):
+                cache.layers[idx]._ensure_cpu_capacity(1, 4, 512, 256, torch.bfloat16, dv=256)
+                cache.layers[idx]._cpu_k[:, :512].copy_(k.transpose(1, 2))
+                cache.layers[idx]._cpu_v[:, :512].copy_(v.transpose(1, 2))
+                cache.layers[idx]._seq_len = 512
+                cache.layers[idx].is_initialized = True
+            # Embed/weight_reader slice (16 KiB) MUST succeed instead of hitting free=0.00 MiB!
+            io_buf = memory.pooled_bytes(16 * 1024)
+            assert len(io_buf) == 16 * 1024
+            del io_buf, cache
+    finally:
+        gc.collect()
+        p.close()
+    assert p.stats()["backing_released"]
+
+
+def test_unpark_adopts_pooled_kv_zero_copy_and_reclaims_on_overflow():
+    from transformers import PretrainedConfig
+    from quintessentia_cli.kv_offload import make_offloaded_kv_cache
+    from quintessentia_cli.unified_runtime import QuintessentiaKVPrefixSession
+
+    cfg = PretrainedConfig(
+        num_hidden_layers=2,
+        num_key_value_heads=4,
+        num_attention_heads=4,
+        head_dim=256,
+        hidden_size=1024,
+        layer_types=["full_attention", "full_attention"],
+    )
+    # 2 layers * 512 cap * 4 KiB = 4 MiB total. Inside a 6 MiB pool, 1x fits (4 MiB)
+    # while 2x duplication (8 MiB) would overflow with PoolExhausted!
+    p = memory.HostMemoryPool(6 * memory.MiB, locker=TestOnlyLocker())
+    try:
+        with memory.using_pool(p):
+            cache = make_offloaded_kv_cache(
+                cfg,
+                initial_capacity=512,
+                chunk_pad=128,
+                pin_memory=False,
+                device=torch.device("cpu"),
+                offload_layer_count=2,
+            )
+            k0 = torch.randn(1, 4, 256, 256, dtype=torch.bfloat16)
+            v0 = torch.randn(1, 4, 256, 256, dtype=torch.bfloat16)
+            for idx in range(2):
+                cache.layers[idx]._ensure_cpu_capacity(1, 4, 256, 256, torch.bfloat16, dv=256)
+                cache.layers[idx]._cpu_k[:, :256].copy_(k0.transpose(1, 2))
+                cache.layers[idx]._cpu_v[:, :256].copy_(v0.transpose(1, 2))
+                cache.layers[idx]._seq_len = 256
+                cache.layers[idx].keys = cache.layers[idx]._cpu_k[:, :256].transpose(1, 2)
+                cache.layers[idx].values = cache.layers[idx]._cpu_v[:, :256].transpose(1, 2)
+                cache.layers[idx].is_initialized = True
+            orig_ptrs = [(l._cpu_k.data_ptr(), l._cpu_v.data_ptr()) for l in cache.layers]
+
+            session = QuintessentiaKVPrefixSession()
+            session.record_turn_end(
+                config=cfg,
+                all_ids_full=list(range(256)),
+                past_key_values=cache,
+                last_fed_h_post=None,
+                engine=SimpleNamespace(device="cpu"),
+                mtp_head=None,
+                captured={},
+                consumed_tokens=256,
+            )
+            assert session.parked_backbone is not None
+            allocs_before = p.stats()["allocations"]
+
+            # Direct zero-copy adoption into fresh PinnedOffloadedDynamicLayer must use 0 new allocations!
+            restored = make_offloaded_kv_cache(
+                cfg,
+                initial_capacity=512,
+                chunk_pad=128,
+                pin_memory=False,
+                device=torch.device("cpu"),
+                offload_layer_count=2,
+            )
+            for idx in range(2):
+                entry = session.parked_backbone[idx]
+                assert restored.layers[idx].adopt_cpu_buffers(
+                    entry["_backing_k"], entry["_backing_v"], 256, torch.device("cpu")
+                )
+            del entry
+            assert p.stats()["allocations"] == allocs_before
+            assert [(l._cpu_k.data_ptr(), l._cpu_v.data_ptr()) for l in restored.layers] == orig_ptrs
+            torch.testing.assert_close(restored.layers[0].keys, k0)
+            torch.testing.assert_close(restored.layers[0].values, v0)
+            del restored, cache, session
+    finally:
+        gc.collect()
+        p.close()
+    assert p.stats()["backing_released"]

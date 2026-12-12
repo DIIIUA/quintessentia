@@ -1593,9 +1593,19 @@ class QuintessentiaKVPrefixSession:
             entry: dict[str, Any] = {}
             bshd_pair = l_cache.export_bshd_slices() if hasattr(l_cache, "export_bshd_slices") else None
             if bshd_pair is not None:
+                backing = l_cache.export_bshd_backing() if hasattr(l_cache, "export_bshd_backing") else None
                 entry["keys"] = _detach_park_cpu(bshd_pair[0], allow_pin)
                 entry["values"] = _detach_park_cpu(bshd_pair[1], allow_pin)
                 entry["layout"] = "bshd"
+                if (
+                    backing is not None
+                    and entry["keys"].data_ptr() == backing[0].data_ptr()
+                    and entry["values"].data_ptr() == backing[1].data_ptr()
+                ):
+                    # Preserve full preallocated backing handle (0 extra bytes: same pooled storage)
+                    # so unpark_to_gpu can adopt it zero-copy without 2x RAM pool duplication!
+                    entry["_backing_k"] = backing[0]
+                    entry["_backing_v"] = backing[1]
                 total_bytes += entry["keys"].nbytes + entry["values"].nbytes
                 l_cache.reset()
             elif getattr(l_cache, "keys", None) is not None and l_cache.keys.numel() > 0:
@@ -1688,6 +1698,8 @@ class QuintessentiaKVPrefixSession:
                 else:
                     entry["keys"] = k_t[:, :, :n, :].contiguous()
                     entry["values"] = v_t[:, :, :n, :].contiguous()
+                entry.pop("_backing_k", None)
+                entry.pop("_backing_v", None)
                 total_bytes += entry["keys"].nbytes + entry["values"].nbytes
         self.fed = list(self.fed[:n])
         self.unfed_tail = []
@@ -1741,67 +1753,132 @@ class QuintessentiaKVPrefixSession:
         parked_map = self.parked_backbone or {}
         self.parked_backbone = None
         self.parked_bytes = 0
-        for l_idx in list(parked_map.keys()):
-            entry = parked_map.pop(l_idx)
-            if l_idx < len(past.layers):
-                l_cache = past.layers[l_idx]
-                if "keys" in entry:
+        try:
+            # Pass 1: unpark GPU-resident & recurrent layers FIRST so their parked Host RAM buffers
+            # are freed and coalesced in the fixed RAM pool BEFORE Pass 2 allocates/grows CPU offload layers!
+            pass1_ids: list[int] = []
+            pass2_ids: list[int] = []
+            for l_idx in list(parked_map.keys()):
+                l_cache = past.layers[l_idx] if l_idx < len(past.layers) else None
+                if l_cache is not None and getattr(l_cache, "is_quintessentia_pinned_layer", False):
+                    pass2_ids.append(l_idx)
+                else:
+                    pass1_ids.append(l_idx)
+
+            def _restore_layer(l_idx: int, entry: dict[str, Any]) -> None:
+                if l_idx < len(past.layers):
+                    l_cache = past.layers[l_idx]
+                    if "keys" in entry:
+                        is_bshd = entry.get("layout") == "bshd"
+                        bk = entry.pop("_backing_k", None)
+                        bv = entry.pop("_backing_v", None)
+                        adopted = False
+                        if (
+                            is_bshd
+                            and bk is not None
+                            and bv is not None
+                            and hasattr(l_cache, "adopt_cpu_buffers")
+                        ):
+                            seq_len = int(entry["keys"].shape[1])
+                            entry.pop("keys", None)
+                            entry.pop("values", None)
+                            adopted = l_cache.adopt_cpu_buffers(bk, bv, seq_len, device)
+                            if not adopted:
+                                l_cache.seed_from_cpu_tensors(
+                                    bk[:, :seq_len, :, :], bv[:, :seq_len, :, :], device, is_bshd=True
+                                )
+                            del bk, bv
+                        if not adopted and "keys" in entry:
+                            if hasattr(l_cache, "seed_from_cpu_tensors"):
+                                l_cache.seed_from_cpu_tensors(entry["keys"], entry["values"], device, is_bshd=is_bshd)
+                            else:
+                                k_src = entry["keys"].transpose(1, 2).contiguous() if is_bshd else entry["keys"]
+                                v_src = entry["values"].transpose(1, 2).contiguous() if is_bshd else entry["values"]
+                                k_gpu = k_src.to(device, non_blocking=True)
+                                v_gpu = v_src.to(device, non_blocking=True)
+                                l_cache.update(k_gpu, v_gpu)
+                            entry.pop("keys", None)
+                            entry.pop("values", None)
+                    if "cumulative_length" in entry:
+                        l_cache.cumulative_length = entry["cumulative_length"]
+                    for state_idx, state in entry.get("linear_states", {}).items():
+                        c_gpu = state.get("conv_states")
+                        r_gpu = state.get("recurrent_states")
+                        c_gpu = c_gpu.to(device, non_blocking=True) if c_gpu is not None else None
+                        r_gpu = r_gpu.to(device, non_blocking=True) if r_gpu is not None else None
+                        l_cache.lazy_initialization(conv_states=c_gpu, recurrent_states=r_gpu,
+                                                    state_idx=state_idx,
+                                                    conv_kernel_size=state.get("conv_kernel_size"))
+                        if c_gpu is not None:
+                            dst_c = (
+                                l_cache.conv_states.get(state_idx)
+                                if isinstance(l_cache.conv_states, dict)
+                                else l_cache.conv_states[state_idx]
+                            )
+                            if dst_c is None:
+                                l_cache.conv_states[state_idx] = c_gpu.clone()
+                            else:
+                                dst_c.copy_(c_gpu)
+                            if hasattr(l_cache, "is_conv_states_initialized"):
+                                l_cache.is_conv_states_initialized[state_idx] = True
+                            if hasattr(l_cache, "conv_kernel_size"):
+                                cks = state.get("conv_kernel_size")
+                                if cks is None and c_gpu.ndim >= 1:
+                                    cks = int(c_gpu.shape[-1])
+                                if cks is not None:
+                                    l_cache.conv_kernel_size[state_idx] = int(cks)
+                        if r_gpu is not None:
+                            dst_r = (
+                                l_cache.recurrent_states.get(state_idx)
+                                if isinstance(l_cache.recurrent_states, dict)
+                                else l_cache.recurrent_states[state_idx]
+                            )
+                            if dst_r is None:
+                                l_cache.recurrent_states[state_idx] = r_gpu.clone()
+                            else:
+                                dst_r.copy_(r_gpu)
+                            if hasattr(l_cache, "is_recurrent_states_initialized"):
+                                l_cache.is_recurrent_states_initialized[state_idx] = True
+                        l_cache.has_previous_state[state_idx] = state["has_previous_state"]
+                elif "keys" in entry:
+                    entry.pop("_backing_k", None)
+                    entry.pop("_backing_v", None)
                     is_bshd = entry.get("layout") == "bshd"
-                    if hasattr(l_cache, "seed_from_cpu_tensors"):
-                        l_cache.seed_from_cpu_tensors(entry["keys"], entry["values"], device, is_bshd=is_bshd)
-                    else:
-                        k_src = entry["keys"].transpose(1, 2).contiguous() if is_bshd else entry["keys"]
-                        v_src = entry["values"].transpose(1, 2).contiguous() if is_bshd else entry["values"]
-                        k_gpu = k_src.to(device, non_blocking=True)
-                        v_gpu = v_src.to(device, non_blocking=True)
-                        l_cache.update(k_gpu, v_gpu)
+                    k_src = entry["keys"].transpose(1, 2).contiguous() if is_bshd else entry["keys"]
+                    v_src = entry["values"].transpose(1, 2).contiguous() if is_bshd else entry["values"]
+                    k_gpu = k_src.to(device, non_blocking=True)
+                    v_gpu = v_src.to(device, non_blocking=True)
+                    past.update(k_gpu, v_gpu, l_idx)
                     entry.pop("keys", None)
                     entry.pop("values", None)
-                if "cumulative_length" in entry:
-                    l_cache.cumulative_length = entry["cumulative_length"]
-                for state_idx, state in entry.get("linear_states", {}).items():
-                    c_gpu = state.get("conv_states")
-                    r_gpu = state.get("recurrent_states")
-                    c_gpu = c_gpu.to(device, non_blocking=True) if c_gpu is not None else None
-                    r_gpu = r_gpu.to(device, non_blocking=True) if r_gpu is not None else None
-                    l_cache.lazy_initialization(conv_states=c_gpu, recurrent_states=r_gpu,
-                                                state_idx=state_idx,
-                                                conv_kernel_size=state.get("conv_kernel_size"))
-                    if c_gpu is not None:
-                        dst_c = (
-                            l_cache.conv_states.get(state_idx)
-                            if isinstance(l_cache.conv_states, dict)
-                            else l_cache.conv_states[state_idx]
-                        )
-                        if dst_c is None:
-                            l_cache.conv_states[state_idx] = c_gpu.clone()
-                        else:
-                            dst_c.copy_(c_gpu)
-                        if hasattr(l_cache, "is_conv_states_initialized"):
-                            l_cache.is_conv_states_initialized[state_idx] = True
-                        if hasattr(l_cache, "conv_kernel_size"):
-                            cks = state.get("conv_kernel_size")
-                            if cks is None and c_gpu.ndim >= 1:
-                                cks = int(c_gpu.shape[-1])
-                            if cks is not None:
-                                l_cache.conv_kernel_size[state_idx] = int(cks)
-                    if r_gpu is not None:
-                        dst_r = (
-                            l_cache.recurrent_states.get(state_idx)
-                            if isinstance(l_cache.recurrent_states, dict)
-                            else l_cache.recurrent_states[state_idx]
-                        )
-                        if dst_r is None:
-                            l_cache.recurrent_states[state_idx] = r_gpu.clone()
-                        else:
-                            dst_r.copy_(r_gpu)
-                        if hasattr(l_cache, "is_recurrent_states_initialized"):
-                            l_cache.is_recurrent_states_initialized[state_idx] = True
-                    l_cache.has_previous_state[state_idx] = state["has_previous_state"]
-            elif "keys" in entry:
-                k_gpu = entry["keys"].to(device, non_blocking=True)
-                v_gpu = entry["values"].to(device, non_blocking=True)
-                past.update(k_gpu, v_gpu, l_idx)
+
+            for l_idx in pass1_ids:
+                entry = parked_map.pop(l_idx)
+                _restore_layer(l_idx, entry)
+                del entry
+            if pass2_ids:
+                pool = active_pool()
+                if pool is not None:
+                    gc.collect()
+                    pool.reclaim()
+                for l_idx in pass2_ids:
+                    entry = parked_map.pop(l_idx)
+                    _restore_layer(l_idx, entry)
+                    del entry
+                    if pool is not None:
+                        pool.reclaim()
+        except BaseException:
+            parked_map.clear()
+            del past
+            self.reset()
+            gc.collect()
+            pool = active_pool()
+            if pool is not None:
+                try:
+                    pool.reclaim()
+                except Exception:
+                    pass
+            raise
 
         if mtp_head is not None and self.parked_mtp is not None and self._pending_bridge_h is not None:
             mtp_head.reset_cache()
@@ -3480,17 +3557,21 @@ class QuintessentiaUnifiedEngine:
             else:
                 ec_str = ""
             mtp_str = "off"
+            fast_vocab_str = str(self.enable_vocab_pruner)
             if self.mtp_enabled:
                 nat = getattr(self.speculator, "native", None) if self.speculator is not None else None
                 if nat is not None:
                     qtag = f" Q1-k{nat.q1_planes}" if getattr(nat, "q1_compressed", False) else ""
                     mtp_str = f"on ({nat.device.type}, {nat.weight_bytes / MiB:.0f} MiB{qtag})"
+                    if getattr(nat, "fast_vocab_enabled", False):
+                        fv_k = (len(getattr(nat, "_shortlist_ids", ())) or 16384) // 1024
+                        fast_vocab_str = f"True (MTP {fv_k}k shortlist)"
                 else:
                     mtp_str = "on"
             print(
                 f"[Quintessentia] Ready in {self.boot_seconds}s | Resident VRAM: {self.resident_vram_mib} MiB "
                 f"(backend {self.profile['backend']}, MTP: {mtp_str}, "
-                f"FastVocab: {self.enable_vocab_pruner}{ec_str})",
+                f"FastVocab: {fast_vocab_str}{ec_str})",
                 flush=True,
             )
             if self.mtp_diagnosis is not None:
@@ -3869,6 +3950,12 @@ class QuintessentiaUnifiedEngine:
         if q1_runner is not None and hasattr(q1_runner, "clear_mirror_anchors"):
             q1_runner.clear_mirror_anchors()
         gc.collect()
+        pool = getattr(self, "_host_memory_pool", None) or active_pool()
+        if pool is not None:
+            try:
+                pool.reclaim()
+            except Exception:
+                pass
         if self.engine is not None and self.engine.device.type == "cuda":
             torch.cuda.empty_cache()
             from .kv_offload import empty_host_pinned_cache
@@ -3959,6 +4046,12 @@ class QuintessentiaUnifiedEngine:
                         eng.active_slot_per_layer[i] = None
             if hasattr(eng, "_anchor_ring_reset"):
                 eng._anchor_ring_reset()
+        q1_runner = getattr(self, "_q1_cubes_runner", None)
+        if q1_runner is not None and hasattr(q1_runner, "reset_after_abort"):
+            try:
+                q1_runner.reset_after_abort()
+            except Exception:
+                pass
         self._release_transient_state()
 
     def enable_unified_memory(self, **kwargs):
@@ -4616,6 +4709,23 @@ class QuintessentiaUnifiedEngine:
                 chunk_pad=max(1, int(self.prefill_chunk_tokens)),
             )
 
+        def _try_unpark_for(full_ids: list[int], reused: int) -> tuple[Any, float, int]:
+            try:
+                past_kv, unpark_ms = _unpark_for(full_ids, reused)
+                return past_kv, unpark_ms, reused
+            except PoolExhausted:
+                # Optional parked session KV + growth transiently overflowed/fragmented the fixed RAM pool.
+                # Drop the parked prefix cleanly and fall back to fresh 1.0x prefill without failing the turn!
+                self.session.reset()
+                gc.collect()
+                pool = getattr(self, "_host_memory_pool", None) or active_pool()
+                if pool is not None:
+                    try:
+                        pool.reclaim()
+                    except Exception:
+                        pass
+                return None, 0.0, 0
+
         def _render_suffix(tail_msgs: list[dict[str, Any]], prev_ended_eos: bool, chatml_fmt: bool) -> str | None:
             s = render_incremental_turn_suffix(
                 self.tokenizer,
@@ -4685,17 +4795,17 @@ class QuintessentiaUnifiedEngine:
                         self._last_prompt_chatml_think = (
                             self.session.chatml_think_format or "<|im_start|>assistant\n<think>" in suffix_str
                         )
-                        past_kv, unpark_ms = _unpark_for(full_ids, reused)
+                        past_kv, unpark_ms, reused = _try_unpark_for(full_ids, reused)
                         self._last_ledger_recovery = {
-                            "kind": "exact_continuation",
+                            "kind": "exact_continuation" if reused > 0 else "fresh",
                             "matched_turn_index": (len(ledger.turns) - 1) if (ledger and ledger.turns) else -1,
                             "disk_prefix_tokens": len(prev_full),
                             "kv_reused_tokens": reused,
                             "epoch": int(ledger.epoch) if ledger is not None else 0,
                         }
                         if ledger is not None:
-                            ledger.last_recovery_kind = "exact_kv_reuse"
-                            ledger.last_recovered_tokens = reused
+                            ledger.last_recovery_kind = "exact_kv_reuse" if reused > 0 else "ledger_exact_retokenize"
+                            ledger.last_recovered_tokens = reused if reused > 0 else len(prev_full)
                         return full_ids, reused, past_kv, unpark_ms
 
         # Path 2: Disk Token Ledger recovery (handles server restarts, compacted epochs, and
@@ -4719,7 +4829,8 @@ class QuintessentiaUnifiedEngine:
                     if len(self.session.fed) > 0 and self.session.parked_backbone is not None:
                         reused = self.session.kv_prefix_reuse(full_ids, allow_truncate=True)
                     if reused > 0:
-                        past_kv, unpark_ms = _unpark_for(full_ids, reused)
+                        past_kv, unpark_ms, reused = _try_unpark_for(full_ids, reused)
+                    if reused > 0:
                         rec_label = (
                             "partial_kv_truncate"
                             if lm.kind == "partial_turn_prefix"
@@ -4771,19 +4882,20 @@ class QuintessentiaUnifiedEngine:
         if can_reuse_prefix:
             reused = self.session.kv_prefix_reuse(prompt_ids, allow_truncate=False)
             if reused > 0:
-                past_kv, unpark_ms = _unpark_for(prompt_ids, reused)
-                self._last_ledger_recovery = {
-                    "kind": "exact_continuation",
-                    "recovery_mode": "exact_kv_reuse",
-                    "matched_turn_index": -1,
-                    "disk_prefix_tokens": 0,
-                    "kv_reused_tokens": reused,
-                    "epoch": int(ledger.epoch) if ledger is not None else 0,
-                }
-                if ledger is not None:
-                    ledger.last_recovery_kind = "exact_kv_reuse"
-                    ledger.last_recovered_tokens = reused
-                return prompt_ids, reused, past_kv, unpark_ms
+                past_kv, unpark_ms, reused = _try_unpark_for(prompt_ids, reused)
+                if reused > 0:
+                    self._last_ledger_recovery = {
+                        "kind": "exact_continuation",
+                        "recovery_mode": "exact_kv_reuse",
+                        "matched_turn_index": -1,
+                        "disk_prefix_tokens": 0,
+                        "kv_reused_tokens": reused,
+                        "epoch": int(ledger.epoch) if ledger is not None else 0,
+                    }
+                    if ledger is not None:
+                        ledger.last_recovery_kind = "exact_kv_reuse"
+                        ledger.last_recovered_tokens = reused
+                    return prompt_ids, reused, past_kv, unpark_ms
 
         if use_session_cache:
             self.session.reset()

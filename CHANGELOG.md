@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.7 — 2026-12-12
+
+- **Q1 engine acceleration, MoE Disk L3 & `PoolExhausted` recovery:** unified packed weight packets (`packed_pkt`), single-DMA pinned layer slabs with persistent Q1 shells, auto-attached self-cleaning `Q1DiskL3Cache` for MoE experts (`0` in-session re-carves), and `SegmentedHybridMTPGraphRunner` for native MTP hybrids (lifting `Qwen3.5-9B` decode throughput into the `70–102 tok/s` band on RTX 3060 Ti). Transient `PoolExhausted` inside `_forward_step` no longer bricks the engine into permanent `_failed = True`; fixed RAM pool KV offloading reserves I/O headroom and adopts parked KV backing buffers zero-copy on unpark.
+- **3-tier self-cleaning Disk L3 KV cache (`VRAM → Host RAM → Temp SSD`) & 8192 context-limit fix:** added `quintessentia_cli/kv_disk_l3.py` (`TempDiskKVL3Store`, `DiskKVLayerFile`, per-token symmetric INT8 quantization with `cos > 0.9998`, Linux `POSIX_FADV_DONTNEED` page-cache hygiene, shared single-layer host staging, and guaranteed cleanup on `reset()` / `close()` / `atexit` plus dead-PID orphan sweep). Fixed `calibrate_hardware_limits()` warm-up and `compute_runtime_limits()` / `plan_kv_cache()` adaptive chunk accounting so tight 8 GB cards report full hybrid/disk-offload context (e.g. `106K+` instead of collapsing to the `8192` floor).
+- **Desktop IDE Agent tools, MCP Auth (Basic / Bearer / OAuth 2.0 PKCE) & Plugin Importer (Windows and Linux):**
+  - **Workspace tools:** line-sliced `read_file` (up to 16 MiB), recursive `list_directory`, glob/case-insensitive `search_files`, `find_files`, `file_info`, `move_file`, read-only `git_status` / `git_diff`, `autoApproveReadOnly`, colored `edit_file` diff preview, live `agent-output` stream, plan progress bar, workspace explorer, and trash restore.
+  - **MCP & Plugins:** HTTP Basic, Bearer, and browser OAuth 2.0 PKCE (RFC 9728/8414 discovery + RFC 7591 dynamic registration + loopback callback) plus a declarative Claude Code / OpenAI Codex `config.toml` / Antigravity / Quintessentia v1 plugin importer.
+- **Desktop UI polish:** fixed full-height viewport rendering under non-1.0 `ui_scale` (no bottom black bar), removed right-edge text clipping in the bottom `.sb-live` telemetry widget, and added live `CONTEXT` display for external (`⇄`) client requests.
+
 ## 2.4.6 — 2026-12-07
 
 - **Low-VRAM hybrid KV + MTP rowwise rollback fix:** `capture_cache_snapshot` now preserves the full instance state and exact sequence-sliced `keys` / `values` views (clearing transient GPU staging buffers on `PinnedOffloadedDynamicLayer`) for `PreallocatedGPUDynamicLayer` and `PinnedOffloadedDynamicLayer`, while retaining the fast `.crop()` path for `restore_cache_snapshot`. Fixes `AttributeError: 'PreallocatedGPUDynamicLayer' object has no attribute '_seq_len'` during `RowwiseVerification.restore()` when running partial layer residency or pooled CPU KV caches without modifying `src/` inference math.

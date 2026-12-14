@@ -2,6 +2,8 @@
 
 ## 2.5.0 — 2026-12-14
 
+- **Shared decision rule.** Forecast delivery and Develop now use the same recursive comparison with independent measurements. Both can revise when to borrow other participants' evidence. Hardware measurements stay within the delivery planner.
+
 - **Generation.** Original remains the default. Experimental Develop can change the residual stream before the next decoder block. It evaluates two directions, learns when to borrow lower-layer evidence and reviews that choice on later positions. Trained weights stay fixed. Only verified positions count towards the next turn.
 - **Context.** Prefix reuse and pause/resume check the generation mode. Compaction runs in isolation. Stream handling covers split reasoning markers and interrupted summaries. KV capacity accounts for placement units, restore space and RAM-backed temporary files.
 - **Execution.** Delivery feedback can run in active, shadow or off mode independently of Develop. Short contiguous BF16 windows have a fused CUDA path. Develop uses ordered passes where overlapping execution cannot preserve the evidence order.

@@ -12,6 +12,8 @@ Run `python -m benchmarks.develop_hierarchy` on CPU to isolate the review step o
 
 ## Execution feedback
 
+The delivery planner and Develop use the same comparison in `src/scale_decision.py`. A local reading and a peer reading become the alternatives at the next level. Only a disagreement can supply evidence about which reading helped. The resulting decision flows back down to the original action. The runtime retains three levels. CUDA repeats the same ordering for short BF16 windows. Evidence remains local to each domain. Timings and free bytes cannot vote on decoder content.
+
 For the source build, `--execution-feedback active` (default) adapts prefill and speculative data delivery to observed demand. Use `shadow` for forecasts without applying them or `off` for timing alone. `--rssf off` also disables this control. See the [measurement and A/B guide in Russian](EXECUTION_FEEDBACK_RU.md).
 
 [Project overview](../README.md) · [Русская главная](../README_RU.md) · [Desktop](../desktop/README.md) · [Model support](../MODEL_SUPPORT.md)

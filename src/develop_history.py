@@ -11,6 +11,8 @@ import ctypes
 
 import torch
 
+from .scale_decision import compare_scales
+
 
 def _prior(count, votes):
     """Exclusive prefix. Integral comparisons are invariant to chunk cuts."""
@@ -27,16 +29,10 @@ def choose_rule(vote, past, lower):
     A higher level only learns on disagreements. The current outcome is
     absent from every decision about this row, including the rule of rules.
     """
-    local = _prior(past[0], vote) > 0
-    shared = torch.where(lower[:, 0] != 0, lower[:, 0] > 0, local)
-    transfer = torch.where(local == shared, 0, torch.where(shared, vote, -vote))
-    trust = _prior(past[1], transfer) > 0
-    peer_trust = torch.where(lower[:, 1] != 0, lower[:, 1] > 0, trust)
-    review = torch.where(trust == peer_trust, 0, torch.where(peer_trust, transfer, -transfer))
-    borrow = _prior(past[2], review) > 0
-    use_shared = torch.where(borrow, peer_trust, trust)
-    selected = torch.where(use_shared, shared, local)
-    evidence = torch.stack((vote, transfer, review), -1)
+    selected, readings, pairs = compare_scales(
+        vote, past, lower.unbind(-1), prior=_prior, select=torch.where)
+    (local, shared), (trust, _) = pairs
+    evidence = torch.stack(readings, -1)
     # Only count choices where changing the respective input matters.
     effects = torch.stack((selected, selected != local,
                            (selected != torch.where(trust, shared, local))), -1)

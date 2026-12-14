@@ -930,11 +930,19 @@ extern "C" __global__ void develop_contact_bf16(
         bool valid=aa>0. && bb>0. && isfinite(aa) && isfinite(bb)
                    && isfinite(ip) && isfinite(iq) && isfinite(dd);
         int vote=valid && (ip>0. || iq>0.) ? int(iq>ip)-int(iq<ip) : 0;
-        bool local=state[0]>0, peer=prior[0] ? prior[0]>0 : local;
-        int transfer=local==peer ? 0 : (peer ? vote : -vote);
-        bool trust=state[1]>0, joint=prior[1] ? prior[1]>0 : trust;
-        int review=trust==joint ? 0 : (joint ? transfer : -transfer);
-        bool reverse=(state[2]>0 ? joint : trust) ? peer : local;
+        // Same outward comparison and inward resolution as compare_scales.
+        int evidence[3]={vote,0,0};
+        bool own[2], peer[2];
+        #pragma unroll
+        for (int k=0;k<2;++k) {
+            own[k]=state[k]>0;
+            peer[k]=prior[k] ? prior[k]>0 : own[k];
+            evidence[k+1]=own[k]==peer[k] ? 0 : (peer[k] ? evidence[k] : -evidence[k]);
+        }
+        bool reverse=state[2]>0;
+        #pragma unroll
+        for (int k=1;k>=0;--k) reverse=reverse ? peer[k] : own[k];
+        bool unreviewed=own[1] ? peer[0] : own[0];
         double improvement=reverse ? iq : ip;
         float gain=valid && improvement>0. && 2.*dd>improvement ?
                    float(improvement/(2.*dd-improvement)) : 0.f;
@@ -954,9 +962,9 @@ extern "C" __global__ void develop_contact_bf16(
         }
         if (t==0) {
             signed char* dst=stage+row*6;
-            dst[0]=vote; dst[1]=transfer; dst[2]=review;
-            dst[3]=reverse; dst[4]=reverse!=local; dst[5]=reverse!=(trust?peer:local);
+            dst[3]=reverse; dst[4]=reverse!=own[0]; dst[5]=reverse!=unreviewed;
             for(int k=0;k<3;++k) {
+                dst[k]=evidence[k];
                 state[k]+=dst[k];
                 lower[row*3+k]+=dst[k];
             }

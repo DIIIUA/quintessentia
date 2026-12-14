@@ -3,10 +3,69 @@ import pytest
 import torch
 from types import SimpleNamespace as NS
 from src.scale_network import ScaleNetwork
+from src.scale_decision import compare_scales
 from src.execution_feedback import ExecutionFeedback
 from src.general_speculation import MirrorSpeculationScale, verify_stochastic_speculative_rows
 from src.probability_contact import probability_contact
 from quintessentia_cli.unified_runtime import SamplingConfig, QuintessentiaSpecGate
+
+
+def test_same_comparison_at_every_depth_with_different_units():
+    from itertools import product
+    from src.develop_history import choose_rule
+    # Every sign combination, including missing peer evidence and ties.
+    for history in product((-1, 0, 1), repeat=3):
+        cases = list(product((-1, 0, 1), repeat=3))
+        batch = torch.tensor(cases, dtype=torch.int32)
+        chosen, rows, _ = choose_rule(batch[:, 0], torch.tensor(history), batch[:, 1:])
+        scores = list(history)
+        for i, (vote, *peers) in enumerate(cases):
+            decision, evidence, _ = compare_scales(vote, scores, peers)
+            assert bool(chosen[i]) == decision and rows[i].tolist() == evidence
+            scaled, lifted, _ = compare_scales(vote/8, [s/8 for s in scores], peers)
+            assert scaled == decision and lifted == [x/8 for x in evidence]
+            scores = [s + x for s, x in zip(scores, evidence)]
+    # The recurrence is independent of the three levels in the runtime.
+    # Replacing the outer comparison with its result must commute.
+    for depth in range(2, 8):
+        scores = [-1, 1] * depth
+        peers = [1, -1] * depth
+        decision, evidence, pairs = compare_scales(-1, scores[:depth], peers[:depth-1])
+        upper, observations, _ = compare_scales(evidence[1], scores[1:depth], peers[1:depth-1])
+        assert decision == pairs[0][int(upper)] and observations == evidence[1:]
+
+
+def test_execution_network_reviews_forecasts_and_forgets_removed_sources():
+    import random
+    rng = random.Random(11)
+    net = ScaleNetwork("active")
+    for _ in range(100):
+        for name in ("latency", "capacity", "queue", "bytes", "bus"):
+            net.observe(name, rng.randint(1, 100))
+    assert any(node.review_changes for node in net.nodes.values())
+    assert net.transfer_totals
+    for name in list(net.nodes):
+        net.reset(name)
+    assert not net.transfer_totals
+
+
+def test_transfer_is_judged_using_readings_sealed_before_the_fact():
+    net = ScaleNetwork("active")
+    for value in (1, 2, 3, 4):
+        net.observe("time", value)
+    net.observe("bytes", 400)
+    net.observe("bytes", 500)
+    node = net.nodes["bytes"]
+    pair, history, peers, fallback = node.sealed
+    assert fallback
+    # Another signal changes before demand arrives. It must not rewrite
+    # the assessment of a forecast already issued.
+    net.transfer_totals[pair, 0] = -1
+    net.transfer_totals[pair, 1] = 1
+    net.observe("bytes", 500)
+    expected = compare_scales(-1, history, peers, fallback=fallback)[1]
+    assert node.assessments[-1] == (pair, expected)
+    assert expected == [-1, 0, 0]
 
 
 def test_inner_move_keeps_observed_update_and_tests_forecast():

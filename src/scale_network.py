@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter, deque
 import math
 from src.mirror_contacts import directed_contact, RoleFrame, centered_mirror_step
+from src.scale_decision import compare_scales
 
 
 class ScaleNetwork:
@@ -18,6 +19,9 @@ class ScaleNetwork:
         self.nodes = {}
         self.gains = Counter()
         self.counts = Counter()
+        # Each signal has one contribution per ordered pair, regardless
+        # of sample frequency. No model-side history enters this network.
+        self.transfer_totals = Counter()
         self.actuators = Counter()
         self.links = Counter()
         self.last = {}
@@ -195,6 +199,7 @@ class ScaleNetwork:
     def reset(self, name):
         node = self.nodes.pop(name, None)
         if node:
+            node.detach_transfers(self)
             for rule, gain in node.gain.items():
                 self.gains[rule] -= gain
                 self.counts[rule] -= 1
@@ -235,10 +240,54 @@ class Signal:
         self.choice = self.local = "last"
         self.peer = None
         self.trials = deque(maxlen=32)
+        self.assessments = deque(maxlen=self.trials.maxlen)
+        self.contribution = {}
+        self.sealed = None
+        self.review_changes = 0
         self.last_change = None
         self.contact = None
         self.samples = self.comparisons = self.revisions = 0
         self.error = None
+
+    def detach_transfers(self, net):
+        for key, score in self.contribution.items():
+            net.transfer_totals[key] -= score
+            if not net.transfer_totals[key]:
+                del net.transfer_totals[key]
+        self.contribution.clear()
+
+    def _score_transfer(self, net, observed):
+        # Re-evaluate the readings sealed when this proposal was issued.
+        # Another signal may already have changed since then.
+        pair, history, peers, fallback = self.sealed
+        _, evidence, _ = compare_scales(observed, history, peers, fallback=fallback)
+        self.trials.append((*pair, observed))
+        self.assessments.append((pair, evidence))
+        self.detach_transfers(net)
+        grouped = {}
+        for key, row in self.assessments:
+            grouped.setdefault(key, []).append(row)
+        for key, rows in grouped.items():
+            for i, column in enumerate(zip(*rows)):
+                # Each source reports the direction of its measured
+                # preference once. Local scores retain the error magnitude.
+                total = math.fsum(column)
+                if total:
+                    self.contribution[key, i] = 1 if total > 0 else -1
+        net.transfer_totals.update(self.contribution)
+
+    def _choose_transfer(self, net, best):
+        pair = self.local, best
+        rows = [row for key, row in self.assessments if key == pair]
+        history = tuple(math.fsum(column) for column in zip(*rows)) if rows else (0., 0., 0.)
+        peers = tuple(net.transfer_totals[pair, i] - self.contribution.get((pair, i), 0)
+                      for i in range(len(history)-1))
+        fallback = not rows and best not in self.gain and best != "last"
+        self.sealed = pair, history, peers, fallback
+        decision, _, pairs = compare_scales(0., history, peers, fallback=fallback)
+        (local, shared), (trust, _) = pairs
+        self.review_changes += int(decision != (shared if trust else local))
+        return decision
 
     def observe(self, net, name, value, *, candidates=None):
         if not math.isfinite(value):
@@ -257,7 +306,7 @@ class Signal:
             if self.peer is not None:
                 a, b = error[self.local], error[self.peer]
                 if a+b:
-                    self.trials.append((self.local,self.peer,(a-b)/(a+b)))
+                    self._score_transfer(net, (a-b)/(a+b))
                     self.comparisons += 1
                     net.links[name + "_judged"] += 1
             for r in sorted(self.gain.keys() | row.keys()):
@@ -287,6 +336,7 @@ class Signal:
         self.pending = {r:p for r,p in options.items() if math.isfinite(p)}
         self.local = max(self.pending, key=lambda r: self.gain.get(r, 0.))
         self.peer = None
+        self.sealed = None
         # The donor may prefer persistence itself. Its reference score is
         # zero, so it can win against a negative measured improvement.
         external = {"last": 0.}
@@ -304,13 +354,12 @@ class Signal:
             # forecast for a paired comparison without enacting it blindly.
             self.peer = best
             net.links[name + "_offered"] += 1
-            paired = [d for a,b,d in self.trials if a == self.local and b == best]
-            justified = math.fsum(paired)>0 if paired else best not in self.gain and best != "last"
-            if justified:
+            if self._choose_transfer(net, best):
                 pick = best
                 net.links[name + "_used"] += 1
                 net.last = dict(target=name, rule=best, local=self.local,
-                                contributors=donors.get(best,donors.get(self.local)), trials=len(paired))
+                                contributors=donors.get(best,donors.get(self.local)),
+                                trials=sum(a==self.local and b==best for a,b,_ in self.trials))
             else:
                 net.links[name + "_vetoed"] += 1
         if pick != self.choice:
@@ -323,4 +372,5 @@ class Signal:
     def stats(self):
         return dict(samples=self.samples, local=self.local, chosen=self.choice,
                     peer=self.peer, paired=self.comparisons, revisions=self.revisions,
+                    review_changed_choices=self.review_changes,
                     error=self.error, contact=self.contact, forecast=self.pending.get(self.choice))

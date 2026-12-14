@@ -2,7 +2,7 @@
 
 [Русский](INSTALLATION_RU.md) · [Desktop](../desktop/README.md) · [Engine reference](ENGINE_REFERENCE.md) · [Model support](../MODEL_SUPPORT.md)
 
-Version 2.4.0 includes the engine source and managed Python bootstrap. The first
+Since 2.4.0 the installer includes the engine source and managed Python bootstrap. The first
 launch downloads Python and runtime dependencies; it is not an offline installer.
 See the [validation record](../benchmarks/RELEASE_2_4_0.md) for tested installation paths and limitations.
 

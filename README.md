@@ -44,14 +44,18 @@ The native desktop includes scoped tool approvals and a request journal. Externa
 
 </details>
 
+### Two ways to generate
+
+**Original** is the default. **Develop** lets previous decoder movements influence the next block while keeping trained weights fixed. It can change answers. Try `--relation-mode develop` with `chat` or `serve`. [How it works and how to compare results](guides/ENGINE_REFERENCE.md#original-and-develop). This experiment has no established quality or speed advantage.
+
 ## Download Desktop
 
-| Platform | Installers for v2.4.0 |
+| Platform | Installers for v2.5.0 |
 |:--|:--|
-| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia-2.4.0-1.x86_64.rpm) |
+| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia-2.5.0-1.x86_64.rpm) |
 
-**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.4.0)
+**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.5.0)
 
 <details>
 <summary><strong>See first launch</strong></summary>

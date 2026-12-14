@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0 — 2026-12-14
+
+- **Generation.** Original remains the default. Experimental Develop can change the residual stream before the next decoder block. It evaluates two directions, learns when to borrow lower-layer evidence and reviews that choice on later positions. Trained weights stay fixed. Only verified positions count towards the next turn.
+- **Context.** Prefix reuse and pause/resume check the generation mode. Compaction runs in isolation. Stream handling covers split reasoning markers and interrupted summaries. KV capacity accounts for placement units, restore space and RAM-backed temporary files.
+- **Execution.** Delivery feedback can run in active, shadow or off mode independently of Develop. Short contiguous BF16 windows have a fused CUDA path. Develop uses ordered passes where overlapping execution cannot preserve the evidence order.
+- **Validation.** Added CPU contract coverage for packet storage, cleanup, graph windows and context boundaries. The [ablation](benchmarks/develop_hierarchy.py) tests whether the review affects logits. Improvements in reasoning or speed on trained checkpoints remain unproven.
+- Upgrading from 2.4.6 also includes the desktop and engine changes recorded under the 2.4.7 draft below.
+
 ## 2.4.7 — 2026-12-12
 
 - **Q1 engine acceleration, MoE Disk L3 & `PoolExhausted` recovery:** unified packed weight packets (`packed_pkt`), single-DMA pinned layer slabs with persistent Q1 shells, auto-attached self-cleaning `Q1DiskL3Cache` for MoE experts (`0` in-session re-carves), and `SegmentedHybridMTPGraphRunner` for native MTP hybrids (lifting `Qwen3.5-9B` decode throughput into the `70–102 tok/s` band on RTX 3060 Ti). Transient `PoolExhausted` inside `_forward_step` no longer bricks the engine into permanent `_failed = True`; fixed RAM pool KV offloading reserves I/O headroom and adopts parked KV backing buffers zero-copy on unpark.

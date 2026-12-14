@@ -1,10 +1,22 @@
 # Engine reference
 
+## Original and Develop
+
+`chat` and `serve` default to `--relation-mode original`. Opt in with `--relation-mode develop` or pass `"quintessentia_relation_mode": "develop"` to `/v1/chat/completions`. Repeat the field on tool-result requests when overriding the server default. Tools are supported. Compaction always uses Original. Switching modes invalidates incompatible KV state. A paused turn must resume in its starting mode.
+
+Develop is experimental. It requires a single sequence with at least three distinct, consecutive decoder blocks on one device. Each block after the first two tests two forecasts made from preceding residual movements. It selects a direction using earlier verified positions and evidence available from lower blocks. Over time it compares local selection against borrowing that evidence, then compares local and shared assessments of the borrowing rule. Only a forecast that beats predicting zero change can contribute a transverse residual to the next block. This happens before logits. The trained weights and sampler are unchanged. Generated answers can differ.
+
+See `quintessentia_metrics.relations.history` for accepted and restored positions and the counters `reverse_choices`, `cross_layer_choices` and `review_changed_choices`. These count decisions across blocks. None is a measure of accuracy. Prefix evidence takes three signed bytes per eligible block per position in addition to KV. Rejected speculative positions are discarded. Short contiguous BF16 passes can use the fused CUDA kernel. Other inputs use tensor operations. Ordered execution may reduce throughput.
+
+Run `python -m benchmarks.develop_hierarchy` on CPU to isolate the review step on an untrained decoder. Keep the checkpoint, token sequence, quantization and sampling settings fixed when evaluating real responses separately.
+
+## Execution feedback
+
 For the source build, `--execution-feedback active` (default) adapts prefill and speculative data delivery to observed demand. Use `shadow` for forecasts without applying them or `off` for timing alone. `--rssf off` also disables this control. See the [measurement and A/B guide in Russian](EXECUTION_FEEDBACK_RU.md).
 
 [Project overview](../README.md) · [Русская главная](../README_RU.md) · [Desktop](../desktop/README.md) · [Model support](../MODEL_SUPPORT.md)
 
-CLI, input formats and memory controls, reorganized on **30 November 2026** from the previous README and checked against the current command surface. Source commands below run from a cloned repository. For the new Desktop assistant, see [installation](INSTALLATION.md) / [установка](INSTALLATION_RU.md). Version 2.4.0 bundles the engine source and a managed Python bootstrap; see the dated [validation record](../benchmarks/RELEASE_2_4_0.md) for the installation paths actually tested.
+CLI, input formats and memory controls, reorganized on **30 November 2026** from the previous README and checked against the current command surface. Source commands below run from a cloned repository. For the new Desktop assistant, see [installation](INSTALLATION.md) / [установка](INSTALLATION_RU.md). Since 2.4.0 the installer bundles the engine source and a managed Python bootstrap. See the dated [validation record](../benchmarks/RELEASE_2_4_0.md) for the installation paths actually tested.
 
 The default CUDA path uses V4 Q1 cubes and a shared memory budget. Legacy rotating-slot modes are separate paths. Mathematical operator names below describe runtime controls; they do not certify that every later formula is implemented inside CUDA kernels.
 

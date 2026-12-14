@@ -44,14 +44,18 @@ Quintessentia объединяет **локальный движок** для п
 
 </details>
 
+### Два режима генерации
+
+**Original** включён по умолчанию. Экспериментальный **Develop** позволяет движениям предыдущих блоков влиять на следующий блок декодера. Обученные веса сохраняются, ответы могут измениться. Включается через `--relation-mode develop` в `chat` и `serve`. Выигрыш в качестве или скорости пока не установлен. [Как устроены режимы и как их сравнить](guides/EXECUTION_FEEDBACK_RU.md).
+
 ## Скачать Desktop
 
-| Платформа | Установщики v2.4.0 |
+| Платформа | Установщики v2.5.0 |
 |:--|:--|
-| **Windows x64** | [Установщик .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia_2.4.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.4.0/Quintessentia-2.4.0-1.x86_64.rpm) |
+| **Windows x64** | [Установщик .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia-2.5.0-1.x86_64.rpm) |
 
-**Первый запуск устанавливает движок.** Выберите Windows, WSL или Linux, CPU/CUDA и папку моделей. Desktop загрузит отдельный Python, установит движок этого релиза, проверит вычисления и предложит небольшую проверочную модель 135M. Для зависимостей нужен интернет; системный Python настраивать не требуется. Готовые локальные и удалённые движки тоже можно подключать. [Установка и первый запуск →](guides/INSTALLATION_RU.md) [Состав релиза и контрольные суммы →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.4.0)
+**Первый запуск устанавливает движок.** Выберите Windows, WSL или Linux, CPU/CUDA и папку моделей. Desktop загрузит отдельный Python, установит движок этого релиза, проверит вычисления и предложит небольшую проверочную модель 135M. Для зависимостей нужен интернет; системный Python настраивать не требуется. Готовые локальные и удалённые движки тоже можно подключать. [Установка и первый запуск →](guides/INSTALLATION_RU.md) [Состав релиза и контрольные суммы →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.5.0)
 
 <details>
 <summary><strong>Посмотреть первый запуск</strong></summary>

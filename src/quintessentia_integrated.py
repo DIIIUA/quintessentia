@@ -1443,11 +1443,13 @@ class QuintessentiaModel:
             if tracker is not None:
                 tracker.begin_prefill_chunk(is_last_chunk=is_last_chunk, auxiliary=is_aux)
             try:
-                outputs = self.model(
-                    inputs_embeds=inputs_embeds,
-                    input_ids=None,
-                    **extra,
-                )
+                if (prefill is True and not initial_cache_missing and not is_aux
+                        and inputs_embeds.is_cuda and 0 < step_tokens.shape[-1] < 8):
+                    from src.binary_halving_q1 import q1_prefill_scope
+                    with q1_prefill_scope(step_tokens.shape[-1]):
+                        outputs = self.model(inputs_embeds=inputs_embeds, input_ids=None, **extra)
+                else:
+                    outputs = self.model(inputs_embeds=inputs_embeds, input_ids=None, **extra)
             finally:
                 if tracker is not None:
                     tracker.end_prefill_chunk()

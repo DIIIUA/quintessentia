@@ -1,54 +1,15 @@
-"""Legacy V3 agent kernels, differential affine kernels and a center shadow.
+"""V3 center-relative agent contacts, differential kernels and a center shadow.
 
-The retained V3 4x4 adapter below DOES average roles and clamp signed ties.
-It remains an explicit historical baseline, not the new center-relative engine.
-The separate ``centered_mirror_shadow_f32`` never writes to model/agent state.
-The historical design description follows; it is not behavioral verification.
+The six storage slots are past outcome, past behavior, present strategy,
+candidate behavior, candidate outcome and logic. The CUDA warp reads each
+of the four roles relative to the existing center and preserves signed
+cosines. The CPU inspection view additionally exposes directed pairwise
+contacts. A single frame supplies no prior expectation for the diagonal.
+Temporal comparisons require matching observations (see scale_network).
 
-Version 3 of Quintessentia's decentralized agent-connection engine built STRICTLY and
-EXCLUSIVELY from the irreducible Mirror Equality law and its full application topology
-(`F00`–`F14`, `L00`–`L02`, `C03`, `L04`, `D15`, `KA-F01`–`KA-F07`, `KA-B08`–`KA-B09`):
-
-    Outcome_(t-1) + ObservedBehavior_(t-1)
-    = Strategy_t
-    = ObservedBehavior_(t+1) + Outcome_(t+1)
-
-ZERO UNI constants (no Phi/Sigma/Omega/Psi/Lambda/Delta), ZERO Louvain/modularity,
-ZERO 2D grids, ZERO sphere radii. Role averages in this legacy adapter are a known limitation.
-
-Every active agent-minimum `a = (layer, eid)` stands at the center in `Strategy_t(a)` and
-preserves ALL 6 irreducible typed 32D state roles in VRAM (`[L, E, 6, 32]`, 1 CUDA warp = 32 lanes):
-  - Slot 0 (`left_outer`)  : `Outcome_(t-1)`          — immutable materialized past consequence
-  - Slot 1 (`left_inner`)  : `ObservedBehavior_(t-1)` — immutable materialized past observation
-  - Slot 2 (`center`)      : `Strategy_t`             — unified center closed via `LocalMirrorClosure_t`
-  - Slot 3 (`right_inner`) : `ObservedBehavior_(t+1)` — candidate next observation (current input/peer)
-  - Slot 4 (`right_outer`) : `Outcome_(t+1)`          — candidate next consequence (`FuturePressure`)
-  - Slot 5 (`logic`)       : `Logic_t`                — directed transformation law `Obs -> Outcome`
-
-Inside EVERY specialized NVRTC CUDA kernel:
-  1. `eval_4x4_mirror_cube` computes all **16 directed non-commutative contacts `M[4][4]`** (`8+8`):
-       - Left block `(0, 1)`, Right block `(2, 3)`,
-       - Forward `0,1 -> 2,3` (same-role `0->3`, `1->2` + diagonals `0->2`, `1->3`),
-       - Reverse `2,3 -> 0,1` (`FuturePressure`, `F14`: future candidates reweight past relevance
-         for `Strategy_t` WITHOUT overwriting past `P0, P1`!),
-       - Non-commutative `RelationResidual` (`KA-B09`: `||P[j] - M[i][j] * P[i]||_2`),
-       - Bidirectional center reconstruction `S_left` vs `S_right` (`KA-F01 EqualityOfEquality`:
-         `UNKNOWN=0`, `EQUAL=1`, `TENSION=2`, `SPLIT=3`),
-       - `LocalMirrorClosure_t` (`F11`) without collapsing distinct roles.
-  2. Every connection between two agents `a` and `b` runs the SAME irreducible 4x4 formula
-     non-commutatively (`a -> b` AND `b -> a`) plus `D15` Logic <-> Strategy co-generation:
-       - `Logic_a (+) Logic_b       -> CandidateStrategy`
-       - `Strategy_a (+) Strategy_b -> CandidateLogic` (directed `S_b - S_a`, non-commutative!)
-       - `Logic (+) Strategy        -> RefinedLogic`
-       - `Strategy (+) Logic        -> RefinedStrategy`
-  3. Law of New Observation (`L04`, `C03`) on decode continuation (`pure_mirror_continuation_gate_f32`):
-       - `UNKNOWN` / `SPLIT` with no mirror tie -> `no_mirror_link` (skip, 0 B disk),
-       - `EQUAL` with `RelationResidual` already covered -> `mirror_maintained` (rest, 0 B disk;
-         empty repetition adds zero depth!),
-       - `TENSION` with genuine `RelationResidual` (`DistinctionDelta > 0`), OR active minimum in
-         `SPLIT` (topic shift!) while candidate connects to new right wing `u_in` -> `mirror_expand`!
-  4. ZERO GPU->CPU syncs during decode `observe_mirror_step` (layer peak & roles live on GPU;
-     host readback is lazy and batched only when `target_depth` / `stats` / `export` requests it).
+The 4x4 names of legacy public counters and CPU entry points are retained
+for compatibility. They do not imply sixteen measured contacts per launch.
+The separate centered_mirror_shadow_f32 only returns observations.
 """
 from __future__ import annotations
 
@@ -93,167 +54,53 @@ struct MirrorCubeResult {
     float s_left;         /* Lane coordinate of left-wing reconstruction S_left */
     float s_right;        /* Lane coordinate of right-wing reconstruction S_right */
     float s_closed;       /* Lane coordinate of LocalMirrorClosure_t */
-    float tie;            /* Bidirectional center convergence in [0, 1] (0 => SPLIT/UNKNOWN) */
+    float tie;            /* Best signed through-center row in [-1,1] */
     float rel_residual;   /* Forward RelationResidual ratio (DistinctionDelta proxy) in [0, 1] */
     float future_press;   /* Reverse 2,3 -> 0,1 FuturePressure strength */
     float tau_core;       /* Bracketless central stem alignment: ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1) */
-    float d_core;         /* Bracketless central stem defect in [0, 1] */
+    float d_core;         /* Signed-direction defect in [0, 2] */
     float alpha_12;       /* Non-commutative forward stem projection M[1][2] (for reversible scar) */
     float alpha_21;       /* Non-commutative reverse stem projection M[2][1] (for reversible scar) */
     int eq_status;        /* 0=UNKNOWN, 1=EQUAL (MAINTAINED), 2=TENSION, 3=SPLIT */
 };
 
-/* Core Irreducible Operator: Bracketless Central Stem + Full 4x4 (16 directed contacts, 8+8) Mirror Cube!
- *
- *   Outcome_(t-1) + ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1) + Outcome_(t+1)
- *
- *   P0 = left_outer   = Outcome_(t-1)
- *   P1 = left_inner   = ObservedBehavior_(t-1)
- *   S  = center       = Strategy_t
- *   P2 = right_inner  = ObservedBehavior_(t+1)
- *   P3 = right_outer  = Outcome_(t+1)
- *
- * Read FROM THE CENTER WITHOUT PARENTHESES:
- *   1. Inner bracketless central stem (`C0`): `ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1)`
- *      (`tau_core`, `d_core`). Unifies distinct outer events (e.g. stone thrown vs stone shattered) when
- *      their central observed trajectory matches, and blocks false EQUAL when P1 and P2 contradict!
- *   2. Outer 4x4 non-commutative contact shell (`M[4][4]`, `R2[4][4]`): all 16 directed projections
- *      `M[i][j] = <P_i, P_j> / (||P_i||^2 + eps)` and residuals `||P_j - M[i][j] * P_i||_2`, with
- *      Reverse `FuturePressure` (2,3 -> 0,1 reweighting past relevance WITHOUT overwriting past P0, P1).
- */
-__device__ __forceinline__ MirrorCubeResult eval_legacy_4x4_mirror_cube(
-    float p0, float p1, float s_cur, float p2, float p3
+/* A single frame has no previous forecast for a temporal diagonal. */
+__device__ __forceinline__ float row_cos(float u, float v, float nu, float nv) {
+    float d = warp_sum_32(u*v);
+    return nu > 0.f && nv > 0.f ? fminf(1.f, fmaxf(-1.f, d/(nu*nv))) : 0.f;
+}
+
+__device__ __forceinline__ MirrorCubeResult eval_center_contact(
+    float p0, float p1, float s, float p2, float p3
 ) {
-    float P[4];
-    P[0] = p0;
-    P[1] = p1;
-    P[2] = p2;
-    P[3] = p3;
-
-    float n2[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        n2[i] = warp_sum_32(P[i] * P[i]);
-    }
-
-    float M[4][4];
-    float R2[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (i == j) {
-                M[i][j] = (n2[i] > 1e-10f) ? 1.0f : 0.0f;
-                R2[i][j] = 0.0f;
-            } else if (n2[i] > 1e-10f && n2[j] > 1e-10f) {
-                float dij = warp_sum_32(P[i] * P[j]);
-                float mij = dij / (n2[i] + 1e-8f);
-                M[i][j] = mij;
-                float res_sq = n2[j] - mij * dij;
-                R2[i][j] = (res_sq > 0.0f) ? res_sq : 0.0f;
-            } else {
-                M[i][j] = 0.0f;
-                R2[i][j] = n2[j];
-            }
-        }
-    }
-
-    /* Inner Bracketless Central Stem (`C0`): ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1) */
-    bool has_stem = (n2[1] > 1e-10f && n2[2] > 1e-10f);
-    float s_stem = 0.5f * (p1 + p2);
-    float tau_core = 0.0f;
-    float d_core = 1.0f;
-    float ns_cur = sqrtf(warp_sum_32(s_cur * s_cur));
-    if (has_stem) {
-        float st_sum = p1 + p2;
-        float st_dif = p1 - p2;
-        float n_st_sum = sqrtf(warp_sum_32(st_sum * st_sum));
-        float n_st_dif = sqrtf(warp_sum_32(st_dif * st_dif));
-        tau_core = (n_st_sum > n_st_dif) ? ((n_st_sum - n_st_dif) / (n_st_sum + n_st_dif + 1e-8f)) : 0.0f;
-        if (ns_cur > 1e-6f) {
-            float d1 = sqrtf(warp_sum_32((p1 - s_cur) * (p1 - s_cur)));
-            float d2 = sqrtf(warp_sum_32((p2 - s_cur) * (p2 - s_cur)));
-            d_core = fminf(1.0f, (d1 + d2) / (sqrtf(n2[1]) + sqrtf(n2[2]) + 2.0f * ns_cur + 1e-8f));
-        } else {
-            d_core = fminf(1.0f, n_st_dif / (sqrtf(n2[1]) + sqrtf(n2[2]) + 1e-8f));
-        }
-    }
-
-    /* Reverse 8-half (F14 FuturePressure: right surfaces 2,3 reweight past 0,1 WITHOUT overwriting!) */
-    float fp0 = fmaxf(0.0f, M[3][0]) + fmaxf(0.0f, M[2][0]); /* same-role 3->0 + cross 2->0 */
-    float fp1 = fmaxf(0.0f, M[2][1]) + fmaxf(0.0f, M[3][1]); /* same-role 2->1 + cross 3->1 */
-    float w0 = (n2[0] > 1e-10f) ? (1.0f + fabsf(M[1][0]) + fp0) : 0.0f;
-    float w1 = (n2[1] > 1e-10f) ? (1.0f + fabsf(M[0][1]) + fp1) : 0.0f;
-    float wL = w0 + w1;
-
-    /* Forward 8-half (past 0,1 support right surfaces 2,3 via same-role 0->3, 1->2 + cross contacts 0->2, 1->3) */
-    float fw2 = fmaxf(0.0f, M[1][2]) + fmaxf(0.0f, M[0][2]);
-    float fw3 = fmaxf(0.0f, M[0][3]) + fmaxf(0.0f, M[1][3]);
-    float w2 = (n2[2] > 1e-10f) ? (1.0f + fabsf(M[3][2]) + fw2) : 0.0f;
-    float w3 = (n2[3] > 1e-10f) ? (1.0f + fabsf(M[2][3]) + fw3) : 0.0f;
-    float wR = w2 + w3;
-
-    float s_left = (wL > 1e-8f) ? ((w0 * p0 + w1 * p1) / wL) : 0.0f;
-    float s_right = (wR > 1e-8f) ? ((w2 * p2 + w3 * p3) / wR) : 0.0f;
-
-    float nL = sqrtf(warp_sum_32(s_left * s_left));
-    float nR = sqrtf(warp_sum_32(s_right * s_right));
-
     MirrorCubeResult out;
-    out.s_left = s_left;
-    out.s_right = s_right;
-    out.future_press = 0.5f * (fp0 + fp1);
-    out.tau_core = tau_core;
-    out.d_core = d_core;
-    out.alpha_12 = M[1][2];
-    out.alpha_21 = M[2][1];
-
-    if (nL < 1e-6f || nR < 1e-6f) {
-        out.s_closed = (nR >= 1e-6f) ? s_right : ((nL >= 1e-6f) ? s_left : s_cur);
-        out.tie = 0.0f;
-        out.rel_residual = (nR >= 1e-6f) ? 1.0f : 0.0f;
-        out.eq_status = 0; /* UNKNOWN */
-        return out;
+    float p[4] = {p0,p1,p2,p3}, n[4], c[4], norm = sqrtf(warp_sum_32(s*s));
+    bool known = norm > 0.f, equal = known;
+    float defect = 0.f;
+    #pragma unroll
+    for (int i=0; i<4; ++i) {
+        n[i] = sqrtf(warp_sum_32(p[i]*p[i]));
+        known = known && n[i] > 0.f;
+        c[i] = row_cos(p[i],s,n[i],norm);
+        float src = i < 2 ? p[i] : s, dst = i < 2 ? s : p[i];
+        float ns = i < 2 ? n[i] : norm, nd = i < 2 ? norm : n[i];
+        float a = ns > 0.f ? c[i]*nd/ns : 0.f;
+        float r = dst - a*src, delta = sqrtf(warp_sum_32(r*r));
+        defect = fmaxf(defect, nd > 0.f ? delta/nd : 0.f);
+        equal = equal && c[i] > 0.f && delta <= 32.f*1.1920929e-7f*nd;
     }
-
-    /* Forward RelationResidual across all 4 Left -> Right contacts (0->2, 0->3, 1->2, 1->3) */
-    float fwd_res_num = sqrtf(R2[0][3]) + sqrtf(R2[1][2]) + sqrtf(R2[0][2]) + sqrtf(R2[1][3]);
-    float right_scale = 2.0f * (sqrtf(n2[2]) + sqrtf(n2[3])) + 1e-8f;
-    float rel_res = fminf(1.0f, fwd_res_num / right_scale);
-
-    /* KA-F01 EqualityOfEquality + Bracketless Central Stem check */
-    float sum_lr = s_left + s_right;
-    float dif_lr = s_left - s_right;
-    float n_sum = sqrtf(warp_sum_32(sum_lr * sum_lr));
-    float n_dif = sqrtf(warp_sum_32(dif_lr * dif_lr));
-
-    float outer_tie = (n_sum > n_dif) ? ((n_sum - n_dif) / (n_sum + n_dif + 1e-8f)) : 0.0f;
-    out.rel_residual = rel_res;
-
-    if (n_dif >= n_sum && tau_core <= 1e-6f) {
-        /* SPLIT (3): Both outer wings AND bracketless central stem diverged -> true topic/phase split! */
-        out.tie = 0.0f;
-        out.eq_status = 3;
-        out.s_closed = 0.5f * (s_cur + s_right);
-    } else if (n_dif >= n_sum && tau_core > 1e-6f) {
-        /* Stone Law (TENSION): Outer outcomes differ/flip while central ObservedBehavior stem holds! */
-        out.tie = 0.5f * tau_core;
-        out.eq_status = 2;
-        out.s_closed = 0.5f * (s_stem + s_right);
-    } else if (n_sum >= 3.0f * n_dif && rel_res < 0.5f && (!has_stem || tau_core >= 0.5f)) {
-        /* EQUAL (1): Both outer contour AND bracketless central stem converged with low RelationResidual */
-        out.tie = outer_tie;
-        out.eq_status = 1;
-        float s_outer_mid = 0.5f * (s_left + s_right);
-        out.s_closed = has_stem ? (0.5f * (s_outer_mid + s_stem)) : s_outer_mid;
-    } else {
-        /* TENSION (2): Shared center (Tie > 0) with living distinction or stem tension */
-        out.tie = fmaxf(outer_tie, 0.5f * tau_core);
-        out.eq_status = 2;
-        float s_outer_mid = 0.5f * (s_left + s_right);
-        float s_mid = (has_stem && tau_core > outer_tie) ? (0.5f * (s_outer_mid + s_stem)) : s_outer_mid;
-        out.s_closed = (ns_cur > 1e-5f) ? (0.5f * (s_cur + s_mid)) : s_mid;
-    }
+    float dot = warp_sum_32(p1*p2);
+    out.alpha_12 = n[1] > 0.f ? dot/(n[1]*n[1]) : 0.f;
+    out.alpha_21 = n[2] > 0.f ? dot/(n[2]*n[2]) : 0.f;
+    out.s_left = n[1] > 0.f ? p1*(c[1]*norm/n[1]) : 0.f;
+    out.s_right = n[2] > 0.f ? p2*(c[2]*norm/n[2]) : 0.f;
+    out.s_closed = s;
+    out.tau_core = row_cos(p1,p2,n[1],n[2]);
+    out.future_press = row_cos(p3,p0,n[3],n[0]);
+    out.d_core = 1.f - out.tau_core;
+    out.tie = fmaxf(fminf(c[0],c[3]), fminf(c[1],c[2]));
+    out.rel_residual = defect;
+    out.eq_status = !known ? 0 : (equal ? 1 : 2);
     return out;
 }
 
@@ -367,12 +214,12 @@ extern "C" __global__ void pure_mirror_cube_bind_f32(
 
             if (prev_act == 0) {
                 /* First birth of agent-minimum: keep P0/P1 distinct from P2/P3 */
-                s_cur = 0.5f * (p2 + p3);
+                s_cur = ui;
                 if (is_commit != 0) {
                     lg = p3 - p2; /* Observed transition Obs -> Outcome */
                 }
             } else {
-                MirrorCubeResult mc = eval_legacy_4x4_mirror_cube(p0, p1, s_cur, p2, p3);
+                MirrorCubeResult mc = eval_center_contact(p0, p1, ui, p2, p3);
                 s_cur = mc.s_closed;
                 if (is_commit != 0 && u_post != nullptr) {
                     float obs_logic = up - ui;
@@ -410,12 +257,12 @@ extern "C" __global__ void pure_mirror_cube_bind_f32(
                 int peid = sm_eid[q];
                 if (peid < 0 || peid == eid) continue;
 
-                MirrorCubeResult pq = eval_legacy_4x4_mirror_cube(
+                MirrorCubeResult pq = eval_center_contact(
                     p0_self, p1_self, s_cur, sm_P1[q][lane], sm_P0[q][lane]
                 );
                 float tie_eff = pq.tie;
                 if (pq.eq_status == 3) {
-                    MirrorCubeResult pq_rw = eval_legacy_4x4_mirror_cube(
+                    MirrorCubeResult pq_rw = eval_center_contact(
                         p3, p2, s_cur, sm_P1[q][lane], sm_P0[q][lane]
                     );
                     tie_eff = fmaxf(tie_eff, 0.5f * pq_rw.tie);
@@ -541,12 +388,11 @@ extern "C" __global__ void pure_mirror_cube_bind_f32(
             float meta_tc = 0.0f, meta_rr = 1.0f, meta_fp = 0.0f, meta_st = 0.0f;
 
             if (y_prev_st == 0) {
-                float s_init = 0.5f * (yp2 + yp3);
-                ys_new = (y_ws > 1e-8f) ? (0.5f * (s_init + y_cs)) : s_init;
+                ys_new = ui;
                 ylg_new = (is_commit != 0 && u_post != nullptr) ? (up - ui) : y_cl;
             } else {
-                MirrorCubeResult ym = eval_legacy_4x4_mirror_cube(yp0, yp1, ys_cur, yp2, yp3);
-                ys_new = (y_ws > 1e-8f) ? (0.5f * (ym.s_closed + y_cs)) : ym.s_closed;
+                MirrorCubeResult ym = eval_center_contact(yp0, yp1, ui, yp2, yp3);
+                ys_new = ym.s_closed;
                 if (is_commit != 0 && u_post != nullptr) {
                     ylg_new = 0.5f * (ylg + (up - ui));
                 }
@@ -667,13 +513,13 @@ extern "C" __global__ void pure_mirror_eval_bridges_f32(
         int pe = partner_eids[pbase + s];
         if (pe >= 0 && pe < E && pe != eid) {
             long long bp = (long long)pe * 192;
-            MirrorCubeResult ep_mc = eval_legacy_4x4_mirror_cube(
+            MirrorCubeResult ep_mc = eval_center_contact(
                 p0_e, p1_e, s_e,
                 roles_buf[bp + 1 * 32 + lane],
                 roles_buf[bp + 0 * 32 + lane]
             );
             /* Also allow bridge whose center S_e links to peer even if P0/P1 sits on the other side */
-            MirrorCubeResult ep_sc = eval_legacy_4x4_mirror_cube(
+            MirrorCubeResult ep_sc = eval_center_contact(
                 s_e, s_e, s_e,
                 roles_buf[bp + 1 * 32 + lane],
                 roles_buf[bp + 0 * 32 + lane]
@@ -700,8 +546,8 @@ extern "C" __global__ void pure_mirror_eval_bridges_f32(
             float b0 = roles_buf[bb + 0 * 32 + lane];
             float b1 = roles_buf[bb + 1 * 32 + lane];
             float bs = roles_buf[bb + 2 * 32 + lane];
-            MirrorCubeResult ab = eval_legacy_4x4_mirror_cube(a0, a1, as, b1, b0);
-            MirrorCubeResult ba_r = eval_legacy_4x4_mirror_cube(b0, b1, bs, a1, a0);
+            MirrorCubeResult ab = eval_center_contact(a0, a1, as, b1, b0);
+            MirrorCubeResult ba_r = eval_center_contact(b0, b1, bs, a1, a0);
             tot_pairs += 1;
             if (ab.tie <= 1e-7f && ba_r.tie <= 1e-7f) {
                 disjoint_pairs += 1;
@@ -881,7 +727,7 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
             float p1 = roles_cur[bm + 1 * 32 + lane];
             float sc = roles_cur[bm + 2 * 32 + lane];
             float lg = roles_cur[bm + 5 * 32 + lane];
-            MirrorCubeResult mc = eval_legacy_4x4_mirror_cube(p0, p1, sc, u_val, u_val + lg);
+            MirrorCubeResult mc = eval_center_contact(p0, p1, sc, u_val, u_val + lg);
             m_p0[n_live] = p0;
             m_p1[n_live] = p1;
             m_s[n_live] = mc.s_closed;
@@ -896,7 +742,7 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
     float min_tie_sum = 0.0f;
     for (int i = 0; i < n_live; ++i) {
         for (int j = i + 1; j < n_live; ++j) {
-            MirrorCubeResult ij = eval_legacy_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], m_p1[j], m_p0[j]);
+            MirrorCubeResult ij = eval_center_contact(m_p0[i], m_p1[i], m_s[i], m_p1[j], m_p0[j]);
             if (ij.tie > 1e-7f) {
                 min_cnt += 1;
                 min_tie_sum += ij.tie;
@@ -920,8 +766,8 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
         float cl = roles_cur[bc + 5 * 32 + lane];
 
         /* Candidate's own 4x4 cube with the current right wing u_val (both past & center Strategy_t!) */
-        MirrorCubeResult c_u = eval_legacy_4x4_mirror_cube(c0, c1, cs, u_val, u_val + cl);
-        MirrorCubeResult c_us = eval_legacy_4x4_mirror_cube(cs, cs, cs, u_val, u_val + cl);
+        MirrorCubeResult c_u = eval_center_contact(c0, c1, cs, u_val, u_val + cl);
+        MirrorCubeResult c_us = eval_center_contact(cs, cs, cs, u_val, u_val + cl);
         float c_u_tie = fmaxf(c_u.tie, c_us.tie);
         float c_u_res = (c_us.tie > c_u.tie) ? c_us.rel_residual : c_u.rel_residual;
         int c_u_status = (c_us.tie > c_u.tie) ? c_us.eq_status : c_u.eq_status;
@@ -929,15 +775,15 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
         /* Only candidates with a living 4x4 Mirror contact to the current token `u_val` can spawn! */
         if (c_u_tie > 1e-7f) {
             for (int i = 0; i < n_live; ++i) {
-                MirrorCubeResult mc_fwd = eval_legacy_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], c1, c0);
-                MirrorCubeResult mc_rev = eval_legacy_4x4_mirror_cube(c0, c1, cs, m_p1[i], m_p0[i]);
+                MirrorCubeResult mc_fwd = eval_center_contact(m_p0[i], m_p1[i], m_s[i], c1, c0);
+                MirrorCubeResult mc_rev = eval_center_contact(c0, c1, cs, m_p1[i], m_p0[i]);
                 float pair_tie = 0.5f * (mc_fwd.tie + mc_rev.tie);
                 float pair_res = fmaxf(mc_fwd.rel_residual, mc_rev.rel_residual);
                 int pair_status = (mc_fwd.eq_status == 2 || mc_rev.eq_status == 2) ? 2 : mc_fwd.eq_status;
 
                 /* Center Strategy_t + Logic_t bridge contact: a multi-topic bridge holds its
                  * living closure in Strategy_t (cs) even if its latest commit (c0, c1) was on the other branch! */
-                MirrorCubeResult mc_sc = eval_legacy_4x4_mirror_cube(m_p0[i], m_p1[i], m_s[i], cs, cs + cl);
+                MirrorCubeResult mc_sc = eval_center_contact(m_p0[i], m_p1[i], m_s[i], cs, cs + cl);
                 if (mc_sc.tie > pair_tie) {
                     pair_tie = mc_sc.tie;
                     pair_res = mc_sc.rel_residual;
@@ -974,7 +820,7 @@ extern "C" __global__ void pure_mirror_continuation_gate_f32(
                     int ep = prev_eids[p];
                     if (ep >= 0 && ep < E && act_prev[ep] > 0) {
                         long long bp = (long long)ep * 192;
-                        MirrorCubeResult p_u = eval_legacy_4x4_mirror_cube(
+                        MirrorCubeResult p_u = eval_center_contact(
                             roles_prev[bp + 0 * 32 + lane],
                             roles_prev[bp + 1 * 32 + lane],
                             roles_prev[bp + 2 * 32 + lane],
@@ -1088,8 +934,8 @@ extern "C" __global__ void pure_mirror_self_collapse_f32(
     float ui = u_in[lane];
     float up = u_post[lane];
 
-    MirrorCubeResult cu = eval_legacy_4x4_mirror_cube(p0, p1, sc, ui, up);
-    MirrorCubeResult cs = eval_legacy_4x4_mirror_cube(sc, sc, sc, ui, up);
+    MirrorCubeResult cu = eval_center_contact(p0, p1, sc, ui, up);
+    MirrorCubeResult cs = eval_center_contact(sc, sc, sc, ui, up);
     float u_tie = fmaxf(cu.tie, cs.tie);
     int u_stat = (cs.tie > cu.tie) ? cs.eq_status : cu.eq_status;
 
@@ -1104,7 +950,7 @@ extern "C" __global__ void pure_mirror_self_collapse_f32(
             int ae = active_eids[i];
             if (ae >= 0 && ae < E && ae != eid) {
                 long long ba = (long long)ae * 192;
-                MirrorCubeResult am = eval_legacy_4x4_mirror_cube(
+                MirrorCubeResult am = eval_center_contact(
                     p0, p1, sc,
                     roles_buf[ba + 1 * 32 + lane],
                     roles_buf[ba + 0 * 32 + lane]
@@ -2594,106 +2440,40 @@ def _get_pm_fn_ptrs(device: torch.device) -> Dict[bytes, int]:
 def _eval_4x4_mirror_cube_full_cpu(
     p0: torch.Tensor, p1: torch.Tensor, s_cur: torch.Tensor, p2: torch.Tensor, p3: torch.Tensor
 ) -> Dict[str, Any]:
-    """CPU reference of the historical averaged adapter, not the new center step."""
+    """Same signed readings as the warp. Missing seams are unknown."""
     P = (p0, p1, p2, p3)
-    n2 = [float((v * v).sum().item()) for v in P]
-    M = [[0.0] * 4 for _ in range(4)]
-    R2 = [[0.0] * 4 for _ in range(4)]
-    for i in range(4):
-        for j in range(4):
+    n = [v.norm().item() for v in P]
+    norm = s_cur.norm().item()
+    M = [[None]*4 for _ in P]
+    R2 = [[None]*4 for _ in P]
+    c, defects = [], []
+    for i, u in enumerate(P):
+        for j, v in enumerate(P):
             if i == j:
-                M[i][j] = 1.0 if n2[i] > 1e-10 else 0.0
-                R2[i][j] = 0.0
-            elif n2[i] > 1e-10 and n2[j] > 1e-10:
-                dij = float((P[i] * P[j]).sum().item())
-                mij = dij / (n2[i] + 1e-8)
-                M[i][j] = mij
-                R2[i][j] = max(0.0, n2[j] - mij * dij)
-            else:
-                M[i][j] = 0.0
-                R2[i][j] = n2[j]
-
-    # Inner Bracketless Central Stem (C0): ObservedBehavior_(t-1) = Strategy_t = ObservedBehavior_(t+1)
-    has_stem = (n2[1] > 1e-10 and n2[2] > 1e-10)
-    s_stem = 0.5 * (p1 + p2)
-    tau_core = 0.0
-    d_core = 1.0
-    ns_cur = float(s_cur.norm().item())
-    if has_stem:
-        n_st_sum = float((p1 + p2).norm().item())
-        n_st_dif = float((p1 - p2).norm().item())
-        tau_core = ((n_st_sum - n_st_dif) / (n_st_sum + n_st_dif + 1e-8)) if n_st_sum > n_st_dif else 0.0
-        if ns_cur > 1e-6:
-            d1 = float((p1 - s_cur).norm().item())
-            d2 = float((p2 - s_cur).norm().item())
-            d_core = min(1.0, (d1 + d2) / (math.sqrt(n2[1]) + math.sqrt(n2[2]) + 2.0 * ns_cur + 1e-8))
-        else:
-            d_core = min(1.0, n_st_dif / (math.sqrt(n2[1]) + math.sqrt(n2[2]) + 1e-8))
-
-    fp0 = max(0.0, M[3][0]) + max(0.0, M[2][0])
-    fp1 = max(0.0, M[2][1]) + max(0.0, M[3][1])
-    w0 = (1.0 + abs(M[1][0]) + fp0) if n2[0] > 1e-10 else 0.0
-    w1 = (1.0 + abs(M[0][1]) + fp1) if n2[1] > 1e-10 else 0.0
-    wL = w0 + w1
-
-    fw2 = max(0.0, M[1][2]) + max(0.0, M[0][2])
-    fw3 = max(0.0, M[0][3]) + max(0.0, M[1][3])
-    w2 = (1.0 + abs(M[3][2]) + fw2) if n2[2] > 1e-10 else 0.0
-    w3 = (1.0 + abs(M[2][3]) + fw3) if n2[3] > 1e-10 else 0.0
-    wR = w2 + w3
-
-    z = torch.zeros_like(s_cur)
-    s_left = ((w0 * p0 + w1 * p1) / wL) if wL > 1e-8 else z
-    s_right = ((w2 * p2 + w3 * p3) / wR) if wR > 1e-8 else z
-    nL = float(s_left.norm().item())
-    nR = float(s_right.norm().item())
-    fp = 0.5 * (fp0 + fp1)
-
-    if nL < 1e-6 or nR < 1e-6:
-        s_cl = s_right if nR >= 1e-6 else (s_left if nL >= 1e-6 else s_cur)
-        return {
-            "s_left": s_left, "s_right": s_right, "s_closed": s_cl,
-            "tie": 0.0, "rel_residual": (1.0 if nR >= 1e-6 else 0.0),
-            "future_press": fp, "tau_core": tau_core, "d_core": d_core,
-            "alpha_12": M[1][2], "alpha_21": M[2][1], "M": M, "R2": R2,
-            "eq_status": EQ_UNKNOWN,
-        }
-
-    fwd_res_num = math.sqrt(R2[0][3]) + math.sqrt(R2[1][2]) + math.sqrt(R2[0][2]) + math.sqrt(R2[1][3])
-    right_scale = 2.0 * (math.sqrt(n2[2]) + math.sqrt(n2[3])) + 1e-8
-    rel_res = min(1.0, fwd_res_num / right_scale)
-
-    n_sum = float((s_left + s_right).norm().item())
-    n_dif = float((s_left - s_right).norm().item())
-    outer_tie = ((n_sum - n_dif) / (n_sum + n_dif + 1e-8)) if n_sum > n_dif else 0.0
-
-    if n_dif >= n_sum and tau_core <= 1e-6:
-        tie, eq_st, s_cl = 0.0, EQ_SPLIT, 0.5 * (s_cur + s_right)
-    elif n_dif >= n_sum and tau_core > 1e-6:
-        tie, eq_st, s_cl = 0.5 * tau_core, EQ_TENSION, 0.5 * (s_stem + s_right)
-    elif n_sum >= 3.0 * n_dif and rel_res < 0.5 and ((not has_stem) or tau_core >= 0.5):
-        tie, eq_st = outer_tie, EQ_EQUAL
-        s_outer_mid = 0.5 * (s_left + s_right)
-        s_cl = (0.5 * (s_outer_mid + s_stem)) if has_stem else s_outer_mid
-    else:
-        tie, eq_st = max(outer_tie, 0.5 * tau_core), EQ_TENSION
-        s_outer_mid = 0.5 * (s_left + s_right)
-        s_mid = (0.5 * (s_outer_mid + s_stem)) if (has_stem and tau_core > outer_tie) else s_outer_mid
-        s_cl = (0.5 * (s_cur + s_mid)) if ns_cur > 1e-5 else s_mid
-
-    return {
-        "s_left": s_left, "s_right": s_right, "s_closed": s_cl,
-        "tie": tie, "rel_residual": rel_res, "future_press": fp,
-        "tau_core": tau_core, "d_core": d_core,
-        "alpha_12": M[1][2], "alpha_21": M[2][1], "M": M, "R2": R2,
-        "eq_status": eq_st,
-    }
+                continue
+            a = (u*v).sum().item()/(n[i]*n[i]) if n[i] else 0.
+            M[i][j] = a
+            R2[i][j] = (v - a*u).square().sum().item()
+        c.append(max(-1., min(1., (u*s_cur).sum().item()/(n[i]*norm))) if n[i]*norm else 0.)
+        src,dst,ns,nd = (u,s_cur,n[i],norm) if i < 2 else (s_cur,u,norm,n[i])
+        a = c[i]*nd/ns if ns else 0.
+        defects.append((dst - a*src).norm().item()/nd if nd else 0.)
+    known = all(n) and norm > 0
+    state = EQ_UNKNOWN if not known else (
+        EQ_EQUAL if min(c)>0 and max(defects)<=32*torch.finfo(torch.float32).eps else EQ_TENSION)
+    def cos(i,j):
+        return max(-1.,min(1.,M[i][j]*n[i]/n[j])) if n[j] else 0.
+    return dict(s_left=p1*(c[1]*norm/n[1] if n[1] else 0.),
+                s_right=p2*(c[2]*norm/n[2] if n[2] else 0.), s_closed=s_cur,
+                tie=max(min(c[0],c[3]),min(c[1],c[2])), rel_residual=max(defects),
+                future_press=cos(3,0), tau_core=cos(1,2), d_core=1.-cos(1,2),
+                alpha_12=M[1][2], alpha_21=M[2][1], M=M, R2=R2, eq_status=state)
 
 
 def _eval_4x4_mirror_cube_cpu(
     p0: torch.Tensor, p1: torch.Tensor, s_cur: torch.Tensor, p2: torch.Tensor, p3: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float, float, int]:
-    """Exact bit-faithful CPU PyTorch reference of `eval_4x4_mirror_cube` (7-tuple view)."""
+    """Seven-field CPU view of eval_center_contact, allowing reduction roundoff."""
     r = _eval_4x4_mirror_cube_full_cpu(p0, p1, s_cur, p2, p3)
     return (
         r["s_left"], r["s_right"], r["s_closed"],
@@ -3415,6 +3195,28 @@ class PureMirrorCudaFeedback:
         if self.use_cuda_kernels:
             get_pure_mirror_kernels(self.device)
 
+    @torch.no_grad()
+    def reset_turn(self) -> None:
+        """Keep static projections and allocations, clear all causal state."""
+        for buf in (
+            self.roles, self.active_steps, self.link_energy, self.last_seen,
+            self.partner_w, self.bridge_ratio, self.role_ids, self.layer_links_gpu,
+            self.layer_nodes, self.layer_node_meta, self.layer_node_steps,
+            self.layer_scar_alpha, self.layer_scar_res, self._layer_mean,
+        ):
+            buf.zero_()
+        self.partner_eids.fill_(-1)
+        self.layer_scar_eids.fill_(-1)
+        self.layer_peak_energy.fill_(1e-6)
+        self._layer_mean_init[:] = [False] * self.num_layers
+        self._layer_step[:] = [0] * self.num_layers
+        self._layer_link_events_host[:] = [0] * self.num_layers
+        self._dirty_layers.clear()
+        self.role_of.clear()
+        self._host_link_rel.clear()
+        self._host_bridge_ratio.clear()
+        self.last_step_ms = 0.0
+
     # Direct read-only views into the 6 irreducible role tensors (NEVER collapsed)
     @property
     def left_outer(self) -> torch.Tensor:
@@ -3574,11 +3376,11 @@ class PureMirrorCudaFeedback:
                 p2 = ui
                 p3 = up if (is_commit and u_post is not None) else (ui + lg)
                 if prev_act == 0:
-                    s_cur = 0.5 * (p2 + p3)
+                    s_cur = ui
                     if is_commit:
                         lg = p3 - p2
                 else:
-                    _, _, s_cl, _, _, _, _ = _eval_4x4_mirror_cube_cpu(p0, p1, s_cur, p2, p3)
+                    _, _, s_cl, _, _, _, _ = _eval_4x4_mirror_cube_cpu(p0, p1, ui, p2, p3)
                     s_cur = s_cl
                     if is_commit and u_post is not None:
                         lg = 0.5 * (lg + (up - ui))
@@ -3692,12 +3494,11 @@ class PureMirrorCudaFeedback:
             yp3 = up if (is_commit and u_post is not None) else (ui + ylg)
             meta_tc, meta_rr, meta_fp, meta_st = 0.0, 1.0, 0.0, 0.0
             if y_prev_st == 0:
-                s_init = 0.5 * (yp2 + yp3)
-                ys_new = (0.5 * (s_init + y_cs)) if y_ws > 1e-8 else s_init
+                ys_new = ui
                 ylg_new = (up - ui) if (is_commit and u_post is not None) else y_cl
             else:
-                ym = _eval_4x4_mirror_cube_full_cpu(yp0, yp1, ys_cur, yp2, yp3)
-                ys_new = (0.5 * (ym["s_closed"] + y_cs)) if y_ws > 1e-8 else ym["s_closed"]
+                ym = _eval_4x4_mirror_cube_full_cpu(yp0, yp1, ui, yp2, yp3)
+                ys_new = ym["s_closed"]
                 ylg_new = (0.5 * (ylg + (up - ui))) if (is_commit and u_post is not None) else ylg
                 meta_tc = ym["tau_core"]
                 meta_rr = ym["rel_residual"]

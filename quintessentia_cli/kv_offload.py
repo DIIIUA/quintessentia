@@ -18,6 +18,7 @@ Eliminates three major long-context bottlenecks on consumer GPUs (4-16 GB):
 from __future__ import annotations
 
 from .host_memory_pool import PoolExhausted, active_pool, pooled_empty
+from .kv_capacity import kv_layer_sizes, minimum_workspace
 from .kv_disk_l3 import (
     DiskKVLayerFile,
     TempDiskKVL3Store,
@@ -160,16 +161,27 @@ def plan_kv_cache(
     else:
         base_guard = max(int(total_b * 0.05), 192 * _MIB)
     os_guard = int(base_guard * 0.7) if vram_mode == "turbo" else base_guard
-    if avail_vram > (rec_bytes + os_guard) and prefill_ws >= (avail_vram - rec_bytes - os_guard):
-        scale_128 = min(1.0, 128.0 / max(128, prefill_chunk))
-        prefill_ws = min(prefill_ws, max(128 * _MIB, int(prefill_ws * scale_128)))
-    safe_kv_vram = max(0, avail_vram - rec_bytes - prefill_ws - os_guard)
-
     toks = max(1, int(total_tokens))
     per_layer_kv = max(1, kv_per_tok // n_full)
-    # PreallocatedGPUDynamicLayer uses exact 1.0x memory (no torch.cat 2x growth) + ~6% rounding headroom.
-    per_layer_need = int(toks * per_layer_kv * 1.06)
+    per_layer_need, staging_1 = kv_layer_sizes(toks, per_layer_kv)
     total_prealloc_need = per_layer_need * n_full
+    # Don't switch back to the full chunk if it crowds out the very slot
+    # needed to read this prefix. Protect all recurrent and driver reserves.
+    headroom = avail_vram - rec_bytes - os_guard
+    fill = (getattr(wrapper, "_calibrated_limits", None) or {}).get("context_simulation") or {}
+    # A host-limited startup simulation may need some GPU layers alongside
+    # a single slot. Keep that option open, subject to today's free memory.
+    min_resident = int(fill.get("gpu_layers", 0)) if toks <= fill.get("tokens", 0) else 0
+    workspace_room = headroom - min(total_prealloc_need, min_resident * per_layer_need + staging_1)
+    if workspace_room < prefill_ws:
+        minimum = minimum_workspace(prefill_ws, prefill_chunk)
+        cap = min(128, prefill_chunk)
+        while cap * 2 <= prefill_chunk and prefill_ws * (cap * 2) <= workspace_room * prefill_chunk:
+            cap *= 2
+        prefill_ws = max(minimum, prefill_ws * cap // prefill_chunk)
+        if hasattr(wrapper, "_kv_chunk_cap"):
+            wrapper._kv_chunk_cap = cap
+    safe_kv_vram = max(0, headroom - prefill_ws)
 
     # Case 1: All full-attention layers fit directly in GDDR6 with PreallocatedGPUDynamicLayer!
     from src.rssf_dynamic_operators import is_rssf_balance_enabled, observe_kv_placement_balance
@@ -183,6 +195,13 @@ def plan_kv_cache(
     )
 
     def _record_kv_bal(n_gpu_sel: int, n_off_sel: int, st_bytes: int, dis_pf: bool) -> Any:
+        # Snapshot the actual prefill plan before decode can promote any layers.
+        trace = getattr(wrapper, "_prefill_plan_trace", None)
+        if isinstance(trace, dict):
+            trace.update(prefill_planned_total_tokens=int(total_tokens),
+                         prefill_gpu_kv_layers=int(n_gpu_sel), prefill_offloaded_kv_layers=int(n_off_sel),
+                         prefill_chunk_cap=int(getattr(wrapper, "_kv_chunk_cap", prefill_chunk)),
+                         prefill_free_vram_mib=int(avail_vram // _MIB))
         if not rssf_kv:
             try:
                 wrapper._last_kv_placement_balance = None
@@ -234,14 +253,13 @@ def plan_kv_cache(
         return True, 1, True
 
     # For >=2 offloaded layers, prefer 2 staging slots (async double-buffer prefetch on prefetch_stream).
-    staging_2 = int(2 * per_layer_need * 1.06)
-    if staging_2 <= int(safe_kv_vram * 0.92):
+    staging_2 = 2 * staging_1
+    if staging_2 <= int(safe_kv_vram * 0.92) and staging_2 + min_resident * per_layer_need <= safe_kv_vram:
         n_gpu = max(0, min(n_full - 2, (safe_kv_vram - staging_2) // max(1, per_layer_need)))
         _record_kv_bal(n_gpu, n_full - n_gpu, staging_2, False)
         return True, n_full - n_gpu, False
 
     # Very tight VRAM (e.g. very long context or small 4-6 GB card): use 1 staging slot (lowest VRAM footprint).
-    staging_1 = int(per_layer_need * 1.06)
     n_gpu = max(0, min(n_full - 1, max(0, safe_kv_vram - staging_1) // max(1, per_layer_need)))
     _record_kv_bal(n_gpu, n_full - n_gpu, staging_1, True)
     return True, n_full - n_gpu, True
@@ -256,6 +274,40 @@ def should_offload_kv(
     """Legacy wrapper returning `(use_managed_kv, disable_prefetch)`."""
     use_managed, _n_off, disable_pf = plan_kv_cache(wrapper, total_tokens, device=device)
     return use_managed, disable_pf
+
+
+def _resident_capacity(need):
+    step = 1024 if need >= 1024 else 256
+    return ((need+step-1)//step)*step
+
+
+def _promotion_sizes(length, live_bytes, extra_pad, initial_capacity):
+    """Byte cost of the actual resident and staging allocation units."""
+    if length <= 0 or live_bytes <= 0:
+        return None
+    per_row = (live_bytes + length - 1)//length
+    rows = length + max(128, int(extra_pad))
+    resident = _resident_capacity(max(256, rows))
+    staging = _SharedGPUStagingPool._round_cap(max(initial_capacity, rows))
+    return per_row * resident, per_row * staging
+
+
+def _promotion_plan(sizes, usable, slots):
+    # All-fit is a separate case: it releases both staging slots.
+    if not sizes or any(item is None for item in sizes):
+        return 0, 0, 0
+    costs = [x[0] for x in sizes]
+    total = sum(costs)
+    if total <= usable:
+        return len(costs), total, 0
+    floor = 0
+    for i in reversed(range(len(costs))):
+        total -= costs[i]
+        floor = max(floor, sizes[i][1])
+        staging = min(slots, len(costs)-i)*floor
+        if total + staging <= usable:
+            return i, total, staging
+    return 0, 0, min(slots, len(costs))*floor
 
 
 class _SharedGPUStagingPool:
@@ -405,8 +457,7 @@ def _build_kv_classes():
                 # Grow conservatively on large contexts (>=16K) so 8 GB GPUs never jump +25% (+256 MiB) needlessly.
                 extra = 1024 if self._cap >= 16384 else max(2048, self._cap // 4)
                 new_cap = max(need, self._cap + extra)
-            step = 1024 if new_cap >= 1024 else 256
-            new_cap = ((new_cap + step - 1) // step) * step
+            new_cap = _resident_capacity(new_cap)
             # Store in BSHD `(b, cap, h, d/v_dim)` layout so `[:, :n, :, :]` is 100% contiguous for fast DMA & views.
             nk = pooled_empty((b, new_cap, h, d), dtype=dtype, device=dev, pool_tag='kv')
             nv = pooled_empty((b, new_cap, h, v_dim), dtype=dtype, device=dev, pool_tag='kv')
@@ -619,6 +670,30 @@ def _build_kv_classes():
             if use_pin:
                 elem_b = torch.empty((), dtype=dtype).element_size()
                 need_b = int(b * cap * h * (d + v_dim) * elem_b)
+                os_floor = int(1.5 * _GIB)
+                # WSL already has a Windows watcher. Bound every pair by
+                # both guest RAM and the unspent host sample, even during
+                # an unpark burst. Keep the slower probe for missing data.
+                from . import commit_monitor
+                from .host_memory_pool import is_wsl
+                monitor = commit_monitor._ACTIVE
+                if monitor is not None and is_wsl():
+                    for attempt in range(2):
+                        with monitor.kv_pin_credit(need_b, os_floor, _available_host_ram_bytes()) as allow:
+                            if allow is None:
+                                break
+                            if allow:
+                                try:
+                                    return self._empty_cpu_pair(b, h, cap, d, v_dim, dtype, True)
+                                except RuntimeError:
+                                    use_pin = False
+                                    break
+                        if attempt == 0:
+                            empty_host_pinned_cache()
+                    else:
+                        use_pin = False
+                    if not use_pin:
+                        return self._empty_cpu_pair(b, h, cap, d, v_dim, dtype, False)
                 from .cache_budget import read_host_cache_memory
                 def pin_headroom():
                     memory = read_host_cache_memory()
@@ -627,20 +702,23 @@ def _build_kv_classes():
                         available = min(available,memory.commit_available_bytes)
                     return max(0,available)
                 avail_ram = pin_headroom()
-                os_floor = int(1.5 * _GIB)
                 if (avail_ram - need_b) < os_floor:
                     empty_host_pinned_cache()
                     avail_ram = pin_headroom()
                 if (avail_ram - need_b) < os_floor:
                     use_pin = False
-            try:
-                nk = torch.empty((b, cap, h, d), dtype=dtype, device="cpu", pin_memory=use_pin)
-                nv = torch.empty((b, cap, h, v_dim), dtype=dtype, device="cpu", pin_memory=use_pin)
-                return nk, nv
-            except RuntimeError:
-                nk = torch.empty((b, cap, h, d), dtype=dtype, device="cpu", pin_memory=False)
-                nv = torch.empty((b, cap, h, v_dim), dtype=dtype, device="cpu", pin_memory=False)
-                return nk, nv
+            if use_pin:
+                try:
+                    return self._empty_cpu_pair(b, h, cap, d, v_dim, dtype, True)
+                except RuntimeError:
+                    pass
+            return self._empty_cpu_pair(b, h, cap, d, v_dim, dtype, False)
+
+        @staticmethod
+        def _empty_cpu_pair(b, h, cap, d, v_dim, dtype, pin):
+            nk = torch.empty((b, cap, h, d), dtype=dtype, device="cpu", pin_memory=pin)
+            nv = torch.empty((b, cap, h, v_dim), dtype=dtype, device="cpu", pin_memory=pin)
+            return nk, nv
 
         def _ensure_cpu_capacity(
             self, b: int, h: int, need: int, d: int, dtype: torch.dtype, dv: int | None = None
@@ -1261,6 +1339,7 @@ def _build_kv_classes():
             *,
             total_vram_bytes: int = 0,
             pcie_gb_s: float | None = None,
+            network=None, memory_plan=None,
         ) -> int:
             """Promote pinned-RAM layers into freed GDDR6 (e.g., after prefill workspace is released)."""
             off_indices = [i for i, lay in enumerate(self.layers) if isinstance(lay, PinnedOffloadedDynamicLayer)]
@@ -1274,24 +1353,13 @@ def _build_kv_classes():
             if usable <= 0:
                 return 0
 
-            # Measure exact per-layer size from the first initialized offloaded layer.
-            sample_need = 0
-            for idx in off_indices:
-                b = self.layers[idx].active_kv_bytes()
-                if b > 0:
-                    sample_need = int(b * 1.08) + int(extra_pad * (b // max(1, self.layers[idx].get_seq_length())))
-                    break
-            if sample_need <= 0:
+            sizes = [_promotion_sizes(self.layers[i].get_seq_length(), self.layers[i].active_kv_bytes(),
+                                      extra_pad, self._initial_capacity) for i in off_indices]
+            if any(item is None for item in sizes):
                 return 0
-
-            # Check if ALL offloaded layers fit (no staging pool needed afterward!).
-            if len(off_indices) * sample_need <= usable:
-                to_promote = list(off_indices)
-            else:
-                # Keep room for remaining staging slots (1 or 2).
-                staging_need = sample_need * (1 if self._disable_prefetch else 2)
-                max_promote = max(0, (usable - staging_need) // sample_need)
-                to_promote = off_indices[:max_promote]
+            slots = 1 if self._disable_prefetch else 2
+            count, planned_bytes, planned_staging = _promotion_plan(sizes, usable, slots)
+            to_promote = off_indices[:count]
 
             # Archive the historical balance without letting fitted labels
             # override the physical promotion budget computed above.
@@ -1303,12 +1371,11 @@ def _build_kv_classes():
                 tot_b = int(total_vram_bytes) if int(total_vram_bytes) > 0 else max(int(avail_vram_bytes), 1)
                 bal_dec = None
                 if to_promote:
-                    rem_after = len(off_indices) - len(to_promote)
-                    st_after = 0 if rem_after == 0 else sample_need * (1 if (rem_after == 1 or self._disable_prefetch) else 2)
+                    st_after = planned_staging
                     bal_dec = observe_kv_placement_balance(
                         n_gpu=cur_gpu + len(to_promote),
                         n_full=n_full,
-                        kv_gpu_bytes=len(to_promote) * sample_need,
+                        kv_gpu_bytes=planned_bytes,
                         staging_bytes=st_after,
                         avail_vram_bytes=int(avail_vram_bytes),
                         total_vram_bytes=tot_b,
@@ -1318,7 +1385,7 @@ def _build_kv_classes():
                         is_decode=True,
                     )
                 if bal_dec is None:
-                    st_cur = sample_need * (1 if (len(off_indices) == 1 or self._disable_prefetch) else 2)
+                    st_cur = min(slots, len(off_indices))*max(x[1] for x in sizes)
                     bal_dec = observe_kv_placement_balance(
                         n_gpu=cur_gpu,
                         n_full=n_full,
@@ -1343,12 +1410,30 @@ def _build_kv_classes():
                 self.last_decode_kv_balance = None
 
             promoted = 0
-            for idx in to_promote:
+            observed = network is not None and network.mode != "off"
+            extra = 0
+            prior = int(avail_vram_bytes)
+            for ordinal, idx in enumerate(to_promote):
+                if observed and ordinal:
+                    # Optional work may stop early on a measured drain. No
+                    # predicted release can spend the OS or staging reserve.
+                    need = sum(row[0] for row in sizes[ordinal:count]) + planned_staging
+                    if network.limit("kv_promote", 1, int(need + extra <= prior - reserve_bytes)) == 0:
+                        break
                 try:
                     gpu_layer = self.layers[idx].promote_to_gpu(extra_pad=extra_pad)
                     if gpu_layer is not None:
                         self.layers[idx] = gpu_layer
                         promoted += 1
+                        if observed:
+                            current, _ = _query_physical_avail_vram(self._target_device, memory_plan)
+                            if current is None:
+                                network.reset("kv_extra_bytes")
+                                break
+                            delta = prior - current - sizes[ordinal][0]
+                            prior = current
+                            predicted = network.observe("kv_extra_bytes", delta)
+                            extra = max(0, predicted) if delta > 0 else 0
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
                     break
@@ -1512,6 +1597,7 @@ def transition_kv_cache_to_decode(
         extra_pad=extra_decode_tokens,
         total_vram_bytes=total_b,
         pcie_gb_s=pcie_gb_s,
+        network=getattr(getattr(wrapper, "_turn_feedback", None), "network", None), memory_plan=plan,
     )
     dec_bal = getattr(cache, "last_decode_kv_balance", None)
     if dec_bal is not None:

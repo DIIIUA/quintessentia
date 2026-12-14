@@ -97,11 +97,10 @@ def test_native_head_budget_is_checked_before_tensor_reads(tmp_path, monkeypatch
 
 
 @torch.no_grad()
-def test_native_adapter_cpu_cache_continuation_matches_plain(tmp_path, monkeypatch):
+def tiny_native_checkpoint(tmp_path):
     from transformers import AutoModelForCausalLM, Qwen3_5TextConfig
     from safetensors.torch import save_file
     from test_model_source import _write_tiny_hf_tokenizer
-    import quintessentia_cli.unified_runtime as runtime
     torch.set_num_threads(6)
     torch.manual_seed(843)
     cfg = Qwen3_5TextConfig(vocab_size=259, hidden_size=128, intermediate_size=256,
@@ -118,7 +117,13 @@ def test_native_adapter_cpu_cache_continuation_matches_plain(tmp_path, monkeypat
         weights[f"mtp.{name}.weight"] = torch.zeros(128, dtype=torch.bfloat16)
     head = tmp_path/"head.safetensors"
     save_file(weights, str(head))
-    del model, weights
+    return head
+
+
+@torch.no_grad()
+def test_native_adapter_cpu_cache_continuation_matches_plain(tmp_path, monkeypatch):
+    import quintessentia_cli.unified_runtime as runtime
+    head = tiny_native_checkpoint(tmp_path)
     monkeypatch.setattr(runtime, "_streaming_ram_budget_bytes", lambda: 48*1024)
     monkeypatch.setattr(QuintessentiaSpecGate, "pick_depth", lambda self, source, probs: len(probs))
     reference = None

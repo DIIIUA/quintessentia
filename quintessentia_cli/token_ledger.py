@@ -32,6 +32,24 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
+def is_forgemind_compaction(messages: list[dict[str, Any]]) -> bool:
+    """Older ForgeMind builds label compaction only locally. Match their two-message envelopes."""
+    if len(messages) != 2 or messages[0].get("role") != "system" or messages[1].get("role") != "user":
+        return False
+    system, text = (msg.get("content") for msg in messages)
+    if not isinstance(system, str) or not isinstance(text, str):
+        return False
+    first_line = system.partition("\n")[0].rstrip()
+    if first_line == "You summarize conversation memory so work can continue accurately.":
+        if text.startswith("=== PREVIOUS MEMORY ===\n"):
+            return "\n=== NEXT TRANSCRIPT FRAGMENT ===\n" in text
+        return bool(re.match(r"(?:=== FRAGMENT [1-9]\d*/[1-9]\d* ===\n)?=== NEXT TRANSCRIPT FRAGMENT ===\n", text))
+    if first_line == "You merge partial conversation summaries into one concise, deduplicated memory so work can continue accurately.":
+        return text.startswith(("=== MERGE MEMORY PARTS INTO ONE CONCISE SUMMARY ===\n=== PART 1 ===\n",
+                                "=== CONDENSE OVERSIZED SUMMARY PART ===\n"))
+    return False
+
+
 def _safe_slug(name: str, fallback: str = "default") -> str:
     cleaned = _SAFE_NAME_RE.sub("_", str(name or "").strip()).strip("._-")
     return cleaned[:96] if cleaned else fallback
@@ -222,8 +240,15 @@ class DiskTokenLedger:
             ):
                 # Different tokenizer -> refuse to inject incompatible token IDs!
                 return False
-            toks = [int(t) for t in (data.get("active_tokens") or [])]
             turns = list(data.get("turns") or [])
+            # Pre-fix servers persisted auxiliary prompts as a standalone epoch. Leave the old
+            # files untouched, but never rehydrate this epoch into a new chat after a restart.
+            if len(turns) == 1:
+                saved = turns[0].get("messages") or []
+                if len(saved) == 3 and saved[-1].get("role") == "assistant" and is_forgemind_compaction(saved[:2]):
+                    self.epoch = int(data.get("epoch", 0)) + 1
+                    return False
+            toks = [int(t) for t in (data.get("active_tokens") or [])]
             self.epoch = int(data.get("epoch", 0))
             self.tools_sig = str(data.get("tools_sig", ""))
             self.chatml_think_format = bool(data.get("chatml_think_format", False))

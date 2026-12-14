@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 import math
 from typing import Mapping
+from src.mirror_contacts import directed_contact
 
 Facts = tuple[tuple[str, float], ...]
 
@@ -32,6 +33,10 @@ class ObservedStep:
     preserved_component: Facts
     fresh_difference: Facts
     prediction_error: Facts
+    direction: str
+    alpha: float | None
+    cosine: float | None
+    norm_ratio: float | None
 
 
 class ObservationField:
@@ -63,6 +68,7 @@ class ObservationField:
         Prediction: Mapping[str, float] | None = None,
         action: str = "",
         sparse: bool = False,
+        verified: Mapping[str, float] | None = None,
     ) -> ObservedStep:
         behavior, outcome, prediction = _facts(ObservedBehavior), _facts(Outcome), _facts(Prediction or {})
         previous = self.latest
@@ -70,6 +76,7 @@ class ObservationField:
         difference: Facts = ()
         prediction_error: Facts = ()
         state = "UNKNOWN"
+        contact = None
         if previous is not None and behavior and previous.ObservedBehavior:
             old, new = dict(previous.ObservedBehavior), dict(behavior)
             if sparse or old.keys() == new.keys():
@@ -78,22 +85,37 @@ class ObservationField:
                 keys = sorted(old.keys() | new.keys())
                 left = [old.get(key, 0.0) for key in keys]
                 right = [new.get(key, 0.0) for key in keys]
-                dot = math.fsum(a * b for a, b in zip(left, right))
-                norm2 = math.fsum(a * a for a in left)
-                alpha = dot / norm2 if norm2 else 0.0
-                preserved = tuple((key, alpha * value) for key, value in zip(keys, left))
-                difference = tuple((key, value - alpha * prior) for key, value, prior in zip(keys, right, left))
+                contact = directed_contact(left, right)
+                preserved = tuple((key, contact.alpha * value) for key, value in zip(keys, left))
+                difference = tuple(zip(keys, contact.residual))
                 if behavior == previous.ObservedBehavior and outcome == previous.Outcome:
                     state = "EQUAL"
-                elif dot <= 0.0 and left != right:
+                elif contact.relation != "FORWARD" and left != right:
                     state = "SPLIT"
                 else:
                     state = "TENSION"
             prior_prediction = dict(previous.Prediction)
-            prediction_error = tuple((key, new[key] - value) for key, value in prior_prediction.items() if key in new)
+            if sparse and prior_prediction:
+                # Router support is known. Lost and newly requested experts
+                # are exactly the evidence omitted by an intersection.
+                prediction_error = tuple(
+                    (key, new.get(key, 0.) - prior_prediction.get(key, 0.))
+                    for key in sorted(new.keys() | prior_prediction.keys())
+                )
+            else:
+                prediction_error = tuple((key, new[key] - value) for key, value in prior_prediction.items() if key in new)
         self.total_steps += 1
+        if verified is not None:
+            # When a draft and its verdict arrive together, match the sealed
+            # estimate to this row only. Never borrow the next row's verdict.
+            matched = dict(_facts(verified))
+            prediction_error = tuple((k, matched[k]-p) for k,p in prediction if k in matched)
         step = ObservedStep(self.total_steps, behavior, outcome, prediction, str(action), state,
-                            preserved, difference, prediction_error)
+                            preserved, difference, prediction_error,
+                            contact.relation if contact else "UNKNOWN",
+                            contact.alpha if contact else None,
+                            contact.cosine if contact else None,
+                            contact.norm_ratio if contact else None)
         self._steps.append(step)
         return step
 
@@ -103,6 +125,10 @@ class ObservationField:
             "steps": self.total_steps,
             "retained_steps": len(self._steps),
             "state": latest.relation_state if latest else "UNKNOWN",
+            "direction": latest.direction if latest else "UNKNOWN",
+            "alpha": latest.alpha if latest else None,
+            "cosine": latest.cosine if latest else None,
+            "norm_ratio": latest.norm_ratio if latest else None,
             "observed_behavior": dict(latest.ObservedBehavior) if latest else {},
             "outcome": dict(latest.Outcome) if latest else {},
             "prediction": dict(latest.Prediction) if latest else {},

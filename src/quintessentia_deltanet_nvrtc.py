@@ -197,7 +197,11 @@ extern "C" __global__ void gated_delta_rule_d128_kernel(
 ) {
     __shared__ float s_q[128];
     __shared__ float s_k[128];
-    __shared__ float s_part[4][128];
+    // All four partitions read the partial memory dot products. The first
+    // warp to finish its output must not overwrite a slower warp's inputs.
+    // The barriers around the two reductions also fence the next time step.
+    __shared__ float s_mem[4][128];
+    __shared__ float s_out[4][128];
     __shared__ float s_red_q[4];
     __shared__ float s_red_k[4];
     __shared__ float s_scalars[2];
@@ -279,12 +283,12 @@ extern "C" __global__ void gated_delta_rule_d128_kernel(
             s_reg[r] = sv;
             kv_p = fmaf(sv, s_k[k_off + r], kv_p);
         }
-        s_part[part][j] = kv_p;
+        s_mem[part][j] = kv_p;
         __syncthreads();
 
         long long v_idx = (((long long)b * L + t) * H_v + vh) * 128 + j;
         float v_val = ld_elem(v_ptr, v_idx, v_dt);
-        float kv_mem = (s_part[0][j] + s_part[1][j]) + (s_part[2][j] + s_part[3][j]);
+        float kv_mem = (s_mem[0][j] + s_mem[1][j]) + (s_mem[2][j] + s_mem[3][j]);
         float delta_j = (v_val - kv_mem) * beta_t;
         float out_p = 0.0f;
         #pragma unroll
@@ -293,11 +297,11 @@ extern "C" __global__ void gated_delta_rule_d128_kernel(
             s_reg[r] = sv;
             out_p = fmaf(sv, s_q[k_off + r], out_p);
         }
-        s_part[part][j] = out_p;
+        s_out[part][j] = out_p;
         __syncthreads();
 
         if (part == 0) {
-            float out_j = (s_part[0][j] + s_part[1][j]) + (s_part[2][j] + s_part[3][j]);
+            float out_j = (s_out[0][j] + s_out[1][j]) + (s_out[2][j] + s_out[3][j]);
             st_elem(out_ptr, v_idx, out_j, q_dt);
         }
     }

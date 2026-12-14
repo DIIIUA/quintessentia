@@ -15,6 +15,7 @@ from collections import deque
 from typing import Any
 
 import torch
+from src.graph_attention import attention_status, graph_attention_body
 
 
 class StaticHybridKVCache:
@@ -199,6 +200,8 @@ class StaticDenseGraphRunner:
         max_seq: int,
     ) -> None:
         self.unified = unified_engine
+        self._requested_attention = getattr(unified_engine, "graph_attention", "sdpa")
+        self._attention_counts = []
         self.engine = unified_engine.engine
         self.model = self.engine.model
         self.cfg = self.model.config
@@ -326,6 +329,7 @@ class StaticDenseGraphRunner:
                 return False
         return True
 
+    @graph_attention_body
     def _graph_body(self) -> None:
         h = self.static_emb
         p2d = self.cache.pos_gpu.view(1, 1)
@@ -439,6 +443,8 @@ class StaticDenseMTPGraphRunner:
         max_drafts: int = 3,
     ) -> None:
         self.unified = unified_engine
+        self._requested_attention = getattr(unified_engine, "graph_attention", "sdpa")
+        self._attention_counts = []
         self.engine = unified_engine.engine
         self.model = self.engine.model
         self.cfg = self.model.config
@@ -490,6 +496,7 @@ class StaticDenseMTPGraphRunner:
                 return False
         return True
 
+    @graph_attention_body
     def _graph_body_m(self, m: int) -> None:
         h = self._emb_m[m]
         p_vec = self._pos_m[m]
@@ -604,6 +611,9 @@ class StaticDenseMTPGraphRunner:
             for mod, orig_tol in self._orig_tols:
                 mod.mirror_diff_tol = orig_tol
             self._orig_tols.clear()
+
+
+SEGMENTED_TARGET_LIMIT = 65536
 
 
 class SegmentedHybridMTPGraphRunner:
@@ -734,6 +744,10 @@ class SegmentedHybridMTPGraphRunner:
             return False
         if os.environ.get("QUINTESSENTIA_DISABLE_SEGMENTED_CUDAGRAPH") == "1":
             return False
+        # Independently warmed segments replay only subsets of decoder
+        # hooks. They cannot carry an ordered cross-block Develop ballot.
+        if getattr(unified_engine, "_develop_history", None) is not None:
+            return False
         eng = getattr(unified_engine, "engine", None)
         if eng is None or getattr(eng, "device", None) is None or eng.device.type != "cuda":
             return False
@@ -769,7 +783,7 @@ class SegmentedHybridMTPGraphRunner:
                 return False
 
         tgt = int(target_seq)
-        if tgt > 65536:
+        if tgt > SEGMENTED_TARGET_LIMIT:
             return False
         has_linear = False
         extra_kv_bytes = 0
@@ -1088,6 +1102,8 @@ class RollingDenseGraphs:
                 self.mtp.capture(token,cursor)
                 self.counters['cudagraph_mtp_captures'] += 1
                 event['route'] = 'mtp'
+                if getattr(self.unified, 'graph_attention', 'sdpa') == 'tiled':
+                    event['attention'] = attention_status(self.mtp)
                 self.retry_at = 0
                 return self.mtp,None
             except Exception as exc:
@@ -1135,6 +1151,8 @@ class RollingDenseGraphs:
                 self.plain.capture(token,cursor)
                 self.counters['cudagraph_plain_captures'] += 1
                 event['route'] = 'plain'
+                if getattr(self.unified, 'graph_attention', 'sdpa') == 'tiled':
+                    event['attention'] = attention_status(self.plain)
                 self.retry_at = 0
                 return None,self.plain
             except Exception as exc:
@@ -1167,6 +1185,9 @@ class RollingDenseGraphs:
                     self.plain.close(sync_back=False)
                     self.plain = None
         self.counters['cudagraph_unavailable_attempts'] += 1
+        if event['offloaded_kv_layers'] and target > SEGMENTED_TARGET_LIMIT:
+            event['segmented_target_limit'] = SEGMENTED_TARGET_LIMIT
+            self.counters['cudagraph_segmented_over_limit'] += 1
         error = (
             event.get('segmented_plain_error')
             or event.get('plain_error')

@@ -399,7 +399,7 @@ def test_shadow_hook_works_on_the_existing_q1_projection_and_invalidates_depth()
     torch.manual_seed(93)
     t, meta = halve_weight_to_q1_tree(torch.randn(16, 64), root_bits=4, group_size=64)
     layer = BinaryHalvingQ1Linear(64, 16, t, meta)
-    layer._effective_operator_signature = None  # production class has no candidate helper
+    layer._effective_operator_signature = None  # Exercise the compatibility path.
     records = []
     handle, probe = attach_affine_shadow(layer, records.append)
     try:
@@ -411,6 +411,17 @@ def test_shadow_hook_works_on_the_existing_q1_projection_and_invalidates_depth()
         assert records[-1].anchored and not probe.errors
         assert records[-1].operator_contract == "q1_numerical_hypothesis"
         torch.testing.assert_close(records[-1].candidate, result[0], rtol=1e-5, atol=1e-5)
+        assert layer.packed_pkt is not None
+        layer.packed_pkt = layer.packed_pkt.clone()
+        layer(x)
+        assert not records[-1].anchored
+        layer(x)
+        assert records[-1].anchored
+        layer.packed_pkt[0, 0].bitwise_xor_(1)
+        layer(x)
+        assert not records[-1].anchored
+        layer(x)
+        assert records[-1].anchored and not probe.errors
         layer.active_cubes = 3
         layer(torch.randn(1, 64))
         assert not records[-1].anchored

@@ -112,7 +112,8 @@ def test_moe_expert_relay_abc_invariants_and_parity_cuda():
         y_ref = c_ref.forward_layer_moe(0, x, idx, w, F.silu)
         y_rel = c_rel.forward_layer_moe(0, x, idx, w, F.silu)
         torch.cuda.synchronize()
-        assert torch.allclose(y_ref.float(), y_rel.float(), atol=1e-4, rtol=1e-4)
+        assert torch.isfinite(y_ref).all()
+        assert torch.equal(y_ref.view(torch.uint8), y_rel.view(torch.uint8))
         st = c_rel.stats()["expert_relay"]
         assert st is not None
         assert st["rotations"] == n_exp
@@ -123,6 +124,8 @@ def test_moe_expert_relay_abc_invariants_and_parity_cuda():
         assert st["gpu_prepares"] == n_exp
         assert len(threads_seen) == n_exp
         assert all(t.startswith("quintessentia-moe-B") for t in threads_seen)
+        warm = c_rel.forward_layer_moe(0, x, idx, w, F.silu)
+        assert torch.equal(y_ref.view(torch.uint8), warm.view(torch.uint8))
     finally:
         c_ref.close()
         c_rel.close()

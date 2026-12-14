@@ -90,6 +90,33 @@ test("SSE preserves split Unicode, identical argument fragments, exact token cou
   try { const result = await streamChat([{ role: "user", content: "x" }], {}, { onLive: n => counts.push(n) }, new AbortController().signal); assert.equal(result.answer, "Привет 🌍"); assert.equal(result.toolCalls[0].function.arguments, '{"path":"aa"}'); assert.deepEqual(counts, [3]); }
   finally { globalThis.fetch = saved; }
 });
+test("compaction requests are stateless and require a complete answer across arbitrary byte splits", async () => {
+  const saved = globalThis.fetch;
+  const delta = (content: string, finish: string | null = null, cancelled = false) =>
+    "data: " + JSON.stringify({ choices: [{ delta: { content }, finish_reason: finish }], quintessentia_cancelled: cancelled }) + "\n\n";
+  const done = "data: [DONE]\n\n";
+  const prefix = delta("итог 🌍") + delta(" да") + delta(" да");
+  const run = async (sse: string) => {
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.quintessentia_purpose, "compaction");
+      assert.equal(body.use_session_cache, false);
+      assert.equal(body.preempt, false);
+      return new Response(new ReadableStream({ start(controller) {
+        for (const b of new TextEncoder().encode(sse)) controller.enqueue(Uint8Array.of(b));
+        controller.close();
+      } }));
+    };
+    return streamChat([{ role: "user", content: "x" }], { compaction: true }, {}, new AbortController().signal);
+  };
+  try {
+    assert.equal((await run(prefix + delta("!", "stop") + done)).answer, "итог 🌍 да да!");
+    for (const end of [done, delta("", "stop"), delta("", "length") + done, delta("", "stop", true) + done]) {
+      await assert.rejects(run(prefix + end));
+    }
+    await assert.rejects(run(delta("", "stop") + done));
+  } finally { globalThis.fetch = saved; }
+});
 test("SSE errors and unfinished disconnects surface as errors", async () => {
   const saved = globalThis.fetch;
   try { for (const body of ['data: {"error":{"message":"OOM"}}\n\n', 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n']) {

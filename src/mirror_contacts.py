@@ -142,6 +142,31 @@ class CenteredMirrorStep:
     seam: Optional[DirectedContact]
     action: str
 
+    def toward_center(self) -> Tuple[Optional[DirectedContact], ...]:
+        """All known roles read into the SAME center, without summing the roles.
+
+        The right-hand legs run backwards only when the future has been
+        observed. A missing participant stays missing.
+        """
+        return self.readings[:2] + tuple(
+            None if leg is None else directed_contact(leg.target, leg.source)
+            for leg in self.readings[2:])
+
+    def horizontal(self):
+        """Forward and reverse paths through the center, one row per role type.
+
+        These are oriented readings of a row, not extra stages or a prescribed
+        number of passes. No crossing of outcome and behavior on a row.
+        """
+        inward = self.toward_center()
+        return {
+            name: {
+                "forward": (self.readings[left], self.readings[right]),
+                "reverse": (inward[right], None if self.readings[left] is None else
+                            directed_contact(self.center, self.readings[left].source)),
+            } for name, left, right in (("outcome", 0, 3), ("behavior", 1, 2))
+        }
+
 
 def centered_mirror_step(
     center: Optional[Sequence[float]],

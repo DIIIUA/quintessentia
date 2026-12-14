@@ -540,10 +540,10 @@ def test_approach1_zero_sync_hot_decode_and_m0_m5_tails():
         graphify_feedback="v4",
     )
     try:
-        # 1. M5 cubes_for_weight uses continuous mirror algebra in V4 (NOT constant store_cubes)
+        # 1. Default M5 keeps the operator invariant under changes in router mass.
         k_weak = cache.cubes_for_weight(0.05, max_router_weight=0.70, total_router_weight=1.0)
         k_strong = cache.cubes_for_weight(0.70, max_router_weight=0.70, total_router_weight=1.0)
-        assert 3 <= k_weak < k_strong <= 6
+        assert k_weak == k_strong == cache.store_cubes
 
         # 2. Prefill crystallizes experts 0, 1, 2, 3 so decode on those experts is 100% zero-disk
         gen = torch.Generator(device="cpu").manual_seed(123)

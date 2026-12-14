@@ -115,11 +115,19 @@ def attach_affine_shadow(module: torch.nn.Module, record: Callable[[AffineShadow
             # Also supports the UNMODIFIED production Q1 class. Observing it
             # must not require enabling the candidate's anchor/control fixes.
             signature = getattr(mod, "_effective_operator_signature", None)
-            key = signature() if callable(signature) else (
-                int(mod.active_cubes), mod.group_size, mod.use_fwht, mod.law,
-                *(tensor_key(getattr(mod, name)) for name in
-                  ("packed_lo", "qscale", "qzero", "row_scale", "col_scale", "bias")),
-            )
+            if callable(signature):
+                key = signature()
+            else:
+                # Packet properties return fresh views on each read. Track their
+                # owning tensor, including its mutation counter, across ticks.
+                packet = getattr(mod, "packed_pkt", None)
+                weights = ((packet,) if packet is not None
+                           else (mod.packed_lo, mod.qscale, mod.qzero))
+                key = (
+                    int(mod.active_cubes), mod.root_bits, getattr(mod, "_stored_planes", None),
+                    mod.group_size, mod.use_fwht, mod.law,
+                    *(tensor_key(v) for v in (*weights, mod.row_scale, mod.col_scale, mod.bias)),
+                )
             key = (key, mod.mirror_diff_tol, mod.branch_stop_tol)
             planes = max(1, min(mod.root_bits, int(mod.active_cubes)))
             def apply(r):

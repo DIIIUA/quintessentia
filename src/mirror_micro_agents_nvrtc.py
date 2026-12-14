@@ -676,6 +676,11 @@ def launch_micro_agent_q1_group64_reader(
     if dev.type != "cuda":
         raise ValueError("launch_micro_agent_q1_group64_reader requires CUDA tensors")
     x_c = x_bf16.contiguous()
+    # packed_pkt exposes strided views. This legacy kernel takes flat,
+    # plane-major pointers. Keep the backing tensors alive through launch.
+    packed_lo = packed_lo.contiguous()
+    qscale = qscale.contiguous()
+    qzero = qzero.contiguous()
     M, K = int(x_c.shape[0]), int(x_c.shape[1])
     N = int(y_out.shape[1])
     if K % 64 != 0 or K > 4096:
@@ -783,6 +788,9 @@ def launch_coupled_micro_agent_q1_reader(
         raise ValueError("base_tol must be finite and nonnegative")
     if backend not in ("auto", "fused", "worklist") or (backend == "fused" and K > 4096):
         raise ValueError("backend must be auto, worklist, or fused with K <= 4096")
+    packed_lo = packed_lo.contiguous()
+    qscale = qscale.contiguous()
+    qzero = qzero.contiguous()
     expected = [(x_bf16, torch.bfloat16), (packed_lo, torch.uint8),
                 (qscale, torch.bfloat16), (qzero, torch.bfloat16),
                 (row_scale, torch.bfloat16), (col_scale, torch.bfloat16)]

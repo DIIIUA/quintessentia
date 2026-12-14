@@ -8,6 +8,7 @@ from collections import Counter, deque
 from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 import math
+import os
 import time
 from typing import Callable, Optional
 
@@ -130,7 +131,7 @@ class MirrorSpeculationScale:
         self,
         max_drafts: int = 3,
         *,
-        recycle_residual_tol: float = 0.08,
+        recycle_residual_tol: float = 0.0,
         max_scars: int = 16,
     ):
         self.max_drafts = max(1, int(max_drafts))
@@ -161,7 +162,10 @@ class MirrorSpeculationScale:
         self.last_logp_gap: float = 0.0
         self._accept_ema: float = 0.0
         self._accepted_total = self._proposed_total = 0
-        self._pending_probabilities: tuple[float, ...] = ()
+        self._pending_probabilities = ()
+        self._judged = self._scored = 0
+        self._brier = 0.
+        self._last_verified = []
         self._observations = ObservationField()
         self._last_balance: Optional[DynamicBalanceSnapshot] = None
         self.balance_scale_breaks: int = 0
@@ -169,21 +173,34 @@ class MirrorSpeculationScale:
     def pick_depth(self,probs: list[float],max_allowed: int) -> int:
         """Keep a bounded draft hypothesis; only actual verification changes its cap."""
         limit=min(self.max_drafts,max(0,int(max_allowed)),len(probs),self._current_cap)
-        if any(not math.isfinite(float(p)) or not 0.0<=float(p)<=1.0 for p in probs[:limit]):
+        if any(p is not None and (not math.isfinite(float(p)) or not 0.0<=float(p)<=1.0) for p in probs[:limit]):
             raise ValueError("Draft probabilities must be actual finite probabilities")
-        self._pending_probabilities=tuple(float(p) for p in probs[:limit])
+        self._pending_probabilities=tuple(probs[:limit])
         return limit
 
     @torch.no_grad()
     def record_verification(self,*,proposed: int,accepted: int,position: int,drafts: list[int],verified_token: int,
                             reject_row_logits: Optional[torch.Tensor]=None,reject_hidden: Optional[torch.Tensor]=None,
-                            reject_out: Optional[torch.Tensor]=None) -> str:
+                            reject_out: Optional[torch.Tensor]=None, terminal_match=False, evidence=None) -> str:
         """A verified match/rejection is fact; it never rewrites archived observations."""
         prop=int(proposed)
         if prop<=0:
             return "UNKNOWN"
         acc=max(0,min(prop,int(accepted)))
-        rejected=acc<prop
+        rejected=acc<prop and not terminal_match
+        judged=acc+int(rejected)
+        self._judged += judged
+        self._last_verified = []
+        for i in range(judged):
+            row = dict(evidence[i]) if evidence else {}
+            row.update(slot=i, accepted=i<acc,
+                       draft_probability=self._pending_probabilities[i] if i<len(self._pending_probabilities) else None)
+            if "accept_prob" in row:
+                row["error"] = int(i<acc) - row["accept_prob"]
+                self._brier += row["error"]**2
+                self._scored += 1
+            self._last_verified.append(row)
+        self._pending_probabilities = ()
         gap=0.0
         if rejected and acc<len(drafts) and reject_row_logits is not None:
             logits=reject_row_logits.detach().float().reshape(-1)
@@ -194,7 +211,7 @@ class MirrorSpeculationScale:
         self.last_logp_gap=gap
         self._proposed_total+=prop
         self._accepted_total+=acc
-        self._accept_ema=self._accepted_total/self._proposed_total  # compatibility field; empirical ratio, not fitted EMA
+        self._accept_ema=self._accepted_total/max(1,self._judged)  # compatibility field; empirical ratio, not fitted EMA
         if rejected and acc<len(drafts) and reject_hidden is not None and reject_out is not None:
             self._scars.append(DraftScar(position=int(position),draft_token=int(drafts[acc]),
                 verified_token=int(verified_token),logp_gap=gap,
@@ -203,7 +220,11 @@ class MirrorSpeculationScale:
         self._observations.observe(
             {"proposed_count":prop,"observed_logit_gap":gap},
             {"accepted_count":acc,"verified_token":int(verified_token),"position":int(position)},
-            Prediction={f"draft_probability.{i}":v for i,v in enumerate(self._pending_probabilities)},
+            Prediction={**{f"draft_probability.{i}":row["draft_probability"]
+                           for i,row in enumerate(self._last_verified) if row["draft_probability"] is not None},
+                        **{f"acceptance.{i}":row["accept_prob"]
+                           for i,row in enumerate(self._last_verified) if "accept_prob" in row}},
+            verified={f"acceptance.{i}":int(row["accepted"]) for i,row in enumerate(self._last_verified)},
             action="verified_match" if not rejected else "verified_rejection")
         # EQUAL/SPLIT here mean an exact token-prefix match/disagreement, not a
         # half-probability threshold encoded into invented signed coordinates.
@@ -232,7 +253,7 @@ class MirrorSpeculationScale:
             alpha = <x_draft, x_next> / (||x_draft||^2 + eps)
             r_x   = x_next - alpha * x_draft
             delta = ||r_x|| / (||x_next|| + eps)
-            y_out = alpha * y_draft + linear_fn(r_x)   (zero-FLOP exact reuse when delta <= tol!)
+            y_out = alpha * y_draft + linear_fn(r_x)   (zero-FLOP exact reuse only for zero residual)
         """
         sc = self.latest_scar if scar is None else scar
         if sc is None:
@@ -265,6 +286,11 @@ class MirrorSpeculationScale:
         return y_rec, True
 
     def reset(self) -> None:
+        self.steps = self.equal_steps = self.tension_steps = self.split_events = 0
+        self.scars_captured = self.anchors_recycled = self.zero_flop_recycles = 0
+        self.diff_recycles = self.q1_anchors_retained = self._judged = self._scored = 0
+        self._brier = 0.
+        self._last_verified = []
         self._p0_prev=self._p1_prev=self._strategy=()
         self._current_cap=self.max_drafts
         self._last_state="UNKNOWN"
@@ -284,6 +310,9 @@ class MirrorSpeculationScale:
             "observations": self._observations.stats(),
             "depth_basis": "observed_verified_prefix_plus_one_unresolved",
             "acceptance_ratio": self._accept_ema,
+            "judged": self._judged, "proposed": self._proposed_total,
+            "scored": self._scored, "last_verified": self._last_verified,
+            "acceptance_brier": self._brier/self._scored if self._scored else None,
             "max_drafts": self.max_drafts,
             "current_cap": self._current_cap,
             "last_mirror_state": self._last_state,
@@ -410,6 +439,8 @@ def verify_stochastic_speculative_rows(
     eos: set[int],
     stop_on_eos: bool,
     rng: torch.Generator | None = None,
+    relations=None,
+    evidence=None,
 ) -> tuple[list[int], int, bool]:
     """Exact Leviathan/Chen rejection sampling for stochastic speculative verification (0 distribution bias)."""
     from quintessentia_cli.unified_runtime import sampling_probs_from_logits
@@ -420,16 +451,30 @@ def verify_stochastic_speculative_rows(
     hit_eos = False
     for j in range(depth + 1):
         p_j = sampling_probs_from_logits(logits[0, j], gen_history + emitted, sampling_cfg)
+        if relations is not None:
+            # Change the target p before testing against the proposal q.
+            # A rejected draft (and all of its descendants) is never observed.
+            p_j, witness = relations.distribution(p_j)
         if j < depth:
             d_j = int(drafts[j])
             q_j = draft_probs[j].to(device=p_j.device, dtype=torch.float32)
-            p_d = float(p_j[d_j].item())
-            q_d = float(q_j[d_j].item())
-            accept_prob = 1.0 if (q_d <= 0.0 and p_d > 0.0) else min(1.0, p_d / max(q_d, 1e-12))
+            if evidence is not None:
+                from src.probability_contact import probability_contact
+                contact = probability_contact(q_j, p_j, d_j)
+                p_d, q_d = contact["p"], contact["q"]
+            else:
+                p_d, q_d = float(p_j[d_j].item()), float(q_j[d_j].item())
+            if not q_d > 0.:
+                raise ValueError("sampled draft has no probability under its proposal")
+            accept_prob = min(1., p_d/q_d)
+            if evidence is not None:
+                evidence.append(dict(contact, accept_prob=accept_prob))
             u_dev = rng.device if rng is not None else p_j.device
             u_rand = float(torch.rand((), generator=rng, device=u_dev).item())
-            if u_rand <= accept_prob:
+            if u_rand < accept_prob:
                 emitted.append(d_j)
+                if relations is not None:
+                    relations.commit(d_j, witness)
                 accepted += 1
                 if stop_on_eos and d_j in eos:
                     hit_eos = True
@@ -437,15 +482,19 @@ def verify_stochastic_speculative_rows(
                 continue
             res = torch.clamp(p_j - q_j, min=0.0)
             res_sum = float(res.sum().item())
-            dist = (res / res_sum) if res_sum > 1e-12 else p_j
+            dist = (res / res_sum) if res_sum > 0 else p_j
             dist_draw = dist.to(rng.device) if (rng is not None and rng.device != dist.device) else dist
             token = int(torch.multinomial(dist_draw, num_samples=1, generator=rng).item())
             emitted.append(token)
+            if relations is not None:
+                relations.commit(token, witness)
             hit_eos = stop_on_eos and token in eos
             break
         p_draw = p_j.to(rng.device) if (rng is not None and rng.device != p_j.device) else p_j
         token = int(torch.multinomial(p_draw, num_samples=1, generator=rng).item())
         emitted.append(token)
+        if relations is not None:
+            relations.commit(token, witness)
         hit_eos = stop_on_eos and token in eos
         break
     return emitted, accepted, hit_eos
@@ -549,12 +598,12 @@ class GeneralSpeculation:
         if self.mode != "q1":
             tokens = quintessentia_spec_lookup(history, max_drafts=count)
             if tokens:
-                return tokens, [0.75]*len(tokens), QuintessentiaSpecGate.SRC_LOOKUP
+                return tokens, [None]*len(tokens), QuintessentiaSpecGate.SRC_LOOKUP
         if self.mode in ("auto", "q1") and self.q1_drafter is not None and self.q1_drafter.supported and history and cursor is not None:
             eng_dev = getattr(getattr(self.runtime.engine, "device", None), "type", "cpu")
             allow_q1 = self.mode == "q1" or (
                 eng_dev == "cuda"
-                and (gate is None or not hasattr(gate, "expected_gain") or gate.expected_gain(src_q1, [0.72]*count) > 1.02)
+                and count > 0
             )
             if allow_q1:
                 try:
@@ -633,7 +682,7 @@ class GeneralSpeculation:
         return False
 
     def stream(self, prompt_ids, max_new_tokens, stop_on_eos, cached_prefix_len=0,
-               past_kv=None, cancel_check=None):
+               past_kv=None, cancel_check=None, *, compaction_store=None):
         from quintessentia_cli.unified_runtime import QuintessentiaSpecGate, _eos_token_set
         u, eng = self.runtime, self.runtime.engine
         check = u._make_cancel_checker(cancel_check)
@@ -643,9 +692,17 @@ class GeneralSpeculation:
         gate = QuintessentiaSpecGate(max_drafts=u.max_drafts)
         before = self.counters.copy()
         all_ids = list(prompt_ids)
-        gen_history: list[int] = []
+        gen_history: list[int] = list(getattr(u, "_resumed_output_ids", ()))
         sampling = getattr(u, "_active_sampling", None)
         stochastic_sampling = bool(sampling is not None and float(sampling.temperature) > 0.0)
+        # A seeded stochastic run must consume the same draft, acceptance and
+        # replacement draws even when the clock, PCIe or prefill load changes.
+        fixed_draw_order = stochastic_sampling and getattr(sampling, "seed", None) is not None
+        full_head = 0
+        requested_planes = int(os.environ.get("QUINTESSENTIA_MTP_DRAFT_PLANES", "0") or 0)
+        if getattr(self.native, "q1_compressed", False):
+            head = self.native.engine.model.get_output_embeddings()
+            full_head = int(getattr(head, "active_cubes", 0) or 0)
         past = past_kv if cached_prefix_len else None
         if past is None:
             from quintessentia_cli.kv_offload import make_offloaded_kv_cache, plan_kv_cache
@@ -659,12 +716,17 @@ class GeneralSpeculation:
                     device=eng.device,
                     disable_prefetch=disable_pf,
                     offload_layer_count=n_offload,
+                    disk_l3_store=compaction_store,
                 )
         native_ready = self.native is not None and self.native.resume(cached_prefix_len, prompt_ids[cached_prefix_len])
         cursor = cached_prefix_len
         native_rows = 0
         phase = ["prefill"]
-        eng._step_cancel_check = lambda: check(phase[0])
+        pause = getattr(u, "_pause_point", None)
+        history = getattr(u, "_develop_history", None)
+        # A recurrent cache has no inexpensive rollback halfway through a
+        # layer stack. Pause-enabled requests poll between committed chunks.
+        eng._step_cancel_check = None if pause is not None else lambda: check(phase[0])
         try:
             with torch.no_grad():
                 u._reset_compute_peaks()
@@ -675,11 +737,17 @@ class GeneralSpeculation:
                 a = cached_prefix_len
                 while a < n_prompt:
                     check("prefill")
+                    if pause is not None:
+                        pause.writing()
                     chunk = u._effective_prefill_chunk(n_prompt - a) if hasattr(u, "_effective_prefill_chunk") else max(1, u.prefill_chunk_tokens)
                     b = min(n_prompt, a + chunk)
+                    if getattr(u, "_turn_feedback", None) is not None:
+                        u._turn_feedback.prefill_final = b == n_prompt
                     logits, past, hidden = self._run(prompt_ids[a:b], past, a,
                         prefill=True, prefill_end=b == n_prompt,
                         prefetch=b < n_prompt or max_new_tokens > 1)
+                    if history is not None:
+                        history.commit(b - a)
                     if b == n_prompt:
                         if anchor is not None:
                             logits = anchor.on_prefill_end(u, past, logits)
@@ -687,12 +755,14 @@ class GeneralSpeculation:
                     del logits
                     if native_ready:
                         next_tokens = prompt_ids[a+1:b+1] if b < n_prompt else prompt_ids[a+1:b]+[picked]
-                        self.native.commit(hidden, next_tokens)
+                        self.native.commit(hidden, next_tokens, update_shortlist=compaction_store is None)
                         native_rows += len(next_tokens)
                     del hidden
                     self.hidden = None
                     cursor = b
                     a = b
+                    if pause is not None:
+                        pause.commit(past, cursor)
                     if hud_beacon is not None and b < n_prompt:
                         hud_beacon.on_prefill_progress(b, n_prompt)
                 all_ids.append(picked)
@@ -700,6 +770,9 @@ class GeneralSpeculation:
                 u._sync_compute()
                 prefill_ms = (time.perf_counter()-started)*1000
                 yield {"kind": "tokens", "new_ids": [picked]}
+                if pause is not None:
+                    check("decode")
+                    pause.writing()
                 generated, passes = 1, 0
                 phase[0] = "decode"
                 from quintessentia_cli.kv_offload import transition_kv_cache_to_decode
@@ -721,13 +794,19 @@ class GeneralSpeculation:
                 started = time.perf_counter()
                 try:
                  while generated < max_new_tokens and not (stop_on_eos and picked in eos):
+                    if pause is not None:
+                        pause.commit(past, cursor)
                     check("decode")
+                    if pause is not None:
+                        pause.writing()
                     if anchor is None or anchor_observer_only:
                         self.capturing = False
                         mtp_graph,plain_graph = graph_session.ensure(
                             past,cursor,picked,max_new_tokens-generated,native_ready)
                     if plain_graph is not None:
                         logits_1 = plain_graph.step(picked, cursor)
+                        if history is not None:
+                            history.commit(1)
                         if anchor_observer_only:
                             anchor.transform_logits(logits_1, past, generated)
                         if native_ready or (self.native is not None and getattr(self.native, "committed", 0) > 0):
@@ -742,6 +821,8 @@ class GeneralSpeculation:
                         picked = token
                         if anchor_observer_only:
                             anchor.on_step_committed(past, 1)
+                        if pause is not None:
+                            pause.commit(past, cursor)
                         yield {"kind": "tokens", "new_ids": [token]}
                         continue
                     can_stochastic_mtp = bool(
@@ -807,15 +888,23 @@ class GeneralSpeculation:
                     t_draft = time.perf_counter()
                     self._draft_ctx = (past, cursor, gate)
                     draft_qs = None
-                    # Avoid drafting extra tokens that MirrorSpeculationScale.pick_depth will immediately discard
-                    # (saves ~3 ms/step of lm_head + MTP-layer work whenever _current_cap==1 or last_state==SPLIT).
+                    feedback = getattr(u, "_turn_feedback", None)
+                    net = getattr(feedback, "network", None)
+                    evidence = [] if net is not None and net.mode != "off" else None
                     draft_req = depth
-                    if self.mirror_spec is not None and draft_req > 1:
-                        if self.mirror_spec._last_state == "SPLIT":
-                            draft_req = 1
-                        else:
-                            draft_req = min(draft_req, max(1, int(self.mirror_spec._current_cap)))
+                    if self.mirror_spec is not None:
+                        draft_req = min(draft_req, self.mirror_spec._current_cap)
+                    width = 0
+                    profile = gate.SRC_MTP
+                    if native_ready and net is not None:
+                        if full_head and self.mode in ("auto","native"):
+                            width = (min(requested_planes, full_head) if requested_planes > 0 else
+                                     net.draft_planes(full_head, draft_req, fixed_draw_order=fixed_draw_order))
+                            profile = f"mtp_k{width}"
+                        draft_req = net.draft_limit(profile, draft_req, fixed_draw_order=fixed_draw_order)
                     try:
+                        if width:
+                            self.native._turn_planes = width
                         if can_stochastic_mtp and draft_req > 0:
                             drafts, probs, draft_qs = self.native.draft_stochastic(
                                 draft_req, sampling, gen_history, getattr(u, "_sampling_rng", None)
@@ -824,11 +913,15 @@ class GeneralSpeculation:
                         else:
                             drafts, probs, source = self.propose(all_ids, draft_req, native_ready)
                     finally:
+                        if width:
+                            self.native._turn_planes = 0
                         self._draft_ctx = None
                     gate_src = source if source < len(gate.d) else gate.SRC_LOOKUP
                     gate.record_draft_cost(gate_src, time.perf_counter()-t_draft)
                     if self.mirror_spec is not None:
                         depth = self.mirror_spec.pick_depth(probs, len(drafts)) if drafts else 0
+                    elif fixed_draw_order:
+                        depth = len(drafts)
                     else:
                         depth = min(len(drafts), gate.pick_depth(gate_src, probs)) if drafts else 0
                     if mtp_graph is not None and depth > min(
@@ -884,6 +977,7 @@ class GeneralSpeculation:
                                 eos=eos,
                                 stop_on_eos=stop_on_eos,
                                 rng=getattr(u, "_sampling_rng", None),
+                                relations=getattr(u, "_turn_relations", None), evidence=evidence,
                             )
                             draft_qs = None
                         else:
@@ -913,7 +1007,7 @@ class GeneralSpeculation:
                                     accepted=accepted,
                                     position=cursor + accepted,
                                     drafts=drafts,
-                                    verified_token=emitted[-1],
+                                    verified_token=emitted[-1], evidence=evidence, terminal_match=hit_eos and accepted==len(emitted),
                                     reject_row_logits=rej_lg,
                                     reject_hidden=rej_h,
                                     reject_out=rej_y,
@@ -930,7 +1024,7 @@ class GeneralSpeculation:
                                     accepted=accepted,
                                     position=cursor + accepted,
                                     drafts=drafts,
-                                    verified_token=emitted[-1],
+                                    verified_token=emitted[-1], evidence=evidence, terminal_match=hit_eos and accepted==len(emitted),
                                 )
                         self.counters["cudagraph_verify_passes"] += 1
                     else:
@@ -956,6 +1050,7 @@ class GeneralSpeculation:
                                     eos=eos,
                                     stop_on_eos=stop_on_eos,
                                     rng=getattr(u, "_sampling_rng", None),
+                                    relations=getattr(u, "_turn_relations", None), evidence=evidence,
                                 )
                                 draft_qs = None
                             else:
@@ -989,7 +1084,7 @@ class GeneralSpeculation:
                                         accepted=accepted,
                                         position=cursor + accepted,
                                         drafts=drafts,
-                                        verified_token=emitted[-1],
+                                        verified_token=emitted[-1], evidence=evidence, terminal_match=hit_eos and accepted==len(emitted),
                                         reject_row_logits=rej_lg,
                                         reject_hidden=rej_h,
                                         reject_out=rej_y,
@@ -1014,20 +1109,29 @@ class GeneralSpeculation:
                                     accepted=accepted,
                                     position=cursor + accepted,
                                     drafts=drafts,
-                                    verified_token=emitted[-1],
+                                    verified_token=emitted[-1], evidence=evidence, terminal_match=hit_eos and accepted==len(emitted),
                                 )
                         finally:
                             if use_fast_batched and fast_snap_mgr is not None:
                                 fast_snap_mgr.end_capture()
                         if routes is not None and depth:
                             routes.commit_capture(route_trace, keep)
+                    if history is not None:
+                        history.commit(keep)
                     if anchor_observer_only:
                         # Tentative rejected rows are not observations of the
                         # committed answer. The passive archive never changes p.
                         anchor.transform_logits(logits[:, :len(emitted), :], past, generated)
                     gate.record_forward(len(inputs), time.perf_counter()-t_forward)
                     if depth:
-                        gate.record_result(gate_src, min(depth, accepted+1), accepted, probs)
+                        judged = accepted if hit_eos and accepted == len(emitted) else min(depth, accepted+1)
+                        gate.record_result(gate_src, judged, accepted, probs)
+                        if net is not None and not hit_eos and draft_req == depth:
+                            elapsed_ms = (time.perf_counter()-t_draft)*1000
+                            if width and source == gate.SRC_MTP:
+                                net.close_planes(full_head, width, depth, elapsed_ms, len(emitted))
+                            net.verified(profile if source == gate.SRC_MTP else source,
+                                         depth, accepted, judged, elapsed_ms, evidence, probs)
                         self.counters["verified_batches"] += 1
                         self.counters["drafts_proposed"] += depth
                         self.counters["drafts_accepted"] += accepted
@@ -1042,7 +1146,7 @@ class GeneralSpeculation:
                         # The next token for the final committed hidden state is
                         # either the mismatch/bonus or the terminal accepted EOS.
                         next_tokens = inputs[1:keep]+[emitted[-1]]
-                        self.native.commit(kept_hidden, next_tokens)
+                        self.native.commit(kept_hidden, next_tokens, update_shortlist=compaction_store is None)
                         native_rows += keep
                     if anchor is not None:
                         anchor.on_step_committed(past, len(emitted))
@@ -1052,6 +1156,8 @@ class GeneralSpeculation:
                     all_ids.extend(emitted)
                     gen_history.extend(emitted)
                     picked = emitted[-1]
+                    if pause is not None:
+                        pause.commit(past, cursor)
                     yield {"kind": "tokens", "new_ids": emitted}
                 finally:
                     graph_session.close()
@@ -1059,6 +1165,8 @@ class GeneralSpeculation:
                 decode_s = time.perf_counter()-started
                 metrics = gate.summary()
                 metrics.update({key: self.counters[key]-before[key] for key in self.counters})
+                if getattr(u, "graph_attention", "sdpa") == "tiled":
+                    metrics["cudagraph_windows"] = list(graph_session.events)
                 q1_used = (self.counters.get("q1_batches", 0) - before.get("q1_batches", 0)) > 0
                 src_name = "native_mtp" if native_ready else ("q1_skeleton" if (self.mode == "q1" or q1_used) else "prompt_lookup")
                 metrics.update(source=src_name, native_head_rows=native_rows)

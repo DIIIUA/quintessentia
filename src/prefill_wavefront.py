@@ -105,6 +105,13 @@ def run_prefill_wavefront(engine, tokens, chunk_size, past=None, *,
                 mask = mask[None, None]
             masks.append(mask)
             offset += length
+        from src.binary_halving_q1 import _get_q1_prefill_scratch, q1_prefill_scope
+        if concurrent and chunk_size >= 8 and any(
+            getattr(module, "_is_binary_halving_q1_linear", False) for module in engine.model.modules()
+        ):
+            # Allocate on the caller before the event inherited by all three
+            # streams. Each layer will use only the slice owned by its stream.
+            _get_q1_prefill_scratch(device)
         root.record(caller)
         done = [root] * len(chunks)
         for s in streams:
@@ -148,8 +155,9 @@ def run_prefill_wavefront(engine, tokens, chunk_size, past=None, *,
                             marker = layers[i].register_forward_pre_hook(
                                 lambda _m, _a, ev=began, st=stream: ev.record(st))
                         try:
-                            out = layers[i](h, attention_mask=masks[c], position_ids=positions[c],
-                                            position_embeddings=rotations[c], past_key_values=past, use_cache=True)
+                            with q1_prefill_scope(h.size(-2), i % 3 if concurrent else None):
+                                out = layers[i](h, attention_mask=masks[c], position_ids=positions[c],
+                                                position_embeddings=rotations[c], past_key_values=past, use_cache=True)
                         finally:
                             if marker is not None:
                                 marker.remove()

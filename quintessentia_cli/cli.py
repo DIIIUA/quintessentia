@@ -412,6 +412,20 @@ def _add_engine_args(p: argparse.ArgumentParser) -> None:
         help="Open the live visual Quintessentia Desktop HUD window alongside CLI execution",
     )
     p.add_argument(
+        "--relation-mode", choices=("original", "develop"), default="original",
+        help="Keep ordinary model selection (default) or test turn-local structural relations in text generation",
+    )
+    p.add_argument(
+        "--graph-attention", choices=("sdpa", "tiled"),
+        default="tiled" if os.environ.get("QUINTESSENTIA_GRAPH_ATTENTION") == "tiled" else "sdpa",
+        help="Dense decode attention (QUINTESSENTIA_GRAPH_ATTENTION, default sdpa). "
+             "Tiled enables optional Triton BF16 GQA (16/4 heads, dim 256, SM80+). Rounding can change output.",
+    )
+    p.add_argument(
+        "--execution-feedback", choices=("off", "shadow", "active"), default="active",
+        help="Compare delivery and memory forecasts on actual demand. Shadow observes only. --rssf off disables control.",
+    )
+    p.add_argument(
         "--rssf",
         choices=("on", "off"),
         default="on",
@@ -604,6 +618,9 @@ def _engine_from_args(args: argparse.Namespace, *, doctor_preflight: dict | None
             lm_head_planes=getattr(args, "lm_head_planes", None),
             q1_kl_target=kl_target,
             enable_rssf_balance=(str(getattr(args, "rssf", "on") or "on").strip().lower() != "off"),
+            execution_feedback=getattr(args, "execution_feedback", "active"),
+            relation_mode=getattr(args, "relation_mode", "original"),
+            graph_attention=getattr(args, "graph_attention", "sdpa"),
             enable_token_ledger=bool(getattr(args, "token_ledger", True)),
             session_id=str(getattr(args, "session_id", "default") or "default"),
         )
@@ -2257,6 +2274,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     )
     _add_lang_arg(p_srv, lang=L)
     _add_engine_args(p_srv)
+    # A Desktop launcher may opt this process into develop via WSLENV.
+    # Explicit serve flags still win. Never change doctor, chat or bench.
+    if os.environ.get("QUINTESSENTIA_RELATION_MODE") == "develop":
+        p_srv.set_defaults(relation_mode="develop")
     p_srv.add_argument("--host", type=str, default="0.0.0.0", help=tr("Bind address (default: 0.0.0.0 for LAN)", "Адрес привязки (по умолчанию 0.0.0.0 для LAN)", lang=L))
     p_srv.add_argument("--advertise-host", type=str, default=None,
                        help=tr("LAN IPv4 published in passport and beacon (or QUINTESSENTIA_ADVERTISE_HOST)",

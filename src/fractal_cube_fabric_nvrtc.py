@@ -124,7 +124,11 @@ extern "C" __global__ void cube_puzzle_mirror_fabric_step_f32(
     int K   = proj_K[pid];
     int ng  = K >> 6; /* K / 64 */
     int k8  = K >> 3; /* K / 8  */
-    int shared_sc = proj_shared_scale[pid];
+    // Legacy 0/1 flags describe planar scales. A negative entry encodes
+    // the packet row stride in bytes. Adjacent packet zero/scale are BF16.
+    int layout = proj_shared_scale[pid];
+    int packet_stride = layout < 0 ? -layout : 0;
+    bool shared_sc = layout != 0;
 
     const unsigned char*  packed_lo = reinterpret_cast<const unsigned char*>(proj_packed_ptrs[pid]);
     const unsigned short* qscale    = reinterpret_cast<const unsigned short*>(proj_qscale_ptrs[pid]);
@@ -143,9 +147,10 @@ extern "C" __global__ void cube_puzzle_mirror_fabric_step_f32(
     /* 1. Evaluate 16 bits of this (8 x 64) Q1 cube per lane (read-only pretrained weights) */
     float d1 = 0.0f;
     if (valid_row) {
-        long long plane_byte_stride = (long long)N * k8;
+        long long plane_byte_stride = packet_stride ? k8 : (long long)N * k8;
+        int row_byte_stride = packet_stride ? packet_stride : k8;
         const unsigned short* b_u16 = reinterpret_cast<const unsigned short*>(
-            packed_lo + (long long)p * plane_byte_stride + (long long)row * k8 + (ct * 8)
+            packed_lo + (long long)p * plane_byte_stride + (long long)row * row_byte_stride + (ct * 8)
         );
         unsigned int bits16 = (unsigned int)b_u16[chunk4];
         const float* x_seg = x_rot + (ct * 64 + chunk4 * 16);
@@ -166,7 +171,8 @@ extern "C" __global__ void cube_puzzle_mirror_fabric_step_f32(
 
     /* 2. Intersect with shared assembly line (`line_spine`): start and next step meet on one line */
     if (chunk4 == 0 && valid_row) {
-        long long grp_idx = (long long)row * ng + ct;
+        long long grp_idx = packet_stride ? (long long)row * (packet_stride / 2) + 2 * ct
+                                         : (long long)row * ng + ct;
         long long plane_grp_stride = (long long)N * ng;
         float sv = shared_sc
             ? (bf16_to_f32(qscale[grp_idx]) * ldexpf(1.0f, -p))
@@ -450,7 +456,8 @@ class Projection3DCubeStage:
         self.proj_N = torch.tensor([int(l.out_features) for l in projs], dtype=torch.int32, device=dev)
         self.proj_K = torch.tensor([int(l.in_features) for l in projs], dtype=torch.int32, device=dev)
         self.proj_shared_scale = torch.tensor(
-            [1 if int(l.qscale.shape[0]) == 1 else 0 for l in projs], dtype=torch.int32, device=dev
+            [-int(l.packed_pkt.stride(0)) if l.packed_pkt is not None else int(l.qscale.shape[0] == 1)
+             for l in projs], dtype=torch.int32, device=dev
         )
 
     @torch.no_grad()
@@ -466,6 +473,8 @@ class Projection3DCubeStage:
         max_waves: int = 32,
     ) -> Tuple[List[torch.Tensor], Dict[str, object]]:
         """Execute autonomous GPU self-spawning across all 3D cubes in this stage until rest."""
+        if max_planes < 1 or any(max_planes > lin.packed_lo.shape[0] for lin in self.projs):
+            raise ValueError("Cube stage depth exceeds stored planes")
         dev = self.device
         nvcuda, fns = get_fabric_kernels(dev)
         x_f = x_1d.reshape(-1).to(device=dev, dtype=torch.float32)

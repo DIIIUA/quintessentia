@@ -880,7 +880,95 @@ extern "C" __global__ void mirror_fractal_ring_q1_step_f32(
 }
 """
 
+_MIRROR_CUDA_SOURCE += r"""
+// One CTA per short verification window. All threads see the same prefix.
+// Scratch, including speculative rows, is separate from committed history.
+__device__ __forceinline__ float develop_sum(float x, float* lane_sum) {
+    int t = threadIdx.x;
+    for (int k=16; k; k>>=1) x += __shfl_down_sync(0xffffffffu,x,k);
+    if ((t&31)==0) lane_sum[t/32]=x;
+    __syncthreads();
+    float y = (t&31)<8 ? lane_sum[t&31] : 0.f;
+    for (int k=4; k; k>>=1) y += __shfl_down_sync(0xffffffffu,y,k);
+    y = __shfl_sync(0xffffffffu,y,0);
+    __syncthreads();
+    return y;
+}
+
+extern "C" __global__ void develop_contact_bf16(
+    const float* a, const float* b, const unsigned short* x, const unsigned short* y,
+    const int* scores, int* lower, signed char* stage, float* d, unsigned short* out,
+    int rows, int width) {
+    __shared__ float sums[8];
+    __shared__ int state[3], prior[2];
+    const int t = threadIdx.x;
+    if (t<3) state[t] = scores[t];
+    for (int row=0; row<rows; ++row) {
+        int start=row*width;
+        if (t<2) prior[t]=lower[row*3+t];
+        __syncthreads();
+        float aa=0.f, bb=0.f, ab=0.f, dd=0.f;
+        for (int j=t; j<width; j+=256) {
+            int i=start+j;
+            float m=bf16_to_f32(y[i])-bf16_to_f32(x[i]);
+            d[i]=m;
+            aa+=a[i]*a[i]; bb+=b[i]*b[i]; ab+=a[i]*b[i]; dd+=m*m;
+        }
+        aa=develop_sum(aa,sums);
+        bb=develop_sum(bb,sums);
+        ab=develop_sum(ab,sums);
+        dd=develop_sum(dd,sums);
+        float alpha=aa>0.f ? ab/aa : 0.f;
+        float beta=bb>0.f ? ab/bb : 0.f;
+        float lp=0.f, lq=0.f, dp=0.f, dq=0.f;
+        for (int j=t; j<width; j+=256) {
+            int i=start+j;
+            float p=alpha*b[i], q=beta*a[i];
+            float ep=d[i]-p, eq=d[i]-q;
+            lp+=ep*ep; lq+=eq*eq; dp+=d[i]*p; dq+=d[i]*q;
+        }
+        lp=develop_sum(lp,sums);
+        lq=develop_sum(lq,sums);
+        dp=develop_sum(dp,sums);
+        dq=develop_sum(dq,sums);
+        bool valid=aa>0.f && bb>0.f && isfinite(aa) && isfinite(bb)
+                   && isfinite(lp) && isfinite(lq) && isfinite(dd);
+        int vote=valid && (lp<dd || lq<dd) ? int(lp>lq)-int(lp<lq) : 0;
+        bool local=state[0]>0, peer=prior[0] ? prior[0]>0 : local;
+        int transfer=local==peer ? 0 : (peer ? vote : -vote);
+        bool trust=state[1]>0, joint=prior[1] ? prior[1]>0 : trust;
+        int review=trust==joint ? 0 : (joint ? transfer : -transfer);
+        bool reverse=(state[2]>0 ? joint : trust) ? peer : local;
+        float loss=reverse ? lq : lp;
+        float gain=valid && dd>loss ? (dd-loss)/(dd+loss) : 0.f;
+        float scale=dd>0.f ? (reverse ? dq : dp)/dd : 0.f;
+        int invalid=0;
+        for (int j=t; j<width; j+=256) {
+            int i=start+j;
+            float p=reverse ? beta*a[i] : alpha*b[i];
+            unsigned short c=f32_to_bf16_rne(bf16_to_f32(y[i])+gain*(p-scale*d[i]));
+            invalid |= (c & 0x7f80u)==0x7f80u;
+            out[i]=gain>0.f ? c : y[i];
+        }
+        // All readers have finished using state before lane zero advances it.
+        if (__syncthreads_or(invalid)) {
+            for (int j=t; j<width; j+=256) out[start+j]=y[start+j];
+        }
+        if (t==0) {
+            signed char* dst=stage+row*6;
+            dst[0]=vote; dst[1]=transfer; dst[2]=review;
+            dst[3]=reverse; dst[4]=reverse!=local; dst[5]=reverse!=(trust?peer:local);
+            for(int k=0;k<3;++k) {
+                state[k]+=dst[k];
+                lower[row*3+k]+=dst[k];
+            }
+        }
+    }
+}
+"""
+
 _MIRROR_KERNEL_NAMES = (
+    b"develop_contact_bf16",
     b"mirror_equality_q1_gemv_f32",
     b"mirror_equality_balance_step_f32",
     b"mirror_uni_binding_q1_gemv_f32",
@@ -991,6 +1079,11 @@ def launch_mirror_equality_q1_gemv(
     nvcuda, fns = get_mirror_kernels(dev)
 
     x_c = x_bf16.contiguous()
+    # packed_pkt exposes strided views. This legacy kernel takes flat,
+    # plane-major pointers. Keep the backing tensors alive through launch.
+    packed_lo = packed_lo.contiguous()
+    qscale = qscale.contiguous()
+    qzero = qzero.contiguous()
     M, K = int(x_c.shape[0]), int(x_c.shape[1])
     N = int(y_out.shape[1])
     if M == 0 or N == 0:
@@ -1140,6 +1233,11 @@ def launch_mirror_uni_binding_q1_gemv(
     nvcuda, fns = get_mirror_kernels(dev)
 
     x_c = x_bf16.contiguous()
+    # packed_pkt exposes strided views. This legacy kernel takes flat,
+    # plane-major pointers. Keep the backing tensors alive through launch.
+    packed_lo = packed_lo.contiguous()
+    qscale = qscale.contiguous()
+    qzero = qzero.contiguous()
     M, K = int(x_c.shape[0]), int(x_c.shape[1])
     N = int(y_out.shape[1])
     if M == 0 or N == 0:
@@ -1248,6 +1346,11 @@ def launch_mirror_fractal_ring_q1_step(
     nvcuda, fns = get_mirror_kernels(dev)
 
     x_c = x_bf16.contiguous()
+    # packed_pkt exposes strided views. This legacy kernel takes flat,
+    # plane-major pointers. Keep the backing tensors alive through launch.
+    packed_lo = packed_lo.contiguous()
+    qscale = qscale.contiguous()
+    qzero = qzero.contiguous()
     M, K = int(x_c.shape[0]), int(x_c.shape[1])
     N = int(line_spine.shape[1])
     tiles_total = (N + 7) // 8

@@ -6,6 +6,7 @@ Closing the helper's stdin (including parent death) ends its C# watch loop.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -58,6 +59,8 @@ class HostCommitMonitor:
         self._cache_budgets = {}
         self._sample_lock = threading.Lock()
         self._sequence = 0
+        self._kv_inflight = 0
+        self._kv_since_sample = 0
 
     def start(self):
         from .host_memory_pool import is_wsl
@@ -81,6 +84,36 @@ class HostCommitMonitor:
             self.sample = {'commit_available': int(value['commit_available']), 'available': int(value['available'])}
             self.sampled_at = time.monotonic()
             self._sequence += 1
+            self._kv_since_sample = 0
+
+    @contextmanager
+    def kv_pin_credit(self, need, floor, guest_available):
+        """One WSL host sample can fund several K/V allocations, at most once.
+
+        None requests the original synchronous probe. False means insufficient
+        observed headroom. Do not hold the sample lock across a CUDA allocation.
+        """
+        allowed = None
+        with self._sample_lock:
+            sample = self.sample
+            # Two polling periods. Cache eviction telemetry tolerates older
+            # measurements, admission of a new pinned allocation does not.
+            if (sample is not None and not self._stop.is_set()
+                    and 0 <= time.monotonic() - self.sampled_at <= 1.0):
+                host = min(sample['available'], sample['commit_available'])
+                remaining = host - self._kv_inflight - self._kv_since_sample
+                allowed = min(remaining, guest_available) >= floor + need
+                if allowed:
+                    self._kv_inflight += need
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self._sample_lock:
+                    self._kv_inflight -= need
+                    # A sample acquired mid-allocation may not yet include it.
+                    # Charge it through the next reading even on partial failure.
+                    self._kv_since_sample += need
 
     def _native(self):
         from .host_memory_pool import _windows_memory

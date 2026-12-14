@@ -5,7 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from src.binary_halving_q1 import AirLLMLazyBinaryHalvingRunner, LazyMoEBinaryHalvingCache
+from src.binary_halving_q1 import (
+    AirLLMLazyBinaryHalvingRunner, LazyMoEBinaryHalvingCache,
+    _pkt_dims_from_dict, carve_q1_cubes_incremental,
+)
 from src.q1_cube_engine import Q1RoleCycleArena
 from src.streaming_cube_survey import StreamingCubeSurvey, projection_prefix_errors
 from test_quintessentia_cube_blueprint import _ToyCausalLM
@@ -129,20 +132,84 @@ def test_measured_expert_prefixes_control_storage_and_execution():
         lambda li, eid: (gu, dn), num_layers=1, num_experts=2,
         device=torch.device('cpu'), store_cubes=16, root_bits=16,
         expert_cubes={(0, 0): (3, 5)}, cache_on_gpu=False, max_cache_bytes=0)
+    def check_projection(tensors, weight, depth):
+        # Independently carve the legacy representation. Matching byte geometry
+        # alone cannot detect a plane offset or swapped zero/scale in a packet.
+        reference, _ = carve_q1_cubes_incremental(weight, depth, root_bits=16)
+        assert reference["packed_lo"].shape[0] == depth
+        assert _pkt_dims_from_dict(tensors) == (64, depth)
+        assert tensors["packed_pkt"].shape == (weight.shape[0], 8 * depth + 8)
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        for requested in (1, depth, 16):
+            out = cache._run_proj(x, tensors, requested)
+            expected = cache._run_proj(x, reference, min(depth, requested))
+            assert out.shape == (2, weight.shape[0])
+            assert bool(torch.isfinite(out).all())
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
     try:
         gt, dt = cache._get_or_carve(0, 0)
-        assert gt['packed_lo'].shape[0] == 3
-        assert dt['packed_lo'].shape[0] == 5
+        check_projection(gt, gu, 3)
+        check_projection(dt, dn, 5)
         assert cache.total_cubes_carved == 8
-        out = cache._run_proj(torch.randn(2, 64, dtype=torch.bfloat16), gt, 16)
-        assert out.shape == (2, 128)
-        assert bool(torch.isfinite(out).all())
         # A route absent from calibration retains every leaf, rather than
         # being excluded or silently assigned the old fixed depth of four.
-        unseen, _ = cache._get_or_carve(0, 1)
-        assert unseen['packed_lo'].shape[0] == 16
+        unseen, unseen_down = cache._get_or_carve(0, 1)
+        check_projection(unseen, gu, 16)
+        check_projection(unseen_down, dn, 16)
+        assert cache.total_cubes_carved == 40
     finally:
         cache.close()
+
+
+@pytest.mark.parametrize("rest", [False, True])
+@pytest.mark.parametrize("stage", ["ready", "future", "failed"])
+def test_expert_batch_reader_does_not_duplicate_lookahead_or_change_result(rest, stage):
+    from concurrent.futures import Future
+    torch.manual_seed(321)
+    weights = [(torch.randn(128, 64, dtype=torch.bfloat16) * .03,
+                torch.randn(64, 64, dtype=torch.bfloat16) * .03) for _ in range(3)]
+    reads, batches = [], []
+
+    def read(layer, eid):
+        reads.append((layer, eid))
+        return weights[eid]
+
+    def batch(layer, eids):
+        batches.append((layer, list(eids)))
+        return {eid: weights[eid] for eid in eids}
+
+    kwargs = dict(num_layers=2, num_experts=3, device=torch.device("cpu"),
+                  store_cubes=5, root_bits=16, cache_on_gpu=False, max_cache_bytes=0,
+                  expert_cubes={(1, 0): (3, 5)}, expert_rest_min=2,
+                  expert_rest_tol=0.1 if rest else None)
+    args = (1, torch.randn(1, 64, dtype=torch.bfloat16), torch.tensor([[0, 1]]),
+            torch.tensor([[.75, .25]]), torch.nn.functional.silu)
+    control = LazyMoEBinaryHalvingCache(lambda layer, eid: weights[eid], **kwargs)
+    cache = LazyMoEBinaryHalvingCache(read, expert_batch_reader=batch, **kwargs)
+    try:
+        # Predict one real expert and one which the router will not select.
+        cache._pregating_ready[(1, 2)] = cache._pregate_worker((1, 2))
+        if stage == "ready":
+            cache._pregating_ready[(1, 0)] = cache._pregate_worker((1, 0))
+        else:
+            future = Future()
+            if stage == "failed":
+                future.set_exception(OSError("speculative read failed"))
+            else:
+                future.set_result(cache._pregate_worker((1, 0)))
+            cache._pregating_futures[(1, 0)] = future
+        expected = control.forward_layer_moe(*args)
+        actual = cache.forward_layer_moe(*args)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert batches == [(1, [1])]
+        assert reads == [(1, 2), (1, 0)]
+        assert cache.pregating_hits == int(stage != "failed")
+        assert cache.expert_calls == 2 and cache.expert_cubes_executed == 9
+        assert cache.unique_experts_carved == {(1, 0), (1, 1)}
+    finally:
+        cache.close()
+        control.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
@@ -169,9 +236,18 @@ def test_cold_B_prepares_cubes_before_handoff_without_recarving_in_A(monkeypatch
                 outputs.append(model(torch.tensor([[1,2,3,4]],device='cuda')).detach().clone())
                 torch.cuda.synchronize()
                 if relay:
-                    assert runner.stats()['relay']['gpu_prepares'] == 2
+                    # The two cold layers are followed by a cached H2D of
+                    # layer 0 for the next token. A third carve is a failure.
+                    stat = runner.stats()['relay']
+                    assert stat['disk_prepares'] == stat['handoffs'] == 2
+                    assert stat['cache_prepares'] == 1
+                    assert stat['gpu_prepares'] == 3
+                    assert runner._relay_layer == 0
                     assert len(calls) == 10
                     assert all(name.startswith('quintessentia-cube-B') for name in calls)
+                    again = model(torch.tensor([[1,2,3,4]],device='cuda'))
+                    assert torch.equal(outputs[-1], again)
+                    assert len(calls) == 10
             finally:
                 runner.close()
         assert torch.equal(outputs[0], outputs[1])

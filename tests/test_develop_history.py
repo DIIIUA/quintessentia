@@ -1,0 +1,197 @@
+"""Control the previous evidence without changing any current input or weight."""
+import pytest
+import torch
+
+from src.develop_history import DevelopHistory, choose_rule, compare_moves
+from src.develop_state import DevelopState
+from test_pause_resume import engine, MESSAGES, OPTIONS
+from quintessentia_cli.unified_runtime import GenerationCancelled
+
+
+def sample(moves):
+    y = torch.tensor([moves], dtype=torch.float32)
+    a = torch.tensor([1., 0.]).expand_as(y)
+    b = torch.tensor([1., 1.]).expand_as(y)
+    return a, b, torch.zeros_like(y), y
+
+
+def run(h, moves, keep=None):
+    tensors = sample(moves)
+    h.begin(tensors[-1])
+    _, result = h.step(0, *tensors)
+    h.commit(len(moves) if keep is None else keep)
+    return result
+
+
+def test_held_out_evidence_changes_next_move_then_can_be_revoked():
+    # p=(1,1), q=(.5,0). A perfect match has no transverse correction.
+    p, q, test = (1.,1.), (.5,0.), (.5,.1)
+    first = DevelopHistory(1, 8, "cpu", park=True)
+    second = DevelopHistory(1, 8, "cpu", park=True)
+    run(first, [q, q])
+    run(second, [p, p])
+    before = first.snapshot(2)
+    left, right = run(first, [test]), run(second, [test])
+    assert not torch.equal(left, right)
+    assert torch.equal(right, sample([test])[-1])
+    assert torch.allclose(((left-right)*right).sum(), torch.tensor(0.), atol=1e-7)
+    run(first, [p,p,p,p])
+    assert torch.equal(run(first, [test]), right)
+    assert torch.equal(before, first.snapshot(8)[:2])
+    assert first.cursor == 8
+
+
+def test_policy_compares_a_local_rule_to_advice_about_that_rule():
+    # A peer favors q. The local predictor favors p. Peer trust is positive,
+    # local trust negative. Change *only* previously measured second-order evidence.
+    lower = torch.tensor([[1,1,0]], dtype=torch.int32)
+    def apply(past, movement):
+        return compare_moves(*sample([movement]), torch.tensor(past, dtype=torch.int32), lower)
+    a, b = [0,-1,0], [0,-1,1]
+    assert torch.equal(apply(a, (.5,.1))[1], sample([(.5,.1)])[-1])
+    _, result, evidence, effects = apply(b, (.5,.1))
+    assert not torch.equal(result, sample([(.5,.1)])[-1])
+    assert evidence.tolist() == [[1,1,1]]
+    assert effects.tolist() == [[True,True,True]]
+    # A contrary outcome makes the same transfer lose its authority.
+    _, _, contrary, _ = apply(b, (1.,1.))
+    assert contrary.tolist() == [[-1,-1,-1]]
+    revoked = (torch.tensor(b)+contrary[0]).tolist()
+    assert torch.equal(apply(revoked, (.5,.1))[1], apply(a, (.5,.1))[1])
+    # Current outcomes never choose their own rule.
+    for future in (-1,0,1):
+        assert choose_rule(torch.tensor([future]), torch.tensor(b), lower)[0].item()
+
+
+def test_chunking_rejected_suffix_and_branch_replay_are_causal():
+    moves = [(.5,.1),(1.,.7),(.5,.2),(.4,.1),(.6,0.),(1.,1.),(0.,0.)]
+    whole = DevelopHistory(1, 8, "cpu", park=True)
+    expected = run(whole, moves)
+    split = DevelopHistory(1, 4, "cpu", park=True)
+    # A draft proposed the opposite suffix, which the verifier rejected.
+    head = run(split, moves[:2]+[(1.,1.)]*2, keep=2)
+    assert torch.equal(split.snapshot(2), whole.snapshot(7)[:2])
+    tail = torch.cat([run(split, [row]) for row in moves[2:]], 1)
+    assert torch.equal(torch.cat([head[:,:2], tail],1), expected)
+    assert torch.equal(split.snapshot(7), whole.snapshot(7))
+    restored = DevelopHistory(1, 8, "cpu", prefix=whole.snapshot(7)[:2], park=True)
+    assert torch.equal(run(restored, moves[2:]), expected[:,2:])
+    assert torch.equal(restored.state, whole.state)
+    with pytest.raises(ValueError):
+        restored.snapshot(6)
+
+
+def test_scale_permutation_and_absent_information():
+    xs = sample([(.5,.1),(.7,.3),(1.,1.)])
+    state = torch.tensor([1,1,1], dtype=torch.int32)
+    lower = torch.zeros(3,3,dtype=torch.int32)
+    _, a, votes, _ = compare_moves(*xs, state, lower)
+    _, b, rotated, _ = compare_moves(*(x.flip(-1)*2 for x in xs), state, lower)
+    assert torch.equal(votes, rotated)
+    torch.testing.assert_close(a.flip(-1)*2, b)
+    for old in [xs[0]*0, xs[0]*float('nan')]:
+        _, b, votes, _ = compare_moves(old,*xs[1:],state,lower)
+        assert torch.equal(b,xs[-1]) and not votes.any()
+
+
+def test_real_decoder_before_head_across_new_participants_and_clean_restart():
+    from transformers import LlamaConfig, AutoModelForCausalLM
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(22)
+        model = AutoModelForCausalLM.from_config(LlamaConfig(
+            vocab_size=259, hidden_size=64, intermediate_size=128, num_hidden_layers=10,
+            num_attention_heads=2, num_key_value_heads=2)).eval()
+        prompt = torch.randint(1,255,(1,256))
+        probe = torch.tensor([[257,258]])
+    @torch.no_grad()
+    def execute(ids, prefix=None):
+        state = DevelopState(model)
+        state.enable_history(256, "cpu", park=True, prefix=prefix)
+        state.install()
+        readings = []
+        handle = model.lm_head.register_forward_pre_hook(lambda m,a: readings.append(a[0].clone()))
+        try:
+            out = model(input_ids=ids).logits
+            h = state.history
+            h.commit(ids.shape[1])
+            return h.snapshot(h.cursor), readings[0], out
+        finally:
+            handle.remove()
+            state.close()
+    evidence, _, _ = execute(prompt)
+    assert evidence[:,:,0].abs().sum() and evidence[:,:,1].abs().sum()
+    _, original, logits = execute(probe)
+    _, learned, changed = execute(probe, evidence)
+    assert not torch.equal(original, learned)
+    assert not torch.equal(logits, changed)
+    assert torch.equal(execute(probe)[1], original)
+
+
+def test_pause_restores_only_verified_history_and_mode(engine):
+    options = dict(OPTIONS, relation_mode="develop")
+    with pytest.raises(GenerationCancelled):
+        list(engine.stream_chat(MESSAGES, pause_id="step",
+             cancel_check=lambda: getattr(getattr(engine, "_pause_point", None), "cursor", 0) >= 32, **options))
+    cache = engine._paused_turn.cache
+    prefix = cache.develop_prefix.clone()
+    assert len(prefix) == len(cache.fed) == 32
+    assert engine._develop_history is None
+    end = list(engine.stream_chat(MESSAGES,resume_id="step",**options))[-1]
+    stats = end["metrics"]["relations"]["history"]
+    assert stats["restored_positions"] == 32
+    assert stats["committed_positions"] + 32 == len(engine.session.fed)
+    assert torch.equal(prefix,engine.session.develop_prefix[:32])
+    assert engine._develop_history is None
+    if engine.session.can_truncate_parked_prefix():
+        assert engine.session.truncate_parked_prefix(17)
+        assert torch.equal(prefix[:17],engine.session.develop_prefix)
+    engine.reset_session()
+    assert engine.session.develop_prefix is None
+    end = list(engine.stream_chat(MESSAGES,**options))[-1]
+    assert end["metrics"]["relations"]["history"]["restored_positions"] == 0
+
+
+def test_automatic_pause_reuse_cannot_cross_modes(engine):
+    with pytest.raises(GenerationCancelled):
+        list(engine.stream_chat(MESSAGES, pause_id="dev", relation_mode="develop",
+             cancel_check=lambda: getattr(getattr(engine, "_pause_point", None), "cursor", 0) >= 32, **OPTIONS))
+    output = list(engine.stream_chat(MESSAGES,relation_mode="original",**OPTIONS))[-1]
+    assert output["metrics"]["cached_prefix_tokens"] == 0
+    assert engine.session.develop_prefix is None
+    assert engine._paused_turn is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("n,width", [(1, 63), (4, 4096), (8, 257)])
+def test_fused_bf16_matches_reference_and_graph_replay(n, width):
+    gen = torch.Generator().manual_seed(813)
+    def inputs():
+        return [torch.randn((1,n,width), generator=gen).to("cuda",dtype=dt)
+                for dt in (torch.float32,torch.float32,torch.bfloat16,torch.bfloat16)]
+    values = inputs()
+    stream = torch.cuda.Stream()
+    h = DevelopHistory(1, n, "cuda", park=True)
+    assert h.kernel is not None, h.kernel_error
+    h.state[0].copy_(torch.tensor([1,1,1], device="cuda"))
+    def body():
+        h.begin(values[-1])
+        h.lower.fill_(-1)
+        return h.step(0,*values)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        body()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        d, result = body()
+    for _ in range(3):
+        for dest, src in zip(values, inputs()):
+            dest.copy_(src)
+        expected = compare_moves(*values, h.state[0], torch.full_like(h.lower,-1))
+        graph.replay()
+        torch.testing.assert_close(d, expected[0])
+        torch.testing.assert_close(result.float(),expected[1].float(),rtol=.008,atol=1.e-5)
+        assert torch.equal(h.stage[0,:,:3], expected[2])
+        assert torch.equal(h.stage[0,:,3:], expected[3])
+        h.commit(1)
+    assert h.cursor == 3

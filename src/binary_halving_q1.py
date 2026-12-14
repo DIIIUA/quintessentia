@@ -15,6 +15,8 @@ import os
 import threading
 import time
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -267,6 +269,19 @@ def halve_weight_to_q1_tree(
 _DIFF_Q1_GEMV_FN: Optional[Callable[..., Any]] = None
 _Q1_PREFILL_SCRATCH: Dict[int, torch.Tensor] = {}
 _Q1_PREFILL_SCRATCH_ELEMS = 16 * 1024 * 1024  # 32 MiB reusable BF16 tile buffer across all Q1 layers
+_PREFILL_SCOPE = ContextVar("q1_prefill_scope", default=(0, None))
+
+
+@contextmanager
+def q1_prefill_scope(rows: int, lane: Optional[int] = None):
+    """Mark a prompt continuation or one of three concurrent Llama streams."""
+    if lane is not None and lane not in (0, 1, 2):
+        raise ValueError("Invalid scratch lane")
+    token = _PREFILL_SCOPE.set((rows, lane))
+    try:
+        yield
+    finally:
+        _PREFILL_SCOPE.reset(token)
 
 
 def _get_q1_prefill_scratch(device: torch.device) -> torch.Tensor:
@@ -275,6 +290,12 @@ def _get_q1_prefill_scratch(device: torch.device) -> torch.Tensor:
     if buf is None or buf.device != device or int(buf.numel()) < _Q1_PREFILL_SCRATCH_ELEMS:
         buf = torch.empty((_Q1_PREFILL_SCRATCH_ELEMS,), dtype=torch.bfloat16, device=device)
         _Q1_PREFILL_SCRATCH[dev_idx] = buf
+    _, lane = _PREFILL_SCOPE.get()
+    if lane is not None:
+        # Concurrent streams must not unpack different weights into the same
+        # storage. Split the existing budget, keeping tile addresses aligned.
+        width = (buf.numel() // (3 * 256)) * 256
+        return buf.narrow(0, lane * width, width)
     return buf
 
 
@@ -519,6 +540,11 @@ class BinaryHalvingQ1Linear(nn.Module):
 
     def weight_bytes(self, cubes: Optional[int] = None) -> int:
         p = self.active_cubes if cubes is None else int(cubes)
+        if self.packed_pkt is not None:
+            from src.quintessentia_q1_cube_nvrtc import q1_pkt_row_bytes
+            return (self.out_features * q1_pkt_row_bytes(self.in_features, p)
+                    + 2 * (self.out_features + self.in_features)
+                    + (2 * self.out_features if self.bias is not None else 0))
         lo_per_cube = self.out_features * (self.in_features // 8)
         sc_per_plane = self.out_features * (self.in_features // self.group_size) * 2
         n_sc_planes = 1 if int(self.qscale.shape[0]) == 1 else p
@@ -533,17 +559,35 @@ class BinaryHalvingQ1Linear(nn.Module):
         return (self.weight_bytes(cubes) * 8.0) / float(self.in_features * self.out_features)
 
     @torch.no_grad()
-    def reconstruct_weight(self, cubes: Optional[int] = None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    def reconstruct_weight(self, cubes: Optional[int] = None, dtype: torch.dtype = torch.float32,
+                           *, plane_cut=None, row_range=None) -> torch.Tensor:
         p_use = self.active_cubes if cubes is None else max(1, min(self.root_bits, int(cubes)))
         n, k = self.out_features, self.in_features
+        start, stop = row_range if row_range is not None else (0, n)
+        if not 0 <= start < stop <= n:
+            raise ValueError("Invalid Q1 reconstruction row range")
+        if p_use > self._stored_planes:
+            raise ValueError("Reconstruction requested more planes than stored")
+        if plane_cut is not None:
+            plane_cut.validate(p_use, n, k)
+            if not start <= plane_cut.row < plane_cut.row + plane_cut.side <= stop:
+                raise ValueError("Cut must be inside the selected rows")
+        n = stop - start
         ng = k // self.group_size
-        u = self.qzero.to(torch.float32).unsqueeze(-1).expand(n, ng, self.group_size).reshape(n, k).clone()
+        u = self.qzero[start:stop].to(torch.float32).unsqueeze(-1).expand(n, ng, self.group_size).reshape(n, k).clone()
+        scales = self.qscale[:, start:stop]
         for p in range(p_use):
-            s_f = _unpack_sign_bits_f32(self.packed_lo[p]).reshape(n, ng, self.group_size)
-            u.add_((s_f * _plane_scale_f32(self.qscale, p).unsqueeze(-1)).reshape(n, k))
+            s_f = _unpack_sign_bits_f32(self.packed_lo[p, start:stop])
+            if plane_cut is not None and p == plane_cut.plane:
+                # Research-only reconstruction. Keep scale, zero and FWHT
+                # coordinates fixed, and never write into shared packed data.
+                i, j, d = plane_cut.row - start, plane_cut.column, plane_cut.side
+                s_f[i:i+d, j:j+d] = plane_cut.assemble(self.packed_lo)
+            s_f = s_f.reshape(n, ng, self.group_size)
+            u.add_((s_f * _plane_scale_f32(scales, p).unsqueeze(-1)).reshape(n, k))
         if self.use_fwht:
             w = fwht_block(u, self.group_size)
-            w = w * self.row_scale.to(torch.float32).unsqueeze(1) * self.col_scale.to(torch.float32).unsqueeze(0)
+            w = w * self.row_scale[start:stop].to(torch.float32).unsqueeze(1) * self.col_scale.to(torch.float32).unsqueeze(0)
         else:
             w = u
         return w.to(dtype)
@@ -685,6 +729,17 @@ class BinaryHalvingQ1Linear(nn.Module):
                 base_tol=self.micro_agent_tol, bias=self.bias)
             self.micro_agent_calls += 1
             return y_out
+        if (0 < flat.shape[0] < 8 and flat.shape[0] == _PREFILL_SCOPE.get()[0]
+                and self.layer_idx >= 0 and self.proj_name != "lm_head"
+                and self.mirror_diff_tol is None and self.micro_agent_tol is None
+                and self.group_size in (16, 32, 64)
+                and self.in_features <= _Q1_PREFILL_SCRATCH_ELEMS
+                and (flat.device.index or 0) in _Q1_PREFILL_SCRATCH):
+            # A short prompt tail must not quantize X to INT8 merely because
+            # the scheduler split the prompt here. Pad only this projection.
+            # The KV cache and attention see exactly the original rows.
+            padded = F.pad(flat, (0, 0, 0, 8 - flat.shape[0]))
+            return self._forward_cuda_prefill_gemm(padded, p_use)[:flat.shape[0]]
         if flat.shape[0] >= 8:
             if self.in_features <= _Q1_PREFILL_SCRATCH_ELEMS and self.group_size in (16, 32, 64):
                 return self._forward_cuda_prefill_gemm(flat, p_use)
@@ -892,7 +947,12 @@ class BinaryHalvingQ1Linear(nn.Module):
                         self.seed_mirror_anchor(flat[0], y[0])
                     return y.view(*x.shape[:-1], self.out_features)
                 y = self._forward_cuda_fast(flat, p_use)
-                if flat.shape[0] > 0:
+                # A fixed packet does not make the INT8 activation transform
+                # linear. Never inherit a short DP4A batch as a K6 anchor.
+                # At zero tolerance the tiled BF16 path is distinct too.
+                if flat.shape[0] and (self.mirror_diff_tol <= 0 or flat.shape[0] < 8):
+                    self.clear_mirror_anchor()
+                elif flat.shape[0] > 0:
                     # CRITICAL: .clone() copies ONLY the 1-row anchor (~8-24 KiB) instead of
                     # pinning the entire [M, K]/[M, N] prefill activation tensor (~2+ GiB across 248 projections)!
                     self.seed_mirror_anchor(flat[-1], y[-1])
@@ -1644,7 +1704,7 @@ class IncrementalCubeCarver:
         max_cubes: int,
         *,
         min_cubes: int = 3,
-        mirror_tol: float = 0.045,
+        mirror_tol: float = 0.0,
         balance_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, torch.Tensor], BinaryHalvingTreeMeta, int, float]:
         """Pure-math M0 Mirror Equality trunk carver (dead M0 SCALE_BREAK branch removed after audit)."""
@@ -1656,7 +1716,6 @@ class IncrementalCubeCarver:
             else float(self._rem.pow(2).sum().sqrt().item())
         ) + 1e-8
         rem_rel = 1.0
-        prev_rem_rel: Optional[float] = None
 
         while len(self._carved_lo) < target_max:
             p = len(self._carved_lo)
@@ -1672,25 +1731,13 @@ class IncrementalCubeCarver:
             self._carved_sc.append(scale_bf16)
             self._carved_paths.append(path)
 
-            if (p + 1) >= target_min and mirror_tol > 0.0:
+            if (p + 1) >= target_min and (mirror_tol > 0.0 or p+1 == target_max):
                 n_rem, n_step = torch.stack(
                     [self._rem.pow(2).sum().sqrt(), step_t.pow(2).sum().sqrt()]
                 ).tolist()
                 rem_rel = n_rem / ref_n
                 step_rel = n_step / ref_n
-                rel_gain = (
-                    max(0.0, prev_rem_rel - rem_rel) / (prev_rem_rel + 1e-12)
-                    if prev_rem_rel is not None
-                    else 1.0
-                )
-                exact_converged = (rem_rel <= mirror_tol and step_rel <= mirror_tol)
-                plateau_converged = (
-                    prev_rem_rel is not None
-                    and rem_rel <= (2.5 * mirror_tol)
-                    and rel_gain <= 0.12
-                )
-                prev_rem_rel = rem_rel
-                if exact_converged or plateau_converged:
+                if rem_rel <= mirror_tol and step_rel <= mirror_tol:
                     break
 
         k_opt = len(self._carved_lo)
@@ -1726,7 +1773,7 @@ def carve_trunk_mirror_q1(
     max_cubes: int,
     *,
     min_cubes: int = 3,
-    mirror_tol: float = 0.045,
+    mirror_tol: float = 0.0,
     root_bits: int = 8,
     group_size: int = 64,
     use_fwht: bool = True,
@@ -1782,26 +1829,13 @@ def carve_trunk_mirror_q1(
 
         k_opt = target_max
         rem_rel = 1.0
-        prev_rem_rel: Optional[float] = None
         for p in range(target_max):
             n_rem = math.sqrt(max(0.0, float(vals[2 + p])))
             n_step = 8.0 * float(2.0 ** (-p)) * qs_norm
             rem_rel = n_rem / ref_n
             step_rel = n_step / ref_n
             if (p + 1) >= target_min and mirror_tol > 0.0:
-                rel_gain = (
-                    max(0.0, prev_rem_rel - rem_rel) / (prev_rem_rel + 1e-12)
-                    if prev_rem_rel is not None
-                    else 1.0
-                )
-                exact_converged = (rem_rel <= mirror_tol and step_rel <= mirror_tol)
-                plateau_converged = (
-                    prev_rem_rel is not None
-                    and rem_rel <= (2.5 * mirror_tol)
-                    and rel_gain <= 0.12
-                )
-                prev_rem_rel = rem_rel
-                if exact_converged or plateau_converged:
+                if rem_rel <= mirror_tol and step_rel <= mirror_tol:
                     k_opt = p + 1
                     break
 
@@ -2079,6 +2113,25 @@ def _tensor_dict_bytes(d: Dict[str, torch.Tensor]) -> int:
 
 def _align16(n: int) -> int:
     return (int(n) + 15) & ~15
+
+
+def _streamed_layer_bound(layer, spec, group_size, use_fwht):
+    """Account for interleaved packet padding and every aligned DMA segment."""
+    from src.quintessentia_q1_cube_nvrtc import q1_pkt_row_bytes
+    size = 0
+    for k, n, bias, depth in spec["linear_map"].values():
+        if use_fwht and group_size == 64:
+            size += _align16(n * q1_pkt_row_bytes(k, depth))
+        else:
+            size += _align16(depth * n * (k // 8)) + 2 * _align16(2 * n * (k // group_size))
+        size += _align16(2 * k) + _align16(2 * n)
+        if bias:
+            size += _align16(2 * n)
+    for field, get in (("other_params", layer.get_parameter), ("other_buffers", layer.get_buffer)):
+        for name, _ in spec[field]:
+            tensor = get(name)
+            size += _align16(tensor.numel() * tensor.element_size())
+    return size
 
 
 def _pkt_dims_from_dict(t: Dict[str, torch.Tensor]) -> Tuple[int, int]:
@@ -2519,13 +2572,8 @@ class LazyMoEBinaryHalvingCache:
                 if router_weight >= thresh:
                     return max(1, min(self.store_cubes, int(cubes)))
             return 1
-        if self.feedback_mode == "mirror_scales":
-            from src.mirror_scales_v4 import mirror_cube_depth_math
-            rw = max(0.0, float(router_weight))
-            p_body = rw / max(float(max_router_weight), rw, 1e-12)
-            p_tail = rw / max(float(total_router_weight), rw, 1e-12)
-            min_k = min(3, self.store_cubes)
-            return mirror_cube_depth_math(p_body, p_tail, min_k=min_k, max_k=self.store_cubes)
+        # A router coefficient scales the expert output. It says nothing
+        # about the error of individual planes inside that expert.
         return self.store_cubes
 
     def _ensure_own_l3(self) -> Any:
@@ -2638,6 +2686,38 @@ class LazyMoEBinaryHalvingCache:
                         budget_submits -= 1
                     except RuntimeError:
                         break
+
+    def _read_unstaged_experts(
+        self, layer_idx: int, eids: List[int],
+    ) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+        """Batch-read only actual router selections without a delivery in progress.
+
+        _get_or_carve consumes the staged payload and falls back to the regular
+        reader if a prediction failed. Never wait for I/O under the staging lock.
+        """
+        if self.expert_batch_reader is None:
+            return {}
+        layer = int(layer_idx)
+        with self._pregating_lock:
+            pending = [eid for eid in eids
+                       if (layer, eid) not in self._pregating_ready
+                       and (layer, eid) not in self._pregating_futures]
+        l3 = self._active_l3()
+        missing = [eid for eid in pending
+                   if (layer, eid) not in self._lru
+                   and (layer, eid) not in self._host_lru
+                   and not (l3 is not None and l3.contains((layer, eid)))]
+        return self.expert_batch_reader(layer, missing) if missing else {}
+
+    def discard_pregating(self) -> None:
+        """Forget speculative staging only. In-flight readers own their inputs
+        and return a value, they cannot publish back into these maps."""
+        with self._pregating_lock:
+            pending = tuple(self._pregating_futures.values())
+            self._pregating_futures.clear()
+            self._pregating_ready.clear()
+        for fut in pending:
+            fut.cancel()
 
     def _take_pregated(self, key: Tuple[int, int]) -> Optional[Tuple[str, Any, Any, int]]:
         fut = None
@@ -2845,9 +2925,7 @@ class LazyMoEBinaryHalvingCache:
             sinkhorn_iters=self.sinkhorn_iters,
         )
         del gu_raw, dn_raw, gu_gpu, dn_gpu
-        if not self.moe_fabric and self.use_fwht and self.group_size == 64:
-            gu_t = _pack_q1_dict_in_place(gu_t, group_size=self.group_size, use_fwht=self.use_fwht)
-            dn_t = _pack_q1_dict_in_place(dn_t, group_size=self.group_size, use_fwht=self.use_fwht)
+        gu_t, dn_t = self._pack_expert_pair(gu_t, dn_t)
         self.unique_experts_carved.add(key)
         self.total_cubes_carved += gu_depth + dn_depth
 
@@ -2855,6 +2933,15 @@ class LazyMoEBinaryHalvingCache:
         self._put_primary(key, gu_t, dn_t, entry_bytes)
 
         return gu_t, dn_t
+
+    def _pack_expert_pair(self, gu_t, dn_t):
+        # Layout selects the projection kernel. Delivery must not change its arithmetic.
+        if self.moe_fabric:
+            return gu_t, dn_t
+        return (
+            _pack_q1_dict_in_place(gu_t, group_size=self.group_size, use_fwht=self.use_fwht),
+            _pack_q1_dict_in_place(dn_t, group_size=self.group_size, use_fwht=self.use_fwht),
+        )
 
     @torch.no_grad()
     def _run_proj(self, x: torch.Tensor, t: Dict[str, Any], p_use: int) -> torch.Tensor:
@@ -2976,6 +3063,7 @@ class LazyMoEBinaryHalvingCache:
                     use_fwht=self.use_fwht, sinkhorn_iters=self.sinkhorn_iters,
                 )
                 del gu_raw, dn_raw, gu_gpu, dn_gpu
+                gu_t, dn_t = self._pack_expert_pair(gu_t, dn_t)
                 entry_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
                 ready = torch.cuda.Event(enable_timing=False)
                 ready.record(self._expert_relay_stream)
@@ -2998,6 +3086,7 @@ class LazyMoEBinaryHalvingCache:
                 use_fwht=self.use_fwht, sinkhorn_iters=self.sinkhorn_iters,
             )
             del gu_raw, dn_raw
+            gu_t, dn_t = self._pack_expert_pair(gu_t, dn_t)
             entry_b = _tensor_dict_bytes(gu_t) + _tensor_dict_bytes(dn_t)
             self._expert_relay.publish_prepared(
                 ("carved", gu_t, dn_t, entry_b, gu_depth, dn_depth),
@@ -3161,15 +3250,7 @@ class LazyMoEBinaryHalvingCache:
 
             sorted_eids = sorted(by_exp)
             use_relay = self._expert_relay is not None
-            prefetched_map: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-            if (not use_relay) and self.expert_batch_reader is not None:
-                missing_eids = [
-                    eid
-                    for eid in sorted_eids
-                    if (int(layer_idx), int(eid)) not in self._lru and (int(layer_idx), int(eid)) not in self._host_lru
-                ]
-                if missing_eids:
-                    prefetched_map = self.expert_batch_reader(int(layer_idx), missing_eids)
+            prefetched_map = {} if use_relay else self._read_unstaged_experts(layer_idx, sorted_eids)
 
             if use_relay and sorted_eids:
                 self._prepare_expert_relay(layer_idx, sorted_eids[0])
@@ -3217,7 +3298,7 @@ class LazyMoEBinaryHalvingCache:
 
                 self.expert_calls += 1
                 self.expert_cubes_executed += (
-                    min(p_use, gu_t["packed_lo"].shape[0]) + min(p_use, dn_t["packed_lo"].shape[0])
+                    min(p_use, self._q1_stored_planes(gu_t)) + min(p_use, self._q1_stored_planes(dn_t))
                 ) / 2
                 if use_relay:
                     self.expert_relay_trace = {
@@ -3320,18 +3401,7 @@ class LazyMoEBinaryHalvingCache:
                     self.routed_slots_executed += 1
         sorted_eids = sorted(by_exp)
         use_relay = (self._expert_relay is not None) and (not self.moe_fabric)
-        prefetched_map: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-        if (not use_relay) and self.expert_batch_reader is not None:
-            l3_cur = self._active_l3()
-            missing_eids = [
-                eid
-                for eid in sorted_eids
-                if (int(layer_idx), int(eid)) not in self._lru
-                and (int(layer_idx), int(eid)) not in self._host_lru
-                and not (l3_cur is not None and l3_cur.contains((int(layer_idx), int(eid))))
-            ]
-            if missing_eids:
-                prefetched_map = self.expert_batch_reader(int(layer_idx), missing_eids)
+        prefetched_map = {} if use_relay else self._read_unstaged_experts(layer_idx, sorted_eids)
         if int(hidden_states.shape[0]) == 1 and int(top_k_index.shape[-1]) > 0:
             self._schedule_pre_gating(int(layer_idx), hidden_states, int(top_k_index.shape[-1]))
         activation_name = getattr(act_fn, '__name__', act_fn.__class__.__name__).lower()
@@ -3524,7 +3594,7 @@ class AirLLMLazyBinaryHalvingRunner:
         mirror_v4_trunk: bool = False,
         trunk_mirror_tol: float = 0.0,
         # Intentional V4 M0 trunk early-stop tolerance (entry cone L0..L3 keeps full depth; deeper plateaus cap drop at 1 plane)
-        trunk_carve_tol: float = 0.045,
+        trunk_carve_tol: float = 0.0,
         layer_tensor_keys: Optional[Callable[[int], set[str]]] = None,
     ):
         self.model = model
@@ -3549,7 +3619,7 @@ class AirLLMLazyBinaryHalvingRunner:
         if float(trunk_mirror_tol) > 0.0:
             self.trunk_mirror_tol: Optional[float] = float(trunk_mirror_tol)
         elif os.environ.get("QUINTESSENTIA_TRUNK_DIFF_K6") == "1":
-            self.trunk_mirror_tol = 0.015
+            self.trunk_mirror_tol = 0.0
         else:
             self.trunk_mirror_tol = None
         self.trunk_carve_tol = float(trunk_carve_tol)
@@ -3559,6 +3629,7 @@ class AirLLMLazyBinaryHalvingRunner:
         self._m0_rssf_obs: int = 0
         self._m0_rssf_d3_sum: float = 0.0
         self._m0_rssf_ie_sum: float = 0.0
+        self._m0_rssf_d3_n = self._m0_rssf_ie_n = 0
         self._m0_rssf_scale_breaks: int = 0
         self._m0_rssf_info_stops: int = 0
         self._m0_rssf_last: Optional[Dict[str, Any]] = None
@@ -3595,6 +3666,8 @@ class AirLLMLazyBinaryHalvingRunner:
         self._v4_layer_start_ts: float = 0.0
         self._v4_last_io_ms: float = 0.0
         self._v4_last_wait_ms: float = 0.0
+        self._v4_was_ready = False
+        self.execution_feedback = None
         self._v4_reuses: int = 0
         self._v4_stream_prepares: int = 0
         self._v4_wait_seconds: float = 0.0
@@ -3813,14 +3886,8 @@ class AirLLMLazyBinaryHalvingRunner:
             streamed_specs = self._layer_specs[self.resident_layers :]
             est_bytes = max(
                 (
-                    sum(
-                        p * n * (k // 8) + 4 * n * (k // self.group_size) + 2 * (n + k) + (2 * n if _bias else 0)
-                        for k, n, _bias, p in spec["linear_map"].values()
-                    )
-                    + sum(
-                        int(self.layers[self.resident_layers + off].get_parameter(name).numel()) * 2
-                        for name, _dt in spec["other_params"]
-                    )
+                    _streamed_layer_bound(self.layers[self.resident_layers + off], spec,
+                                          self.group_size, self.use_fwht)
                     for off, spec in enumerate(streamed_specs)
                 ),
                 default=64 * 1024**2,
@@ -3867,13 +3934,7 @@ class AirLLMLazyBinaryHalvingRunner:
             from src.q1_cube_engine import Q1RoleCycleArena
             # Only a bound: Q1RoleCycleArena does not allocate three full slots.
             max_bytes = max(
-                sum(
-                    p * n * (k // 8) + 4 * n * (k // self.group_size) + 2 * (n + k) + (2 * n if _bias else 0)
-                    for k, n, _bias, p in spec["linear_map"].values()
-                ) + sum(
-                    int(self.layers[li].get_parameter(name).numel()) * 4
-                    for name, _dt in spec["other_params"]
-                )
+                _streamed_layer_bound(self.layers[li], spec, self.group_size, self.use_fwht)
                 for li, spec in enumerate(self._layer_specs)
             )
             self._relay = Q1RoleCycleArena(max(1, max_bytes), self.device)
@@ -4008,7 +4069,7 @@ class AirLLMLazyBinaryHalvingRunner:
                     pkg['buffers'][bname] = raw[bname].to(device=self.device, dtype=bdt)
             nbytes = sum(_tensor_dict_bytes(v['tensors']) +
                          (0 if v['bias'] is None else v['bias'].numel()*v['bias'].element_size())
-                         for v in pkg['q1'].values()) + _tensor_dict_bytes(pkg['other'])
+                         for v in pkg['q1'].values()) + _tensor_dict_bytes(pkg['other']) + _tensor_dict_bytes(pkg['buffers'])
             host = None
             if nbytes <= self.host_cache_bytes:
                 host_blob, manifest, blob_b = _pack_layer_pkg_to_host_blob(
@@ -4056,12 +4117,11 @@ class AirLLMLazyBinaryHalvingRunner:
         return payload
 
     @torch.no_grad()
-    def _v4_prepare_layer(self, layer_idx: int, plane_shed: int = 0):
+    def _v4_prepare_layer(self, layer_idx: int):
         """Background worker: single-DMA bulk copy from pinned unified layer blob OR disk + GPU ballot carve."""
         t0 = time.perf_counter()
         spec = self._layer_specs[layer_idx]
         cached = self._host_cache.get(layer_idx)
-        in_cone = (self.num_layers >= 8 and layer_idx < 4)
         with torch.cuda.device(self.device), torch.cuda.stream(self._v4_prepare_stream):
             if cached is not None:
                 h_pkg, nbytes_cached = cached
@@ -4112,8 +4172,8 @@ class AirLLMLazyBinaryHalvingRunner:
             transposed_set = spec.get("transposed_linears", ())
             for sub_name, (in_f, out_f, has_bias, n_cubes) in spec["linear_map"].items():
                 w_raw, b_gpu = self._load_linear_weight_and_bias(raw_tensors, sub_name, transposed_set, self.device)
-                eff_max = max(2, n_cubes - int(plane_shed)) if not in_cone else n_cubes
-                min_k = eff_max if in_cone else max(3, eff_max - 1)
+                eff_max = n_cubes
+                min_k = min(3, eff_max)
                 _m0_b: Dict[str, Any] = {}
                 t_gpu, meta, k_used, _ = carve_trunk_mirror_q1(
                     w_raw,
@@ -4143,7 +4203,7 @@ class AirLLMLazyBinaryHalvingRunner:
                 _tensor_dict_bytes(v["tensors"])
                 + (0 if v["bias"] is None else v["bias"].numel() * v["bias"].element_size())
                 for v in pkg["q1"].values()
-            ) + _tensor_dict_bytes(pkg["other"])
+            ) + _tensor_dict_bytes(pkg["other"]) + _tensor_dict_bytes(pkg["buffers"])
             host_pkg: Any = None
             if (
                 self.host_cache_bytes > 0
@@ -4173,22 +4233,25 @@ class AirLLMLazyBinaryHalvingRunner:
         new_pool_b = max(self._v4_est_layer_bytes, int(dec.target_budget_bytes))
         self._v4_m2.max_pool_bytes = new_pool_b
         max_fit = max(1, min(streamed_count, new_pool_b // max(1, self._v4_est_layer_bytes)))
+        # Retain the legacy telemetry field. The dispatcher never changes
+        # operator depth in response to pressure, even on a cold cache miss.
+        self._v4_plane_shed = 0
         if dec.dispatch_mode == "SHED_PROTECT":
-            self._v4_window_depth = 1
-            self._v4_plane_shed = 1
+            self._v4_window_depth = 0
         elif dec.dispatch_mode == "THROTTLE_DAMP":
             self._v4_window_depth = max(1, max_fit // 2)
-            self._v4_plane_shed = 0
         else:
             self._v4_window_depth = max_fit
-            self._v4_plane_shed = 0
-        self._v4_m2.max_warm_regions = self._v4_window_depth
+        feedback = getattr(self, "execution_feedback", None)
+        if feedback is not None:
+            self._v4_window_depth = feedback.constrain_window(self._v4_window_depth)
 
         # When using the pre-allocated slab pool, cap in-flight lookahead to available free ring slots
         if self._v4_slab_pool is not None:
             busy_slabs = len(self._v4_active_slabs)
             free_slabs = max(0, self._v4_slab_pool.num_slots - busy_slabs)
             self._v4_window_depth = min(self._v4_window_depth, free_slabs)
+        self._v4_m2.max_warm_regions = self._v4_window_depth
 
         # Queue upcoming streamed layers ahead of the wave up to M1's live window_depth
         cur = cur_layer_idx
@@ -4207,9 +4270,9 @@ class AirLLMLazyBinaryHalvingRunner:
                 continue
             if len(self._v4_futures) >= self._v4_window_depth:
                 break
-            if len(self._v4_futures) >= 1 and not self._v4_m1.can_admit_bytes(self._v4_est_layer_bytes):
+            if not self._v4_m1.can_admit_bytes(self._v4_est_layer_bytes):
                 break
-            self._v4_futures[nxt] = self._v4_pool.submit(self._v4_prepare_layer, nxt, self._v4_plane_shed)
+            self._v4_futures[nxt] = self._v4_pool.submit(self._v4_prepare_layer, nxt)
             self._v4_stream_prepares += 1
 
     def _make_pre_hook(self, layer_idx: int):
@@ -4237,7 +4300,6 @@ class AirLLMLazyBinaryHalvingRunner:
             # Real V4 M1 + M2 Streaming Cube Breather path (zero conveyor / zero Triple-Ring!)
             if self._v4_m2 is not None and not is_resident_target:
                 self._active_layer = layer_idx
-                in_cone = (self.num_layers >= 8 and layer_idx < 4)
                 streamed_count = max(1, self.num_layers - self.resident_layers)
                 pkg = self._v4_m2.lookup_reuse(("trunk_layer", layer_idx))
                 t_io_ms = 0.0
@@ -4251,8 +4313,9 @@ class AirLLMLazyBinaryHalvingRunner:
                     ) + _tensor_dict_bytes(pkg["other"])
                 else:
                     fut = self._v4_futures.pop(layer_idx, None)
+                    self._v4_was_ready = fut is not None and fut.done()
                     if fut is None:
-                        fut = self._v4_pool.submit(self._v4_prepare_layer, layer_idx, self._v4_plane_shed)
+                        fut = self._v4_pool.submit(self._v4_prepare_layer, layer_idx)
                         self._v4_stream_prepares += 1
                     t_w0 = time.perf_counter()
                     pkg, host_pkg, nbytes, ready_ev, t_io_ms, from_cache, carved_cubes = fut.result()
@@ -4285,11 +4348,7 @@ class AirLLMLazyBinaryHalvingRunner:
                 if slab_slot >= 0:
                     self._v4_active_slabs[layer_idx] = slab_slot
                 layer_shells = self._persistent_q1_shells.setdefault(layer_idx, {})
-                eff_tol = (
-                    ((0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol)
-                    if self.trunk_mirror_tol is not None
-                    else None
-                )
+                eff_tol = self.trunk_mirror_tol
                 for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
                     ent = pkg["q1"][sub_name]
                     k_used = int(ent.get("k_used", ent["meta"].root_bits))
@@ -4483,12 +4542,7 @@ class AirLLMLazyBinaryHalvingRunner:
                             q1_mod.active_cubes = min(n_cubes, k_used)
                             q1_mod.micro_agent_tol = self.micro_agent_tol
                             if self.mirror_v4_trunk:
-                                in_cone_c = (self.num_layers >= 8 and layer_idx < 4)
-                                q1_mod.mirror_diff_tol = (
-                                    ((0.5 * self.trunk_mirror_tol) if in_cone_c else self.trunk_mirror_tol)
-                                    if self.trunk_mirror_tol is not None
-                                    else None
-                                )
+                                q1_mod.mirror_diff_tol = self.trunk_mirror_tol
                                 if q1_mod.mirror_diff_tol is not None:
                                     self._restore_trunk_anchor_if_any(q1_mod, layer_idx, sub_name)
                             _set_submodule(module, sub_name, q1_mod)
@@ -4514,9 +4568,8 @@ class AirLLMLazyBinaryHalvingRunner:
                 transposed_set = spec.get("transposed_linears", ())
                 for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
                     w_raw, b_gpu = self._load_linear_weight_and_bias(raw_tensors, sub_name, transposed_set, self.device)
-                    in_cone = (self.num_layers >= 8 and layer_idx < 4)
                     if self.mirror_v4_trunk:
-                        min_k = n_cubes if in_cone else max(3, n_cubes - 1)
+                        min_k = min(3, n_cubes)
                         _m0_b: Dict[str, Any] = {}
                         t_gpu, meta, k_used, _ = carve_trunk_mirror_q1(
                             w_raw,
@@ -4554,11 +4607,7 @@ class AirLLMLazyBinaryHalvingRunner:
                     q1_mod.active_cubes = k_used
                     q1_mod.micro_agent_tol = self.micro_agent_tol
                     if self.mirror_v4_trunk:
-                        q1_mod.mirror_diff_tol = (
-                            ((0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol)
-                            if self.trunk_mirror_tol is not None
-                            else None
-                        )
+                        q1_mod.mirror_diff_tol = self.trunk_mirror_tol
                         if is_resident_target:
                             self._trunk_q1_modules.append(q1_mod)
                         elif q1_mod.mirror_diff_tol is not None:
@@ -4681,6 +4730,10 @@ class AirLLMLazyBinaryHalvingRunner:
 
             if self._v4_m2 is not None:
                 t_gpu_ms = (time.perf_counter() - self._v4_layer_start_ts) * 1000.0
+                feedback = getattr(self, "execution_feedback", None)
+                if feedback is not None:
+                    feedback.streamed(io_ms=self._v4_last_io_ms, compute_ms=t_gpu_ms,
+                                      wait_ms=self._v4_last_wait_ms, was_ready=self._v4_was_ready)
                 if self._v4_m1 is not None:
                     self._v4_m1.observe_dispatch_timing(
                         t_gpu_ms=t_gpu_ms,
@@ -4775,12 +4828,11 @@ class AirLLMLazyBinaryHalvingRunner:
 
         self.disk_layer_reads += 1
         raw_tensors = self.layer_reader(li)
-        in_cone = (self.num_layers >= 8 and li < 4)
         transposed_set = spec.get("transposed_linears", ())
         for sub_name, (in_f, out_f, has_bias, n_cubes) in linear_map.items():
             w_raw, b_gpu = self._load_linear_weight_and_bias(raw_tensors, sub_name, transposed_set, self.device)
             if self.mirror_v4_trunk:
-                min_k = n_cubes if in_cone else max(3, n_cubes - 1)
+                min_k = min(3, n_cubes)
                 _m0_b: Dict[str, Any] = {}
                 t_gpu, meta, k_used, _ = carve_trunk_mirror_q1(
                     w_raw,
@@ -4818,11 +4870,7 @@ class AirLLMLazyBinaryHalvingRunner:
             q1_mod.active_cubes = k_used
             q1_mod.micro_agent_tol = self.micro_agent_tol
             if self.mirror_v4_trunk:
-                q1_mod.mirror_diff_tol = (
-                    ((0.5 * self.trunk_mirror_tol) if in_cone else self.trunk_mirror_tol)
-                    if self.trunk_mirror_tol is not None
-                    else None
-                )
+                q1_mod.mirror_diff_tol = self.trunk_mirror_tol
                 self._trunk_q1_modules.append(q1_mod)
             _set_submodule(module, sub_name, q1_mod)
 
@@ -4850,8 +4898,12 @@ class AirLLMLazyBinaryHalvingRunner:
 
     def _record_m0_rssf_balance(self, bdict: Dict[str, Any]) -> None:
         self._m0_rssf_obs += 1
-        self._m0_rssf_d3_sum += float(bdict.get("d3_margin", 0.0))
-        self._m0_rssf_ie_sum += float(bdict.get("info_efficiency_t4", 0.0))
+        if bdict.get("d3_margin") is not None:
+            self._m0_rssf_d3_sum += float(bdict["d3_margin"])
+            self._m0_rssf_d3_n += 1
+        if bdict.get("info_efficiency_t4") is not None:
+            self._m0_rssf_ie_sum += float(bdict["info_efficiency_t4"])
+            self._m0_rssf_ie_n += 1
         if bdict.get("scale_break_protected"):
             self._m0_rssf_scale_breaks += 1
         if bdict.get("info_exhausted_stop"):
@@ -4895,8 +4947,8 @@ class AirLLMLazyBinaryHalvingRunner:
                 "rssf_balance": (
                     {
                         "projections_observed": self._m0_rssf_obs,
-                        "mean_d3_margin": round(self._m0_rssf_d3_sum / max(1, self._m0_rssf_obs), 4),
-                        "mean_info_efficiency_t4": round(self._m0_rssf_ie_sum / max(1, self._m0_rssf_obs), 4),
+                        "mean_d3_margin": round(self._m0_rssf_d3_sum / self._m0_rssf_d3_n, 4) if self._m0_rssf_d3_n else None,
+                        "mean_info_efficiency_t4": round(self._m0_rssf_ie_sum / self._m0_rssf_ie_n, 4) if self._m0_rssf_ie_n else None,
                         "scale_break_protections": self._m0_rssf_scale_breaks,
                         "info_exhausted_stops": self._m0_rssf_info_stops,
                         "last": self._m0_rssf_last,
@@ -4927,13 +4979,23 @@ class AirLLMLazyBinaryHalvingRunner:
             },
         }
 
-    def clear_mirror_anchors(self) -> None:
+    def clear_turn_anchors(self) -> None:
+        """Keep immutable weight packets and scratch storage, never a prior x/y pair."""
         for mod in self._trunk_q1_modules:
             mod.clear_mirror_anchor()
+        for shells in getattr(self, "_persistent_q1_shells", {}).values():
+            for mod in shells.values():
+                mod.clear_mirror_anchor()
         self._trunk_mirror_anchors.clear()
         self._trunk_anchor_operators.clear()
         if self.moe_cache is not None:
             self.moe_cache._mirror_anchors.clear()
+            discard = getattr(self.moe_cache, "discard_pregating", None)
+            if discard is not None:
+                discard()
+
+    def clear_mirror_anchors(self) -> None:
+        self.clear_turn_anchors()
         clear_q1_prefill_scratch()
 
     def reset_after_abort(self) -> None:
@@ -5344,8 +5406,10 @@ def attach_q1_cubes_to_engine(
                 base_loader.bind_external_expert_cache(moe_cache)
             if hasattr(base_loader, "fetch_raw_u8") and hasattr(base_loader, "dequant_raw_u8"):
                 moe_cache.raw_u8_fetcher = base_loader.fetch_raw_u8
+                moe_cache.raw_expert_bytes = getattr(base_loader, "raw_expert_bytes", None)
                 moe_cache.raw_u8_dequantizer = base_loader.dequant_raw_u8
                 moe_cache.raw_region_prefetcher = getattr(base_loader, 'prefetch_expert_regions', None)
+                moe_cache.bind_prefetch_feedback = getattr(base_loader, 'bind_prefetch_feedback', None)
         elif (
             device.type == "cuda"
             and moe_gpu_cache_bytes > 0

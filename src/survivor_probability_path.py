@@ -424,6 +424,9 @@ class SurvivorProbabilityTracker:
         self.anchor_applications += 1
 
     def reset(self) -> None:
+        self.last_entropy_floor = None
+        self._last_rssf_balance = None
+        self.split_protected_count = 0
         self.probability_path_evidence = None
         self.deferred_candidate_ids = None
         self._active_capture = False

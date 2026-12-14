@@ -63,8 +63,10 @@ cd ~/quintessentia-desktop && sed -i 's/\r$//' build-linux.sh && ./build-linux.s
   `lan_ip`, `lan_web_url`, `version`.
 - `POST /v1/chat/completions` (stream): чанки `quintessentia_live {tokens, phase}`, итоговые метрики
   (`decode_tok_per_s`, `generated_tokens`, `prompt_tokens`, `prefill_ms`, `cached_prefix_tokens`, `peak_vram_mib`).
-- `POST /api/compact` (`summary`, `keep_last_turns=0`, system) — программа шлёт ровно
-  `[Context Summary]\n…` + `Understood. Continuing from the compacted context.`.
+- Desktop запрашивает сжатие через `POST /v1/chat/completions` с `quintessentia_purpose="compaction"`
+  и `use_session_cache=false`. Завершённая сводка хранится в чате клиента. Следующий обычный запрос
+  включает `[Context Summary]\n…` и `Understood. Continuing from the compacted context.`.
+  Отдельный вызов `POST /api/compact` сохраняет новую эпоху на сервере. Desktop его не вызывает.
 - CLI: `models --json`, `doctor` (текстовые строки `  Ключ : значение`; JSON в `/dev/stdout` через пайп WSL не пишется),
   `download <ref> --lang --file --no-verify`, `serve --help` (по нему программа узнаёт `--advertise-host`).
 - **Файл маяка** `~/.quintessentia/live_telemetry.json` (из WSL — в профиль Windows): поля `pid, active, phase, turn, model,

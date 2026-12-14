@@ -128,6 +128,7 @@ def test_cpu_only_survivor_tracker_zero_cuda_zero_disk_and_thought_anchor(tmp_pa
         orig_read = PreadSafetensorsReader.read_tensor
         disk_reads_during_survivor = [0]
         orig_recompute = u.survivor_tracker._recompute_survivors
+        measured_priors = []
 
         def wrapped_read(self_r, *a, **kw):
             if getattr(u.survivor_tracker, "_in_recompute_check", False):
@@ -137,7 +138,11 @@ def test_cpu_only_survivor_tracker_zero_cuda_zero_disk_and_thought_anchor(tmp_pa
         def wrapped_recompute():
             u.survivor_tracker._in_recompute_check = True
             try:
-                return orig_recompute()
+                result = orig_recompute()
+                prior = u.survivor_tracker.survivor_log_prior
+                if prior is not None:
+                    measured_priors.append(float(prior.abs().max().item()))
+                return result
             finally:
                 u.survivor_tracker._in_recompute_check = False
 
@@ -160,8 +165,11 @@ def test_cpu_only_survivor_tracker_zero_cuda_zero_disk_and_thought_anchor(tmp_pa
         assert surv_metrics["updates"] >= 1
         assert surv_metrics["survivors"] > 0
         assert surv_metrics["anchor_applications"] >= 1
-        assert u.survivor_tracker.survivor_log_prior is not None
-        assert float(u.survivor_tracker.survivor_log_prior.abs().max().item()) <= 0.125 + 1e-6
+        # The prior must be present and bounded DURING the turn. By done,
+        # its metrics survive but the next turn must not inherit its advice.
+        assert measured_priors and all(x <= 0.125 + 1e-6 for x in measured_priors)
+        assert u.survivor_tracker.survivor_log_prior is None
+        assert u.survivor_tracker.survivor_ids is None
         assert "thought_anchor" in done["metrics"]
         snap = u.status_snapshot()
         assert snap["unified_primary_engine"] is True

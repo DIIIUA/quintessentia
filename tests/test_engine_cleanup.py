@@ -52,19 +52,33 @@ def test_rejected_candidate_with_unsafe_cleanup_never_starts_another_candidate()
     assert caught.value._resource_cleanup_failed
 
 
-def test_startup_reservation_teardown_does_not_mask_a_registration_oom(monkeypatch):
-    original = MemoryError('host register OOM')
+@pytest.fixture
+def startup_blocks(monkeypatch):
+    from quintessentia_cli import gpu_memory
+    sizes = []
+    def allocate(n, *, dtype, device):
+        assert dtype == torch.uint8 and str(device).startswith("cuda")
+        sizes.append(n)
+        return SimpleNamespace(zero_=lambda: None, numel=lambda: n)
+    monkeypatch.setattr(gpu_memory, 'measure_gpu_memory', lambda device: {'free_bytes': 512*memory.MiB})
     monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (512*memory.MiB, memory.GiB))
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda device: None)
+    monkeypatch.setattr(torch, 'empty', allocate)
+    return sizes
+
+
+def test_startup_reservation_teardown_does_not_mask_a_registration_oom(monkeypatch, startup_blocks):
+    original = MemoryError('host register OOM')
     monkeypatch.setattr(torch.cuda, 'empty_cache', fail(RuntimeError('CUDA context lost')))
     with pytest.raises(MemoryError) as caught:
-        with memory._cuda_startup_reservation('cuda'):
+        with memory._cuda_startup_reservation('cuda') as reservation:
+            assert sum(startup_blocks) == reservation['target_device_bytes'] > 0
             raise original
     assert caught.value is original
     assert any('CUDA context lost' in note for note in original.__notes__)
 
 
-def test_selected_but_unpublished_pool_is_closed_if_startup_teardown_fails(monkeypatch):
+def test_selected_but_unpublished_pool_is_closed_if_startup_teardown_fails(monkeypatch, startup_blocks):
     original = RuntimeError('startup empty cache failed')
     closed, started = [], []
     pool = SimpleNamespace(close=lambda: closed.append(True))
@@ -84,12 +98,11 @@ def test_selected_but_unpublished_pool_is_closed_if_startup_teardown_fails(monke
     monkeypatch.setattr(memory, 'reserve_auto_pool', lambda *a, **k: (pool, {}))
     monkeypatch.setattr(torch, 'zeros', lambda *a, **k: Warmup())
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
-    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (512*memory.MiB, memory.GiB))
-    monkeypatch.setattr(torch.cuda, 'synchronize', lambda device: None)
     monkeypatch.setattr(torch.cuda, 'empty_cache', fail(original))
     with pytest.raises(RuntimeError) as caught:
         Engine()
     assert caught.value is original
+    assert sum(startup_blocks) > 0
     assert closed == [True] and not started
     assert memory.active_pool() is None
 

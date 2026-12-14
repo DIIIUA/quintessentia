@@ -73,6 +73,18 @@ def test_capture_unavailable_does_not_retry_for_every_token(monkeypatch):
     assert counters['cudagraph_unavailable_attempts'] == 1
 
 
+def test_long_offloaded_window_reports_segmented_limit_without_disabling_decode():
+    for cursor, target in [(56900, 57444), (65484, 66028), (75992, 76536)]:
+        counters = Counter()
+        session = graph_module.RollingDenseGraphs(SimpleNamespace(engine=None), counters)
+        past = SimpleNamespace(offloaded_kv_layer_count=7, layers=[])
+        assert session.ensure(past, cursor, 1, 8192, True) == (None, None)
+        event = session.events[-1]
+        assert event["target_seq"] == target
+        assert event.get("segmented_target_limit") == (65536 if target > 65536 else None)
+        assert counters["cudagraph_segmented_over_limit"] == int(target > 65536)
+
+
 def test_mtp_probe_failure_falls_back_to_plain(monkeypatch):
     fake_graph_types(monkeypatch)
     def fail(*args, **kwargs):

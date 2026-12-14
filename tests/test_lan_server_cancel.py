@@ -221,6 +221,133 @@ def _get(port, path, headers=None, timeout=10):
     return resp.status, json.loads(payload)
 
 
+@pytest.mark.parametrize("calibrated", [True, False])
+def test_virtual_fill_is_per_launch_and_does_not_shrink_with_own_kv(server, monkeypatch, calibrated):
+    from types import SimpleNamespace
+    from quintessentia_cli import runtime_config as rc, kv_disk_l3, host_memory_pool
+
+    mib = 1 << 20
+    free = 1160.4
+    host_free = 4096
+    disk_free = 2048
+    monkeypatch.setenv("QUINTESSENTIA_KV_OFFLOAD", "auto")
+    monkeypatch.setenv("QUINTESSENTIA_KV_DISK_L3", "auto")
+    monkeypatch.setenv("QUINTESSENTIA_KV_QUANT", "auto")
+    monkeypatch.setattr(rc, "_query_physical_avail_vram", lambda *_: (int(free * mib), 8192 * mib))
+    monkeypatch.setattr(rc, "_available_host_ram_bytes", lambda: host_free * mib)
+    monkeypatch.setattr(kv_disk_l3, "available_kv_disk_bytes", lambda: disk_free * mib)
+    monkeypatch.setattr(host_memory_pool, "active_pool", lambda: None)
+    calls = []
+    simulate = rc.simulate_context_fill
+
+    def counted(**kw):
+        calls.append(kw)
+        return simulate(**kw)
+
+    monkeypatch.setattr(rc, "simulate_context_fill", counted)
+    eng = FakeEngine(decode_steps=50)
+    eng.config = dict(model_type="qwen3_5_text", max_position_embeddings=262144,
+                      num_hidden_layers=32, hidden_size=4096, num_attention_heads=16,
+                      num_key_value_heads=4, head_dim=256,
+                      layer_types=["linear_attention"] * 24 + ["full_attention"] * 8,
+                      linear_num_value_heads=32, linear_num_key_heads=16,
+                      linear_key_head_dim=128, linear_value_head_dim=128)
+    eng.device = SimpleNamespace(type="cuda")
+    eng.plan = SimpleNamespace(total_bytes=8192 * mib, max_context_tokens=8192)
+    eng.prefill_chunk_tokens = 512
+    eng.kv_offload_enabled = True
+    eng._idle_free_vram_bytes = int(free * mib)
+    eng.status_snapshot = lambda: {"model_id": eng.model_id, "limits": rc.compute_runtime_limits(eng)}
+    if calibrated:
+        eng.calibration = {"ok": True, "chunk_workspace_mib": 735.6}
+        eng._calibrated_limits = rc.compute_runtime_limits(eng, simulate=True)
+    srv, _ = server(engine=eng)
+    assert len(calls) == 1
+    monkeypatch.setattr(srv, "gpu_sample", lambda: {})
+    first = _get(srv.http_port, "/api/info")[1]
+    cap = first["limits"]["effective_context_length"]
+    assert first["generation"]["max_completed_prompt_tokens"] == 0
+    assert 65000 < cap <= 262144
+    if calibrated:
+        assert cap == 106496
+    fill = first["limits"]["context_simulation"]
+    assert fill["method"] == "virtual_fill" and 0 < fill["probes"] < 64
+    assert fill["gpu_layers"] + fill["ram_layers"] + fill["disk_layers"] == 8
+    assert fill["vram_bytes"] <= fill["kv_budget_bytes"]
+    assert fill["disk_bytes"] <= fill["disk_budget_bytes"]
+    assert fill["host_staging_bytes"] + fill["ram_bytes"] <= fill["ram_budget_bytes"]
+    assert fill["disk_layers"] > 0
+    idle = eng._idle_free_vram_bytes
+    for free, host_free, disk_free in [(887, 3150, 1600), (850, 2400, 1000), (780, 990, 0), (1379, 6000, 3000)]:
+        info = _get(srv.http_port, "/api/info")[1]
+        limits = info["limits"]
+        assert limits == info["engine"]["limits"]
+        for key in ("effective_context_length", "max_input_tokens", "max_output_tokens",
+                    "context_limit_source", "fast_vram_context_length"):
+            assert limits[key] == first["limits"][key]
+        assert limits["live_context_length"] != cap
+        assert eng._idle_free_vram_bytes == idle
+        assert _get(srv.http_port, "/health")[1]["limits"] == limits
+        for endpoint in ("/v1/models", "/api/v0/models"):
+            assert _get(srv.http_port, endpoint)[1]["data"][0]["loaded_context_length"] == cap
+        assert _get(srv.http_port, "/props")[1]["n_ctx"] == cap
+        assert _get(srv.http_port, "/api/extra/true_max_context_length")[1]["value"] == cap
+        status, raw = _post(srv.http_port, "/api/show", {"model": eng.model_id})
+        assert status == 200 and json.loads(raw)["model_info"]["general.context_length"] == cap
+    assert len(calls) == 1
+    free = 850
+    stream = _start_stream(srv.http_port)
+    try:
+        assert eng.first_token.wait(5)
+        mid_request = _get(srv.http_port, "/api/info")[1]
+        assert mid_request["generation"]["busy"]
+        assert mid_request["limits"]["effective_context_length"] == cap
+        assert mid_request["limits"]["live_context_length"] < cap
+        assert eng._idle_free_vram_bytes == idle
+    finally:
+        stream.close()
+    assert srv.coordinator.wait_idle(5)
+    status, _ = _post(srv.http_port, "/v1/chat/completions", {
+        "messages": [{"role": "user", "content": "probe"}], "max_tokens": 2,
+    })
+    assert status == 200
+    assert _get(srv.http_port, "/api/info")[1]["generation"]["max_completed_prompt_tokens"] == 3
+    # A new server with a newly loaded model must obtain its own window.
+    eng._calibrated_limits = None
+    other, _ = server(engine=eng)
+    assert len(calls) == 2
+    assert 0 < other.runtime_limits()["effective_context_length"] < cap
+
+
+def test_real_cpu_calibration_and_chat_share_the_loaded_window(server, tmp_path, monkeypatch):
+    from test_cpu_independence import tiny_checkpoint
+    from quintessentia_cli.unified_runtime import QuintessentiaUnifiedEngine
+
+    monkeypatch.setenv("QUINTESSENTIA_HUD_TELEMETRY", str(tmp_path / "hud.json"))
+    monkeypatch.setenv("QUINTESSENTIA_KV_DISK_DIR", str(tmp_path / "kv"))
+    tiny_checkpoint(tmp_path)
+    with QuintessentiaUnifiedEngine(tmp_path, device="cpu", weight_format="bf16", speculation="off",
+                                     prefill_chunk_tokens=64, max_context_tokens=1024, verbose=False,
+                                     enable_token_ledger=False) as eng:
+        cal = eng.calibrate_hardware_limits(probe_tokens=64, verbose=False)
+        assert cal["ok"], cal
+        srv, _ = server(eng)
+        monkeypatch.setattr(srv, "gpu_sample", lambda: {})
+        before = _get(srv.http_port, "/api/info")[1]
+        cap = before["limits"]["effective_context_length"]
+        assert cap == cal["effective_context_length"] > 0
+        assert before["generation"]["max_completed_prompt_tokens"] == 0
+        for request in ("one", "longer request for another turn"):
+            status, raw = _post(srv.http_port, "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": request}], "max_tokens": 4,
+                "enable_thinking": False,
+            })
+            assert status == 200, raw
+            info = _get(srv.http_port, "/api/info")[1]
+            assert info["limits"]["effective_context_length"] == cap
+            assert info["generation"]["max_completed_prompt_tokens"] == json.loads(raw)["usage"]["prompt_tokens"]
+
+
 def test_context_discovery_endpoints_and_sse_disconnect_log(server, tmp_path):
     from types import SimpleNamespace
     srv, eng = server(engine=FakeEngine(decode_steps=500, step_s=0.01))

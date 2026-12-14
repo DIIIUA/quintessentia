@@ -1,5 +1,7 @@
 # Engine reference
 
+For the source build, `--execution-feedback active` (default) adapts prefill and speculative data delivery to observed demand. Use `shadow` for forecasts without applying them or `off` for timing alone. `--rssf off` also disables this control. See the [measurement and A/B guide in Russian](EXECUTION_FEEDBACK_RU.md).
+
 [Project overview](../README.md) · [Русская главная](../README_RU.md) · [Desktop](../desktop/README.md) · [Model support](../MODEL_SUPPORT.md)
 
 CLI, input formats and memory controls, reorganized on **30 November 2026** from the previous README and checked against the current command surface. Source commands below run from a cloned repository. For the new Desktop assistant, see [installation](INSTALLATION.md) / [установка](INSTALLATION_RU.md). Version 2.4.0 bundles the engine source and a managed Python bootstrap; see the dated [validation record](../benchmarks/RELEASE_2_4_0.md) for the installation paths actually tested.
@@ -137,9 +139,30 @@ The engine reports the actual OS grant separately from this ceiling. Host caches
 use free capacity inside the already reserved arena. See [RAM pool controls and
 platform verification](../HOST_RAM_POOL_RU.md) for WSL limits and Windows coverage.
 
-Requests exceeding `--max-context` (prompt + requested output) are rejected before prefill
-rather than silently truncating history. Prompts are prefilled in chunks (`--prefill-chunk`,
-default 512 tokens), projecting only the last position onto vocabulary logits where supported.
+`--max-context` reserves memory during weight planning. The server reports an advisory window
+(`context_limit_enforced=false`). It preserves explicit token counts. Actual execution depends on
+model support and resources. Prefill uses adaptive chunks (`--prefill-chunk`, default 512 tokens).
+
+### Context at server startup
+
+After the short calibration releases its buffers, the server estimates the window for the loaded model.
+The hybrid CUDA path simulates whole KV layers, including VRAM staging, recurrent state, workspace,
+driver headroom, host buffers and optional disk capacity. INT8 disk sizing includes per-head scales.
+The search uses byte counts without allocating a full prompt. Skipping calibration uses estimated
+workspace. CPU, recurrent and GPU-only paths use their own memory geometry. A new launch recalculates
+the window. Extra load can still reduce speed or prevent allocations.
+
+- Use `limits.effective_context_length` for the total input plus output window. Discovery endpoints
+  return this same value throughout a run. Reserve room for the reply within the window.
+- `limits.native_context_length` comes from the model configuration. When available,
+  `limits.context_simulation` describes the virtual fill before rounding and the estimated layer split.
+- `/api/info` and `/health` expose `limits.live_context_length` as a rough estimate for a separate new
+  allocation. It can fall while the current request occupies memory. Keep using the startup window for
+  compaction decisions. `available_kv_mib` reports current headroom after reserves.
+- `generation.max_completed_prompt_tokens` tracks the largest prompt that produced a completed server
+  response since launch. It starts at zero and can include reused prefixes. `engine.parked_session_tokens`
+  counts committed prefix tokens. RAM and disk use appear in `parked_session_ram_mib` and
+  `parked_session_disk_mib`.
 
 ### LAN server
 
@@ -148,11 +171,16 @@ default 512 tokens), projecting only the last position onto vocabulary logits wh
 | `POST /v1/chat/completions` | OpenAI-compatible, JSON or `stream: true` SSE (`reasoning_content` for `<think>`) |
 | `POST /v1/chat/stop` | stops the running generation immediately |
 | `POST /api/q1` | live Q1 bit-plane depth (`q1_planes`) switching without reloading weights |
-| `POST /api/compact` | non-destructive Token Ledger epoch compaction (`active_window.json` + `ledger.jsonl`) |
+| `POST /api/compact` | explicitly save a client-supplied summary as a new Token Ledger epoch (`active_window.json` + `ledger.jsonl`) |
 | `GET /v1/models`, `GET /api/info` | model list, backend/format, active Q1 `k`, language, context length (`/api/v0/models`, `/props`, `/api/extra/true_max_context_length`), node status |
 | `GET /` | built-in zero-CDN EN/RU web chat with live `Q1 K` switcher |
 
-- One generation runs at a time. A new request — or a disconnected client, detected even during prefill — cancels the running one and frees VRAM before starting the next (`--no-preempt` queues instead).
+- One generation runs at a time. A new chat request can preempt the running one. Auxiliary compaction requests wait their turn. Disconnects cancel computation even during prefill.
+- To summarize without saving, send `"quintessentia_purpose": "compaction"` and `"use_session_cache": false` with text messages to `POST /v1/chat/completions`. Each fragment and merge is an independent generation. Older ForgeMind requests are recognized by their paired system and fragment or merge headers. Keep the original messages until the final merge succeeds.
+- In streaming mode concatenate `delta.content` in order. Accept only a nonempty answer with `finish_reason` equal to `stop`, followed by `[DONE]`. Discard a partial answer on errors, cancellation or premature disconnect. Non-streaming callers receive `message.content` or an error. A quoted tool call stays text.
+- Compaction bypasses parked prefixes and Token Ledger reads and writes. Its KV files use a separate temporary directory per request and are released on completion or abort. The server ignores standalone ForgeMind compaction windows left by older versions on startup. Existing ledger files stay on disk. A later ordinary chat that includes the summary follows the normal session policy.
+- Inspect `quintessentia_metrics.compaction_kv` for `disk_layers_at_finish`, `disk_bytes_at_finish`, `temp_created` and `temp_cleaned`. The first two values describe live KV immediately before release. The final flags distinguish a spill from a request that never opened a directory. The server log also records reused tokens, GPU and offloaded layer counts, graph verifies and unavailable windows above the segmented graph limit. That limit applies to the target window including upcoming tokens.
+- `QUINTESSENTIA_KV_DISK_DIR` selects the spill volume. On Linux and WSL, when the default temporary directory is memory-backed, the engine tries `$XDG_CACHE_HOME/quintessentia/kv-l3` (default `~/.cache/quintessentia/kv-l3`). Session directories remain temporary. An explicit override takes precedence. Memory-backed files add zero independent disk capacity to the estimate.
 - Request bodies above `--max-request-bytes` (default 16 MiB) return HTTP 413.
 - Console hotkeys while running `serve`: `[M / Q / Esc / Ctrl+C]` stop & return to menu, `[O]` open Web UI, `[H]` toggle Desktop HUD, `[1..9]` switch Q1 `K`.
 - `--require-auth` enforces a Bearer API key (open on LAN by default).

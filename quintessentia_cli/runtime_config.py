@@ -7,6 +7,8 @@ import sys
 import threading
 from typing import Any
 
+from .kv_capacity import minimum_workspace, simulate_context_fill
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VRAM_MODES = ("normal", "turbo")
 _MIB = 1024 ** 2
@@ -284,9 +286,10 @@ def _query_physical_avail_vram(device: Any, plan: Any) -> tuple[int | None, int]
         return None, 0
 
 
-def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any]:
+def compute_runtime_limits(wrapper: Any, *, busy: bool = False, simulate: bool = False) -> dict[str, Any]:
     """Automatically compute hardware-aware context, max output, and max single-request input limits.
 
+    - simulate=True runs a virtual fill after model load. The default is a cheap live estimate.
     - Uses the loaded model's native context + KV-bytes-per-token geometry + live available GPU VRAM
       (or Host RAM on CPU) after weights are loaded.
     - Purely advisory (`context_limit_enforced: False`) so explicit caller `max_tokens` is never silently capped,
@@ -328,6 +331,7 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
     fast_vram_ctx_raw: int | None = None
     avail_kv_bytes: int | None = None
     source = "unknown"
+    fill = None
     cal = getattr(wrapper, "calibration", None)
     is_calibrated = isinstance(cal, dict) and bool(cal.get("ok"))
 
@@ -346,10 +350,8 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
             if q_avail is not None:
                 avail_vram = q_avail
                 total_vram = max(total_vram, q_tot)
-                try:
-                    setattr(wrapper, "_idle_free_vram_bytes", avail_vram)
-                except Exception:
-                    pass
+                # A status request can run during prefill. Only the engine's
+                # post-cleanup probes may update _idle_free_vram_bytes.
         if avail_vram is None and plan is not None and int(getattr(plan, "free_bytes", 0) or 0) > 0:
             avail_vram = max(0, int(plan.free_bytes) - int(getattr(plan, "weights_bytes", 0) or 0))
             total_vram = max(total_vram, int(getattr(plan, "total_bytes", 0) or 0))
@@ -369,10 +371,9 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
             os_guard = int(base_guard * 0.7) if vram_mode == "turbo" else base_guard
             # When full-chunk prefill workspace alone exceeds headroom, `_effective_prefill_chunk`
             # dynamically steps down to 128 tokens, shrinking activation workspace proportionally.
-            eff_prefill_ws = prefill_ws
-            if avail_vram > (rec_bytes + os_guard) and prefill_ws >= (avail_vram - rec_bytes - os_guard):
-                scale_128 = min(1.0, 128.0 / max(128, prefill_chunk))
-                eff_prefill_ws = min(prefill_ws, max(128 * _MIB, int(prefill_ws * scale_128)))
+            # Capacity is evaluated at the smallest supported chunk. Switching
+            # to the full workspace as soon as it fits used to leave ~0 for KV.
+            eff_prefill_ws = minimum_workspace(prefill_ws, prefill_chunk)
             avail_kv_bytes = max(0, avail_vram - rec_bytes - eff_prefill_ws - os_guard)
             # PreallocatedGPUDynamicLayer needs ~1.06x memory (zero torch.cat 2x growth).
             fast_vram_ctx_raw = int(avail_kv_bytes // max(1, int(kv_per_tok * 1.06)))
@@ -395,35 +396,49 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
                         or 1
                     )
                 n_full = max(1, n_full)
-                avail_ram = _available_host_ram_bytes()
+                host_free = _available_host_ram_bytes()
                 from .host_memory_pool import active_pool
                 from .kv_disk_l3 import available_kv_disk_bytes, is_kv_disk_l3_enabled, kv_quant_mode
                 pool = active_pool()
-                if pool is not None:
-                    avail_ram = pool.available_bytes
                 disk_l3_on = is_kv_disk_l3_enabled()
                 avail_disk = available_kv_disk_bytes() if disk_l3_on else 0
-                if n_full > 1 and (avail_ram > 0 or avail_disk > 0):
-                    ram_kv_budget = max(0, int(avail_ram * 0.35)) if pool is None else max(0, int(avail_ram * 0.70))
-                    ram_ctx = ram_kv_budget // kv_per_tok
-                    # Disk L3 uses INT8 (~2x compression) unless QUINTESSENTIA_KV_QUANT=off.
-                    disk_tok_bytes = max(1, kv_per_tok // 2) if kv_quant_mode() != "off" else kv_per_tok
-                    disk_ctx = avail_disk // disk_tok_bytes if avail_disk > 0 else 0
-                    total_host_ctx = ram_ctx + disk_ctx
+                if n_full > 1 or simulate:
+                    staging_ram = max(0, host_free - _GIB)
+                    if pool is None:
+                        ram_kv_budget = min(int(host_free * 0.35), staging_ram)
+                        if disk_l3_on:
+                            ram_kv_budget = min(ram_kv_budget, max(0, int((host_free - 1.5 * _GIB) * 0.65)))
+                    else:
+                        io = min(32 * _MIB, int(pool.capacity) // 16)
+                        ram_kv_budget = max(0, min(int(pool.available_bytes * 0.70), pool.available_bytes - io))
                     per_layer_kv = max(1, kv_per_tok // n_full)
-                    # Tight VRAM uses 1 staging slot (`plan_kv_cache` falls back to 1-slot staging automatically);
-                    # roomy VRAM uses 2 staging slots for async prefetch overlap.
-                    offload_vram_avail = avail_kv_bytes
-                    if offload_vram_avail <= 0 and avail_vram > (rec_bytes + os_guard):
-                        scale_128 = min(1.0, 128.0 / max(128, prefill_chunk))
-                        min_ws = max(96 * _MIB, int(prefill_ws * scale_128))
-                        offload_vram_avail = max(0, avail_vram - rec_bytes - min_ws - int(os_guard * 0.75))
-                    # 1 staging slot holds one full-attention layer in BF16/FP16 (+8% rounding headroom).
-                    vram_one_layer_ctx = offload_vram_avail // max(1, int(per_layer_kv * 1.08))
-                    offload_ctx = min(total_host_ctx, vram_one_layer_ctx)
-                    if offload_ctx > hw_ctx_raw:
-                        hw_ctx_raw = offload_ctx
-                        source = "auto_vram_disk_offload" if (disk_ctx > 0 and offload_ctx > ram_ctx) else "auto_vram_offload"
+                    # INT8 K/V plus two FP16 scales for each KV head and token.
+                    heads = int(cfg.get("num_key_value_heads") or cfg.get("num_kv_heads")
+                                or cfg.get("num_attention_heads") or cfg.get("n_head") or 1)
+                    disk_layer = per_layer_kv if kv_quant_mode() == "off" else (per_layer_kv + 1) // 2 + 4 * heads
+                    if simulate:
+                        fill = simulate_context_fill(
+                            native=native_ctx, layers=n_full, layer_bytes=per_layer_kv,
+                            vram=avail_kv_bytes, ram=ram_kv_budget, disk=avail_disk,
+                            disk_layer_bytes=disk_layer, staging_ram=staging_ram, fixed_pool=pool is not None,
+                            forced_offload=kv_offload_policy in ("1", "true", "always", "on"),
+                        )
+                        fill.update(workspace_bytes=eff_prefill_ws, guard_bytes=os_guard,
+                                    recurrent_bytes=rec_bytes, kv_budget_bytes=avail_kv_bytes,
+                                    ram_budget_bytes=ram_kv_budget, disk_budget_bytes=avail_disk)
+                        hw_ctx_raw = int(fill["tokens"])
+                        if fill.get("disk_layers"):
+                            source = "auto_vram_disk_offload"
+                        elif fill.get("ram_layers"):
+                            source = "auto_vram_offload"
+                    else:
+                        # A cheap estimate of a *new* allocation for telemetry only.
+                        ram_ctx = ram_kv_budget // kv_per_tok
+                        disk_ctx = min(avail_disk // (disk_layer * n_full), staging_ram // disk_layer)
+                        offload_ctx = min(ram_ctx + disk_ctx, avail_kv_bytes // max(1, int(per_layer_kv * 1.06**2)))
+                        if offload_ctx > hw_ctx_raw:
+                            hw_ctx_raw = offload_ctx
+                            source = "auto_vram_disk_offload" if offload_ctx > ram_ctx else "auto_vram_offload"
     elif kv_per_tok is not None and kv_per_tok > 0 and dev_type == "cpu":
         avail_ram = _available_host_ram_bytes()
         if avail_ram > 0:
@@ -433,7 +448,7 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
 
     eff_ctx: int | None
     if hw_ctx_raw is not None:
-        floor_ctx = max(2048, plan_ctx)
+        floor_ctx = 0 if simulate else max(2048, plan_ctx)
         if native_ctx is not None:
             floor_ctx = min(native_ctx, floor_ctx)
         if native_ctx is not None and hw_ctx_raw >= native_ctx:
@@ -443,7 +458,7 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
             elif source == "auto_ram":
                 source = "native_fits_ram"
         else:
-            rounded = _round_down_tokens(max(floor_ctx, hw_ctx_raw))
+            rounded = _round_down_tokens(max(floor_ctx, hw_ctx_raw)) if hw_ctx_raw or floor_ctx else 0
             eff_ctx = min(native_ctx, rounded) if native_ctx is not None else rounded
     elif native_ctx is not None:
         eff_ctx = native_ctx
@@ -456,7 +471,7 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
 
     max_output: int | None = None
     max_input: int | None = None
-    if eff_ctx is not None:
+    if eff_ctx:
         gen_max = _read_generation_max_new_tokens(wrapper, inner)
         if gen_max is not None:
             max_output = min(eff_ctx, gen_max)
@@ -487,6 +502,9 @@ def compute_runtime_limits(wrapper: Any, *, busy: bool = False) -> dict[str, Any
 
     return {
         "effective_context_length": eff_ctx,
+        "estimated_fit_tokens": (min(native_ctx, hw_ctx_raw)
+                                 if native_ctx is not None and hw_ctx_raw is not None else hw_ctx_raw),
+        **({"context_simulation": fill} if fill is not None else {}),
         "fast_vram_context_length": fast_vram_ctx,
         "native_context_length": native_ctx,
         "max_output_tokens": max_output,

@@ -27,6 +27,7 @@ export interface StreamHandlers {
 export interface CompletionOptions {
   maxTokens?: number; temperature?: number; model?: string; tools?: ToolDefinition[];
   endpoint?: string; apiKey?: string; timeoutS?: number; preempt?: boolean; enableThinking?: boolean;
+  compaction?: boolean;
 }
 export interface CompletionResult { answer: string; thinking: string; toolCalls: ToolCall[]; finishReason?: string; usage?: Json; metrics?: Json }
 const DEFAULT_URL = "http://127.0.0.1:8787";
@@ -94,6 +95,7 @@ export async function streamChat(messages: ChatMessage[], opts: CompletionOption
       body: JSON.stringify({ model: opts.model || "quintessentia", messages, stream: true, stream_options: { include_usage: true },
         ...(opts.maxTokens && opts.maxTokens > 0 ? { max_tokens: opts.maxTokens } : {}),
         temperature: opts.temperature,
+        ...(opts.compaction ? { quintessentia_purpose: "compaction", use_session_cache: false, preempt: false } : {}),
         ...(opts.enableThinking !== undefined ? { enable_thinking: opts.enableThinking } : {}),
         ...(opts.tools?.length ? { tools: opts.tools, tool_choice: "auto" } : {}),
         ...(opts.preempt === false ? { preempt: false } : {}) }), signal: timeout.signal });
@@ -110,6 +112,7 @@ export async function streamChat(messages: ChatMessage[], opts: CompletionOption
       let chunk: Json;
       try { chunk = JSON.parse(payload); } catch { throw new Error("Invalid JSON in event stream"); }
       if (chunk.error) throw new Error(String(chunk.error.message || chunk.error));
+      if (opts.compaction && chunk.quintessentia_cancelled) throw new Error("Compaction cancelled");
       const live = chunk.quintessentia_live;
       if (live && Number.isFinite(Number(live.tokens))) handlers.onLive?.(Number(live.tokens), live.phase);
       const choice = chunk.choices?.[0]; const delta = choice?.delta || {};
@@ -142,6 +145,9 @@ export async function streamChat(messages: ChatMessage[], opts: CompletionOption
       if (buffer) line(buffer);
       if (event.length) consume();
       if (!ended && !finished) throw new Error("Connection closed before the completion finished");
+      if (opts.compaction && (!ended || result.finishReason !== "stop" || tools.size || !result.answer.trim())) {
+        throw new Error("Incomplete summary. Original messages kept.");
+      }
     } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
     result.toolCalls = [...tools.entries()].sort(([a], [b]) => a - b).map(([index, call]) => ({ ...call, id: call.id || `call_${index}` }));
     if (result.toolCalls.length) handlers.onToolCalls?.(result.toolCalls);

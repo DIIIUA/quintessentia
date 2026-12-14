@@ -16,12 +16,16 @@ from src.mirror_contacts import RoleFrame, centered_mirror_step
 
 
 CENTERED_MIRROR_CUDA_SOURCE = r"""
-__device__ __forceinline__ float pm_center_sum(float v, float* shared) {
+// Squaring finite FP32 inputs directly in FP32 can turn the same contact
+// into a zero or an infinity under a simple change of units. Only this
+// diagnostic kernel uses wide accumulators. Its external ABI stays FP32.
+__device__ __forceinline__ double pm_center_sum(double v, double* shared) {
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    v = warp_sum_32(v);
+    #pragma unroll
+    for (int off=16; off>0; off>>=1) v += __shfl_xor_sync(0xffffffffu, v, off);
     if (lane == 0) shared[warp] = v;
     __syncthreads();
-    float total = 0.0f;
+    double total = 0.0;
     #pragma unroll
     for (int w = 0; w < 8; ++w) total += shared[w];
     __syncthreads();
@@ -63,25 +67,25 @@ extern "C" __global__ void centered_mirror_shadow_f32(
         }
         return;
     }
-    __shared__ float scratch[8];
-    float uu=0.0f, vv=0.0f, uv=0.0f;
+    __shared__ double scratch[8];
+    double uu=0., vv=0., uv=0.;
     for (int d=threadIdx.x; d<D; d+=blockDim.x) {
-        float u=source[d], v=target[d];
+        double u=source[d], v=target[d];
         uu += u*u; vv += v*v; uv += u*v;
     }
     uu=pm_center_sum(uu,scratch);
     vv=pm_center_sum(vv,scratch);
     uv=pm_center_sum(uv,scratch);
-    float nu=sqrtf(uu), nv=sqrtf(vv);
-    float cosine=(nu>0.0f && nv>0.0f) ? fminf(1.0f,fmaxf(-1.0f,(uv/nu)/nv)) : nanf("");
-    float alpha=(nu>0.0f && nv>0.0f) ? cosine*(nv/nu) : 0.0f;
-    float rr=0.0f, plus=0.0f, minus=0.0f;
+    double nu=sqrt(uu), nv=sqrt(vv);
+    double cosine=(nu>0. && nv>0.) ? fmin(1.,fmax(-1.,(uv/nu)/nv)) : nan("");
+    double alpha=uu>0. ? uv/uu : 0.;
+    double rr=0., plus=0., minus=0.;
     for (int d=threadIdx.x; d<D; d+=blockDim.x) {
-        float u=source[d], v=target[d], r=v-alpha*u;
+        double u=source[d], v=target[d], r=v-alpha*u;
         residuals[row*D+d]=r;
         rr+=r*r;
         if (nu>0.0f && nv>0.0f) {
-            float a=u/nu+v/nv, z=u/nu-v/nv;
+            double a=u/nu+v/nv, z=u/nu-v/nv;
             plus+=a*a; minus+=z*z;
         }
         // These are proposals in separate buffers. The live model center and
@@ -91,13 +95,13 @@ extern "C" __global__ void centered_mirror_shadow_f32(
         else if (contact==8) candidate_center[(long long)b*D+d]=alpha*u+r;
     }
     rr=pm_center_sum(rr,scratch);
-    plus=sqrtf(pm_center_sum(plus,scratch));
-    minus=sqrtf(pm_center_sum(minus,scratch));
+    plus=sqrt(pm_center_sum(plus,scratch));
+    minus=sqrt(pm_center_sum(minus,scratch));
     if (threadIdx.x==0) {
         float tie=(nu>0.0f && nv>0.0f) ? (plus-minus)/(plus+minus) : nanf("");
         float* out=statistics+row*7;
         out[0]=alpha; out[1]=cosine; out[2]=tie;
-        out[3]=nv>0.0f ? sqrtf(rr)/nv : 0.0f;
+        out[3]=nv>0.0 ? sqrt(rr)/nv : 0.0;
         out[4]=1.0f; out[5]=nu; out[6]=nv;
     }
 }

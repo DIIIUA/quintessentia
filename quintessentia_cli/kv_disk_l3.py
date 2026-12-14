@@ -18,6 +18,7 @@ from __future__ import annotations
 import atexit
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import weakref
@@ -53,13 +54,41 @@ def kv_quant_mode() -> str:
     return "auto"
 
 
+def _memory_backed(path: Path) -> bool:
+    """On Linux, a tmpfs is not additional capacity on top of MemAvailable."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        device = path.stat().st_dev
+        dev = f"{os.major(device)}:{os.minor(device)}"
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as mounts:
+            for row in mounts:
+                if row.split(" ", 3)[2] == dev:
+                    return row.partition(" - ")[2].split(" ", 1)[0] in ("tmpfs", "ramfs")
+    except (OSError, IndexError):
+        pass
+    return False
+
+
 def resolve_kv_disk_base_dir() -> Path:
     custom = (os.environ.get("QUINTESSENTIA_KV_DISK_DIR") or "").strip()
     if custom:
         p = Path(custom).expanduser()
         p.mkdir(parents=True, exist_ok=True)
         return p
-    return Path(tempfile.gettempdir())
+    default = Path(tempfile.gettempdir())
+    if _memory_backed(default):
+        # WSL can mount /tmp in the same VM RAM that is already used for KV.
+        # Keep the per-session lifecycle, including crash cleanup, on a real FS.
+        try:
+            cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+            candidate = cache / "quintessentia" / "kv-l3"
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not _memory_backed(candidate) and os.access(candidate, os.W_OK | os.X_OK):
+                return candidate
+        except (OSError, RuntimeError):
+            pass
+    return default
 
 
 def available_kv_disk_bytes(base_dir: Path | str | None = None) -> int:
@@ -69,6 +98,8 @@ def available_kv_disk_bytes(base_dir: Path | str | None = None) -> int:
     try:
         target = Path(base_dir) if base_dir is not None else resolve_kv_disk_base_dir()
         target.mkdir(parents=True, exist_ok=True)
+        if _memory_backed(target):
+            return 0
         usage = shutil.disk_usage(target)
         free_b = int(usage.free)
         total_b = int(usage.total)

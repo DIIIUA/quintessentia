@@ -4,7 +4,7 @@ import { exportMarkdown, isNative } from "../native";
 import { toast } from "../toast";
 import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
 import { Markdown } from "../markdown";
-import { ChatMessage, compactSession, resetSession, stopGeneration, streamChat, switchQ1 } from "../api";
+import { ChatMessage, resetSession, stopGeneration, streamChat, switchQ1 } from "../api";
 import { EngineState } from "../useEngine";
 import { IconClip, IconMenu, IconMic, IconSend, IconStop, IconVolumeOff } from "../icons";
 import { useT } from "../i18n";
@@ -333,7 +333,7 @@ export function Chat({
       .filter((x) => !x.excluded && !x.compactedBy && !(x.role === "assistant" && variantOf(x).error))
       .flatMap((x): ChatMessage[] =>
         x.summary
-          ? // Exactly what the engine stored on /api/compact, so its saved prefix still matches.
+          ? // Reintroduce the locally saved summary only when building the next chat request.
             [
               { role: "user", content: SUMMARY_USER(x.text) },
               { role: "assistant", content: SUMMARY_ACK },
@@ -696,11 +696,7 @@ export function Chat({
   };
 
   // ---------- compaction ----------
-  // 1) The same model writes the summary from the history + one request: the history is a prefix the
-  //    engine already holds, so its KV is reused and only the request itself is prefilled.
-  // 2) /api/compact archives the epoch and keeps [system] + this summary; the app then sends exactly
-  //    that pair first, so the next request starts with the tokens the engine stored.
-  // 3) Nothing is deleted: folded messages stay in the chat and can be brought back.
+  // One stateless completion. Save locally after the complete stream and keep the originals for undo.
   const KEEP_PAIRS = 2;
   const [compacting, setCompacting] = useState<string | null>(null);
   const [showFolded, setShowFolded] = useState<string | null>(null);
@@ -739,14 +735,13 @@ export function Chat({
     const harmony = new AnswerSplitter();
     let summary = "";
     try {
-      const sys = [globalInstructions, meta.instructions].map((s) => (s || "").trim()).filter(Boolean).join("\n\n");
       const upTo = foldIdx[foldIdx.length - 1] + 1;
       await streamChat(
         withInstructions([
           ...historyUpTo(turns, upTo),
           { role: "user", content: t(COMPACT_PROMPT) },
         ]),
-        { maxTokens: 900, temperature: 0.2, enableThinking: false },
+        { maxTokens: 900, temperature: 0.2, enableThinking: false, compaction: true },
         {
           onAnswer: (s) => {
             for (const p of harmony.feed(s)) if (p.kind === "answer") summary += p.text;
@@ -758,7 +753,7 @@ export function Chat({
       for (const p of harmony.flush()) if (p.kind === "answer") summary += p.text;
       summary = summary.trim();
       if (!summary) throw new Error(t("The model returned an empty summary."));
-      await compactSession(summary, 0, sys || undefined);
+      if (c.signal.aborted) return;
       const sid = uid();
       const sumTurn: Turn = { id: sid, role: "user", text: summary, summary: true };
       setTurns((ts) => {

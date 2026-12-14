@@ -3124,6 +3124,7 @@ class _GGUFExpertCacheAndLoader:
         self._cache_lock = threading.RLock()
         self._closed = False
         self._prefetch_lock = threading.Lock()
+        self._prefetch_feedback = None
         self._prefetch_pool: ThreadPoolExecutor | None = None
         self._prefetch_futures: dict[tuple[int, int], Any] = {}
         self._prefetch_ready: "OrderedDict[tuple[int, int], Any]" = OrderedDict()
@@ -3553,6 +3554,22 @@ class _GGUFExpertCacheAndLoader:
         self._pregating_active = True
         return len(self._pregating_hooks)
 
+    def bind_prefetch_feedback(self, feedback) -> None:
+        """Retire this request's own speculative reads, leaving unrelated work alone."""
+        with self._prefetch_lock:
+            old = getattr(self, "_prefetch_feedback", None)
+            if old is not None:
+                for key in list(old.pending):
+                    future = self._prefetch_futures.pop(key, None)
+                    if future is not None:
+                        future.cancel()
+                        self._recycle_future_slot(future)
+                    ready = self._prefetch_ready.pop(key, None)
+                    if isinstance(ready, tuple) and len(ready) == 2:
+                        self._release_pf_slot(ready[0], None)
+                    old.retire(key)
+            self._prefetch_feedback = feedback
+
     def prefetch_expert_regions(self, regions: dict[int, list[int]], *, current_layer: int) -> int:
         """Queue raw host reads from prefill forecasts, independently of GPU B.
 
@@ -3562,6 +3579,9 @@ class _GGUFExpertCacheAndLoader:
         if self._closed or os.environ.get('QUINTESSENTIA_DISABLE_PREFETCH') == '1':
             return 0
         keep = set(map(int, regions)) | {int(current_layer)}
+        # The V4 caller supplies layers in traversal order, including empty
+        # ones. Taking a numeric difference here would break at wrap-around.
+        distances = {int(layer): d for d, layer in enumerate(regions, 1)}
         keys = []
         with self._cache_lock:
             for layer, eids in regions.items():
@@ -3573,6 +3593,7 @@ class _GGUFExpertCacheAndLoader:
                     if 0 <= key[1] < meta['num_experts'] and not self._expert_is_resident(key) and key not in keys:
                         keys.append(key)
         with self._prefetch_lock:
+            policy = getattr(self, "_prefetch_feedback", None)
             for key in list(self._prefetch_futures):
                 if key[0] not in keep:
                     future = self._prefetch_futures.pop(key)
@@ -3583,6 +3604,8 @@ class _GGUFExpertCacheAndLoader:
                     old = self._prefetch_ready.pop(key)
                     if isinstance(old, tuple) and len(old) == 2:
                         self._release_pf_slot(old[0], None)
+            if policy is not None:
+                policy.advance(self._prefetch_futures, self._prefetch_ready)
             if self._prefetch_pool is None:
                 self._prefetch_pool = ThreadPoolExecutor(max_workers=4)
             budget = max(0, min(4, 12 - len(self._prefetch_futures) - len(self._prefetch_ready)))
@@ -3592,7 +3615,11 @@ class _GGUFExpertCacheAndLoader:
                     break
                 if key in self._prefetch_ready or key in self._prefetch_futures:
                     continue
+                if policy is not None and not policy.allows(key[0], distances[key[0]]):
+                    continue
                 self._prefetch_futures[key] = self._prefetch_pool.submit(self._read_single_expert_cpu_u8, *key)
+                if policy is not None:
+                    policy.issued(key, distances[key[0]])
                 self.prefetch_submitted += 1
                 added += 1
             return added
@@ -3800,13 +3827,19 @@ class _GGUFExpertCacheAndLoader:
 
     def _pop_prefetched_cpu(self, key: tuple[int, int]):
         with self._prefetch_lock:
+            policy = getattr(self, "_prefetch_feedback", None)
             t = self._prefetch_ready.pop(key, None)
             if t is not None:
                 self.prefetch_ready_at_demand += 1
+                if policy is not None:
+                    policy.settle(policy.at_demand(key), True, True)
                 return t
             fut = self._prefetch_futures.pop(key, None)
+            if fut is not None:
+                was_ready = fut.done()
+                ticket = policy.at_demand(key) if policy is not None else None
         if fut is not None:
-            was_ready = fut.done()
+            res = None
             try:
                 res = fut.result(timeout=5.0)
                 if res is not None:
@@ -3818,6 +3851,13 @@ class _GGUFExpertCacheAndLoader:
             except Exception:
                 self._recycle_future_slot(fut)
                 return None
+            finally:
+                if ticket is not None:
+                    # Never hold the queue lock over a disk wait or attribute
+                    # completion to a later turn after cancel or timeout.
+                    with self._prefetch_lock:
+                        if policy is self._prefetch_feedback:
+                            policy.settle(ticket, was_ready, res is not None)
         return None
 
     def try_forward_fused_mxfp4_t1_all_l1_gpu(
@@ -4230,6 +4270,10 @@ class _GGUFExpertCacheAndLoader:
         u_raw = packed_u8[:, bg : bg + bu].contiguous().reshape(-1)
         d_raw = packed_u8[:, bg + bu : bg + bu + bd].contiguous().reshape(-1)
         return self._dequant_split(g_raw, u_raw, d_raw, k, meta, dtype)
+
+    def raw_expert_bytes(self, layer_idx: int) -> int:
+        """Exact quantized row size including gate, up and down blocks."""
+        return int(self._layer_meta[int(layer_idx)]["tot"])
 
     def fetch_raw_u8(self, layer_idx: int, exp_ids: list[int]) -> tuple[dict[int, tuple[Any, Any, Any]], int]:
         """Linear CPU->GPU raw-byte injection: streams quantized GGUF bytes directly to GPU (0 CPU compute / 0 dequant!)."""

@@ -1,5 +1,6 @@
 """CLI model selection and listing must agree and avoid importing the GPU runtime."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,8 +29,10 @@ raise SystemExit(main(sys.argv[1:]))
 '''
     root = Path(__file__).resolve().parents[1]
     for args in (["--help"], ["models","--quintessentia-root",str(tmp_path),"--json"]):
-        result = subprocess.run([sys.executable,"-c",script,*args],cwd=root,capture_output=True,text=True)
+        result = subprocess.run([sys.executable,"-c",script,*args],cwd=root,capture_output=True,
+                                env={**os.environ, "PYTHONIOENCODING":"utf-8"},encoding="utf-8")
         assert result.returncode == 0, result.stderr
+        assert result.stdout and result.stdout.strip()
         if args[0] == "models":
             rows = json.loads(result.stdout)
             assert rows[0]["index"] == 1 and rows[0]["name"] == "01-small"

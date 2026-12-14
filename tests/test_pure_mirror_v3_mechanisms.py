@@ -32,7 +32,7 @@ def test_bracketless_central_stem_stone_law_and_contradiction_catch():
     1. Stone Law: distinct outer outcomes (throw vs shatter) unified by matching central observed
        flight trajectory (P1 == S == P2) must yield high `tau_core` and living TENSION (NOT SPLIT!).
     2. Contradictory Stem: identical outer outcomes with opposite ObservedBehavior (P1 == -P2) must
-       yield `tau_core == 0.0` and MUST NEVER be falsely classified as EQUAL!
+       yield `tau_core == -1.0` and MUST NEVER be falsely classified as EQUAL!
     """
     e0 = torch.zeros(32, dtype=torch.float32); e0[0] = 1.0
     e1 = torch.zeros(32, dtype=torch.float32); e1[1] = 1.0
@@ -53,7 +53,11 @@ def test_bracketless_central_stem_stone_law_and_contradiction_catch():
 
     # Contradictory Stem: outer outcomes match (P0 = P3 = e0), yet ObservedBehavior flips (P1 = +e1, P2 = -e1)!
     contra = _eval_4x4_mirror_cube_full_cpu(e0, e1, e0, -e1, e0)
-    assert contra["tau_core"] == 0.0
+    assert contra["tau_core"] == -1.0
+    turn = _eval_4x4_mirror_cube_full_cpu(e0, e1, e0, e2, e0)
+    assert turn["tau_core"] == 0.0
+    assert torch.equal(turn["s_closed"], e0)
+    assert all(turn["M"][i][i] is None for i in range(4))
     assert contra["eq_status"] != EQ_EQUAL, "Bracketless central stem must block false EQUAL when P1 == -P2!"
 
 

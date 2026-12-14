@@ -26,12 +26,22 @@ class _TestLocker:
         return None
 
 
-def test_compute_runtime_limits_no_longer_collapses_to_8192_on_tight_vram_calibration():
+@pytest.mark.parametrize("host_mib", [6144, 768])
+def test_compute_runtime_limits_no_longer_collapses_to_8192_on_tight_vram_calibration(monkeypatch, host_mib):
     """Reproduces Anton's live 8192 bug: 1146.2 MiB free VRAM + 731 MiB chunk_ws on Qwen3.5-9B."""
+    from quintessentia_cli import runtime_config, kv_disk_l3, host_memory_pool
     from quintessentia_cli.runtime_config import compute_runtime_limits
 
     GiB = 1024 ** 3
     MiB = 1024 ** 2
+    # Fix the whole hardware scenario. Free RAM on the pytest host is not a
+    # property of the emulated 8 GiB GPU, and disk needs a live staging slot.
+    monkeypatch.setenv("QUINTESSENTIA_KV_OFFLOAD", "auto")
+    monkeypatch.setenv("QUINTESSENTIA_KV_DISK_L3", "auto")
+    monkeypatch.setattr(runtime_config, "_available_host_ram_bytes", lambda: host_mib * MiB)
+    monkeypatch.setattr(kv_disk_l3, "available_kv_disk_bytes", lambda: 8 * GiB)
+    monkeypatch.setattr(kv_disk_l3, "kv_quant_mode", lambda: "int8")
+    monkeypatch.setattr(host_memory_pool, "active_pool", lambda: None)
     qwen35_cfg = {
         "model_type": "qwen3_5_text",
         "max_position_embeddings": 262144,
@@ -64,9 +74,12 @@ def test_compute_runtime_limits_no_longer_collapses_to_8192_on_tight_vram_calibr
     lim = compute_runtime_limits(eng, busy=True)
     assert lim["kv_bytes_per_token"] == 32768
     assert lim["native_context_length"] == 262144
-    # Must NOT collapse to the 8192 plan floor when offload + Disk L3 are enabled!
-    assert lim["effective_context_length"] >= 65536
-    assert lim["context_limit_source"] in ("auto_vram_offload", "auto_vram_disk_offload")
+    if host_mib == 6144:
+        assert lim["effective_context_length"] >= 65536
+        assert lim["context_limit_source"] in ("auto_vram_offload", "auto_vram_disk_offload")
+    else:
+        assert lim["context_limit_source"] == "auto_vram"
+        assert lim["effective_context_length"] == lim["fast_vram_context_length"]
     assert lim["fast_vram_context_length"] is not None and lim["fast_vram_context_length"] >= 8192
     assert lim["kv_disk_l3_enabled"] is True
 

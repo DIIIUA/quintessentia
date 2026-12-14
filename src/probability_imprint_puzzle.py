@@ -117,6 +117,19 @@ class ProbabilityImprintGraph:
         # Backward-compatible attribute aliases pointing to the active feedback organ
         self.topology: Any = self.pure_mirror_feedback if self.pure_mirror_feedback is not None else self.sphere_feedback
         self.ring_feedback: Any = self.topology
+        self._reset_observations()
+
+    def reset_turn(self) -> None:
+        if self.pure_mirror_feedback is not None:
+            self.pure_mirror_feedback.reset_turn()
+        if self.sphere_feedback is not None:
+            projections = self.sphere_feedback._proj_cache
+            self.sphere_feedback = SpiralSphereMutualFeedback(self.num_layers, self.num_experts)
+            self.sphere_feedback._proj_cache = projections
+            self.ring_feedback = self.topology = self.sphere_feedback
+        self._reset_observations()
+
+    def _reset_observations(self) -> None:
         self._last_layer_u_in: Optional[Any] = None
 
         # Telemetry / cumulative counters
@@ -701,6 +714,52 @@ class ImprintPuzzleMoEOverlay:
         self.mirror_decode_direct_oneoff: int = 0
         self.mirror_diff_q1_calls: int = 0
         self.mirror_diff_q1_anchored_calls: int = 0
+
+    def set_execution_feedback(self, turn) -> None:
+        """A graph describes the current request, not the lifetime of its weight source."""
+        # Same-turn topic changes still use on_topic_shift. End a request before
+        # releasing a relay buffer: its producer may already be writing to it.
+        pending = False
+        for name in ("_interlayer_future", "_future"):
+            future = getattr(self, name)
+            if future is not None:
+                pending = True
+                if not future.cancel():
+                    try:
+                        future.result()
+                    except Exception:
+                        # Speculative payload is discarded, never promoted.
+                        pass
+                setattr(self, name, None)
+        self._interlayer_key = self._pending_tag = None
+        if pending or any(item is not None for item in self.relay.buffers):
+            if self._stream is not None:
+                self._stream.synchronize()
+                torch.cuda.current_stream(self.device).synchronize()
+            self.relay.buffers[:] = [None, None, None]
+            self.relay.area_used_bytes[:] = [0, 0, 0]
+
+        # Unlike V4, this overlay has no independently verified depth key.
+        # Even membership in these caches affects routing/fixation. Retain the
+        # shared source, immutable raw data, arena and physical memory budgets.
+        c = self.cache
+        for gu, dn, _ in c._host_lru.values():
+            for block in (gu, dn):
+                ready = block.get("_host_ready_ev")
+                if ready is not None:
+                    ready.synchronize()
+        c._host_lru.clear()
+        c._lru.clear()
+        c._cached_bytes = c._host_cached_bytes = 0
+        c._mirror_anchors.clear()
+        self._crystal_scars.clear()
+        self._topic_shift_equilibrate_layers = self._bridge_open_layers = 0
+        self.draft_only_resident = False
+        self.draft_step_hits = self.draft_step_total = 0
+        self.draft_step_weight_cov = self.draft_step_weight_tot = 0.0
+        self.last_trace = {}
+        self.contour._recent_fixation_window.clear()
+        self.graph.reset_turn()
 
     def on_topic_shift(self, layer: Optional[int] = None) -> None:
         """Signal from UnifiedProbabilityBus that trajectory shifted -> continue seamlessly (NO reset!)."""

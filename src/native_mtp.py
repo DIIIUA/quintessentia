@@ -302,6 +302,7 @@ class NativeMTPHead(nn.Module):
             cur_id += 1
 
         self._shortlist_ids = chosen
+        self._initial_shortlist_tail = tuple(chosen[self._shortlist_static_len:])
         self._shortlist_pos = {tid: idx for idx, tid in enumerate(chosen)}
         self._shortlist_ring_cursor = 0
         self._shortlist_vocab_size = vocab_size
@@ -310,6 +311,21 @@ class NativeMTPHead(nn.Module):
         self._shortlist_long = self._shortlist_gpu.to(dtype=torch.long)
         self._shortlist_dirty = False
         self.fast_vocab_enabled = True
+
+    def reset_draft_history(self) -> None:
+        """Forget observed draft candidates, independently of reusable native KV."""
+        initial = getattr(self, "_initial_shortlist_tail", ())
+        if not initial:
+            return
+        offset = self._shortlist_static_len
+        self._shortlist_ring_cursor = 0
+        if tuple(self._shortlist_ids[offset:]) == initial:
+            return
+        for tid in self._shortlist_ids[offset:]:
+            self._shortlist_pos.pop(tid, None)
+        self._shortlist_ids[offset:] = initial
+        self._shortlist_pos.update((tid, i) for i, tid in enumerate(initial, offset))
+        self._shortlist_dirty = True  # update existing device buffers before the next draft
 
     def _observe_fast_vocab_tokens(self, token_ids) -> None:
         if not self.fast_vocab_enabled or self._shortlist_gpu is None:
@@ -520,9 +536,11 @@ class NativeMTPHead(nn.Module):
         return True
 
     @torch.no_grad()
-    def commit(self, hidden, next_tokens):
+    def commit(self, hidden, next_tokens, *, update_shortlist=True):
         self._trim(self.committed)
-        self._observe_fast_vocab_tokens(next_tokens)
+        # Updates belong to this generation only. Keep auxiliary summaries out of it.
+        if update_shortlist:
+            self._observe_fast_vocab_tokens(next_tokens)
         result = self._pairs(hidden, next_tokens)
         self.committed += len(next_tokens)
         self.last_hidden = hidden[:, -1:].detach().to(self.device).clone()
@@ -538,9 +556,8 @@ class NativeMTPHead(nn.Module):
         tokens, confidences = [], []
         lm_head = self.engine.model.get_output_embeddings()
         draft_planes_env = int(os.environ.get("QUINTESSENTIA_MTP_DRAFT_PLANES", "0") or 0)
-        # Default to k=3 on Q1 lm_head for speculative drafts (-40% GDDR6 traffic, 100% lossless since trunk verifies at full k!)
-        if draft_planes_env <= 0 and self.q1_compressed and hasattr(lm_head, "active_cubes") and int(lm_head.active_cubes) >= 5:
-            draft_planes_env = 3
+        if draft_planes_env <= 0:
+            draft_planes_env = getattr(self, "_turn_planes", 0)
         old_cubes = None
         if draft_planes_env > 0 and hasattr(lm_head, "active_cubes") and int(lm_head.active_cubes) > draft_planes_env:
             old_cubes = int(lm_head.active_cubes)
@@ -557,17 +574,17 @@ class NativeMTPHead(nn.Module):
                     logits_sub = lm_head.forward_shortlist(hidden.to(self.engine.device), shortlist_i32)[0, -1]
                     k_top = min(32, int(logits_sub.numel()))
                     top_v, top_local = torch.topk(logits_sub.float(), k=k_top, dim=-1)
-                    top_p = torch.softmax(top_v, dim=-1)
+                    top_p = torch.softmax(logits_sub.float(), dim=-1)
                     tok = int(self._shortlist_ids[int(top_local[0].item())])
                     tokens.append(tok)
-                    confidences.append(float(top_p[0].item()))
+                    confidences.append(float(top_p[top_local[0]].item()))
                 else:
                     logits_1d = lm_head(hidden.to(self.engine.device))[0, -1]
                     k_top = min(32, int(logits_1d.numel()))
                     top_v, top_i = torch.topk(logits_1d.float(), k=k_top, dim=-1)
-                    top_p = torch.softmax(top_v, dim=-1)
+                    top_p = torch.softmax(logits_1d.float(), dim=-1)
                     tokens.append(int(top_i[0].item()))
-                    confidences.append(float(top_p[0].item()))
+                    confidences.append(float(top_p[top_i[0]].item()))
                 if i+1 < count:
                     hidden = self._pairs(hidden, [tokens[-1]])[:, -1:]
         finally:
@@ -591,10 +608,8 @@ class NativeMTPHead(nn.Module):
         base_hist = list(gen_history) if gen_history else []
         lm_head = self.engine.model.get_output_embeddings()
         draft_planes_env = int(os.environ.get("QUINTESSENTIA_MTP_DRAFT_PLANES", "0") or 0)
-        # k=3 draft lm_head is 100% lossless even for stochastic sampling because Leviathan/Chen verification
-        # corrects any exact difference between q (k=3 MTP) and p (full k=5 trunk)!
-        if draft_planes_env <= 0 and self.q1_compressed and hasattr(lm_head, "active_cubes") and int(lm_head.active_cubes) >= 5:
-            draft_planes_env = 3
+        if draft_planes_env <= 0:
+            draft_planes_env = getattr(self, "_turn_planes", 0)
         old_cubes = None
         if draft_planes_env > 0 and hasattr(lm_head, "active_cubes") and int(lm_head.active_cubes) > draft_planes_env:
             old_cubes = int(lm_head.active_cubes)
@@ -620,7 +635,7 @@ class NativeMTPHead(nn.Module):
                     tok = int(self._shortlist_ids[local_tok])
                     tokens.append(tok)
                     q_tok = float(q_sub[local_tok].item())
-                    confidences.append(min(0.99, max(q_tok, 0.78)))
+                    confidences.append(q_tok)
                     # Scatter into full-vocab q_i so Leviathan/Chen rejection sampling has 0.0% distribution bias!
                     q_full = torch.zeros((self._shortlist_vocab_size,), dtype=torch.float32, device=q_sub.device)
                     q_full.index_copy_(0, shortlist_long, q_sub)
@@ -632,7 +647,7 @@ class NativeMTPHead(nn.Module):
                     tok = int(torch.multinomial(q_draw, num_samples=1, generator=rng).item())
                     tokens.append(tok)
                     q_tok = float(q_i[tok].item())
-                    confidences.append(min(0.99, max(q_tok, 0.78)))
+                    confidences.append(q_tok)
                     draft_probs.append(q_i)
                 if i + 1 < count:
                     hidden = self._pairs(hidden, [tok])[:, -1:]

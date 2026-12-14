@@ -19,6 +19,7 @@ from .host_memory_pool import with_host_pool, close_engine_pool, engine_pool_sta
 import contextlib
 import copy
 import functools
+import hashlib
 import inspect
 import ctypes
 from dataclasses import asdict, dataclass
@@ -191,20 +192,17 @@ class QuintessentiaSpecGate:
     def __init__(self, max_drafts: int = 2, force_off: bool = False):
         self.max_drafts = max_drafts
         self.off = force_off
-        self.acc = [
-            [0.80, 0.58, 0.45, 0.40],
-            [0.65, 0.52, 0.45, 0.40],
-            [0.72, 0.50, 0.38, 0.30],
-        ]
-        self.acc_w = [[2.0] * 4 for _ in range(self.NUM_SOURCES)]
+        # No synthetic accepted rows or latency samples on a fresh turn.
+        self.acc = [[0.] * 4 for _ in range(self.NUM_SOURCES)]
+        self.acc_w = [[0.] * 4 for _ in range(self.NUM_SOURCES)]
         self.t = [0.0] * 6
         self.t_w = [0.0] * 6
-        self.rho = 0.12
-        self.rho_w = 1.0
+        self.rho = self.rho_w = 0.0
         self.d = [0.0] * self.NUM_SOURCES
         self.d_w = [0.0] * self.NUM_SOURCES
-        self.pb = [[(b + 0.5) / self.PBINS for b in range(self.PBINS)] for _ in range(self.NUM_SOURCES)]
-        self.pb_w = [[2.0] * self.PBINS for _ in range(self.NUM_SOURCES)]
+        self.pb = [{} for _ in range(self.NUM_SOURCES)]
+        self.pb_w = [{} for _ in range(self.NUM_SOURCES)]
+        self.deferred = [0] * self.NUM_SOURCES
         self.prop = [[0, 0, 0, 0] for _ in range(self.NUM_SOURCES)]
         self.hit = [[0, 0, 0, 0] for _ in range(self.NUM_SOURCES)]
         self.verifies = [0] * self.NUM_SOURCES
@@ -221,7 +219,7 @@ class QuintessentiaSpecGate:
         if 1 <= rows < len(self.t) and seconds > 0.0:
             self.t[rows], self.t_w[rows] = self._ema(self.t[rows], self.t_w[rows], seconds, 8.0)
             if rows > 1 and self.t_w[1] > 0.0 and self.t[1] > 0.0:
-                r = max(0.0, min(4.0, (seconds / self.t[1] - 1.0) / (rows - 1)))
+                r = (seconds / self.t[1] - 1.0) / (rows - 1)
                 self.rho, self.rho_w = self._ema(self.rho, self.rho_w, r, 8.0)
 
     def record_draft_cost(self, src: int, seconds: float) -> None:
@@ -233,82 +231,57 @@ class QuintessentiaSpecGate:
             return 1.0
         if rows < len(self.t) and self.t_w[rows] > 0.0 and self.t_w[1] > 0.0 and self.t[1] > 0.0:
             return self.t[rows] / self.t[1]
-        return 1.0 + (rows - 1) * self.rho
+        return max(1., 1.0 + (rows - 1) * self.rho)
 
     def _pbin(self, p: float) -> int:
         b = int(p * self.PBINS) if p >= 0.0 else 0
         return max(0, min(self.PBINS - 1, b))
 
-    def calibrated_p(self, src: int, p_est: float, pos_j: int) -> float:
-        bin_rate = self.pb[src][self._pbin(p_est)]
-        return 0.5 * bin_rate + 0.5 * max(p_est, self.acc[src][pos_j] * 0.85)
+    def calibrated_p(self, src, p_est, pos_j):
+        if p_est is not None:
+            key = pos_j, self._pbin(p_est)
+            if key in self.pb[src]:
+                return self.pb[src][key]
+        if self.acc_w[src][pos_j]:
+            return self.acc[src][pos_j]
+        return p_est  # None means that lookup supplied no distribution.
 
     def should_draft_second_mtp(self, p1: float) -> bool:
         if self.max_drafts < 2:
             return False
-        if self.off:
-            return p1 >= 0.55
-        a1 = self.calibrated_p(self.SRC_MTP, p1, 0)
-        if a1 < 0.55:
-            return False
-        a2 = self.acc[self.SRC_MTP][1]
-        v1 = (1.0 + a1) / self.rows_cost(2)
-        extra_d = (self.d[self.SRC_MTP] / self.t[1]) if (self.d_w[self.SRC_MTP] > 0 and self.t[1] > 0) else 0.03
-        v2 = (1.0 + a1 + a1 * a2) / (self.rows_cost(3) + extra_d)
-        return v2 > v1 and v2 > 1.02
+        return self.pick_depth(self.SRC_MTP, [p1, None]) >= 2
+
+    def _choices(self, src, probs):
+        survival = expected = 1.
+        draft_cost = self.d[src] / self.t[1] if self.t[1] else 0.
+        for j, p in enumerate(probs[:self.max_drafts]):
+            rate = self.calibrated_p(src, p, j)
+            if rate is None:
+                break
+            survival *= rate
+            expected += survival
+            yield expected / (self.rows_cost(j+2) + draft_cost)
 
     def expected_gain(self, src: int, probs: list[float]) -> float:
-        k_avail = min(len(probs), self.max_drafts)
-        if k_avail <= 0:
-            return 1.0
-        if self.off:
-            return 1.5
-        best_val = 1.0
-        e = 1.0
-        prod = 1.0
-        measured_d = (
-            self.d[src] / self.t[1]
-            if (0 <= src < self.NUM_SOURCES and self.d_w[src] > 0.0 and self.t_w[1] > 0.0 and self.t[1] > 0.0)
-            else None
-        )
-        for j in range(k_avail):
-            aj = self.calibrated_p(src, probs[j], j)
-            prod *= aj
-            e += prod
-            if measured_d is not None:
-                d_rel = measured_d
-            elif src == self.SRC_Q1:
-                d_rel = 0.25 * (j + 1)
-            elif src == self.SRC_MTP:
-                d_rel = 0.03 * (j + 1)
-            else:
-                d_rel = 0.0
-            val = e / (self.rows_cost(j + 2) + d_rel)
-            if val > best_val:
-                best_val = val
-        return best_val
+        # Gross expected yield until both times have been observed.
+        return max(self._choices(src, probs), default=1.)
 
     def pick_depth(self, src: int, probs: list[float]) -> int:
-        k_avail = min(len(probs), self.max_drafts)
-        if k_avail == 0:
-            return 0
-        if self.off:
-            return k_avail
-        best_k = 0
-        best_val = 1.0
-        e = 1.0
-        prod = 1.0
-        for j in range(k_avail):
-            aj = self.calibrated_p(src, probs[j], j)
-            prod *= aj
-            e += prod
-            val = e / self.rows_cost(j + 2)
-            if val > best_val:
-                best_val = val
-                best_k = j + 1
-        if best_k == 0:
+        k = min(self.max_drafts, len(probs))
+        if not k or self.off:
+            return k
+        vals = list(self._choices(src, probs))
+        if len(vals) < k or not self.t[1]:
+            return k
+        best = max(range(k+1), key=lambda n: (vals[n-1] if n else 1., n))
+        if best < k:
+            if self.deferred[src] >= self.t_w[k+1]:
+                self.deferred[src] = 0
+                return k
+            self.deferred[src] += 1
+        if not best:
             self.declined[src] += 1
-        return best_k
+        return best
 
     def record_result(self, src: int, judged: int, accepted: int, probs: list[float] | None = None) -> None:
         if judged < 1 or not (0 <= src < self.NUM_SOURCES):
@@ -320,9 +293,10 @@ class QuintessentiaSpecGate:
             if j < accepted:
                 self.hit[src][j] += 1
             self.acc[src][j], self.acc_w[src][j] = self._ema(self.acc[src][j], self.acc_w[src][j], ok, 16.0)
-            if probs is not None and j < len(probs):
-                b = self._pbin(probs[j])
-                self.pb[src][b], self.pb_w[src][b] = self._ema(self.pb[src][b], self.pb_w[src][b], ok, 64.0)
+            if probs is not None and j < len(probs) and probs[j] is not None:
+                b = j, self._pbin(probs[j])
+                self.pb[src][b], self.pb_w[src][b] = self._ema(
+                    self.pb[src].get(b, 0.), self.pb_w[src].get(b, 0.), ok, 64.0)
 
     def summary(self) -> dict[str, Any]:
         mtp_prop = sum(self.prop[0])
@@ -348,7 +322,7 @@ class QuintessentiaSpecGate:
             "q1_accept_rate_pct": round(100.0 * q1_hit / max(1, q1_prop), 2),
             "overall_accept_rate_pct": round(100.0 * tot_hit / max(1, tot_prop), 2),
             "declined_low_confidence": sum(self.declined),
-            "measured_rho_extra_row_cost": round(self.rho, 4),
+            "measured_rho_extra_row_cost": round(self.rho, 4) if self.rho_w else None,
         }
 
 
@@ -383,6 +357,13 @@ class HybridSpecSnapshotManager:
 
     def end_capture(self) -> None:
         self.active_capture = False
+
+    @torch.inference_mode()
+    def clear_snapshots(self) -> None:
+        self.active_capture = False
+        self._captured_row0_count = 0
+        self.snap_conv.zero_()
+        self.snap_rec.zero_()
 
     def save_row(self, layer_idx: int, row_r: int, conv_state: torch.Tensor, rec_state: torch.Tensor) -> None:
         if not self.active_capture or row_r >= self.max_slots:
@@ -1484,6 +1465,8 @@ class QuintessentiaKVPrefixSession:
     """Multi-turn KV + GatedDeltaNet + MTP session ledger with Host-RAM & Temp Disk L3 parking (`0 MiB` idle VRAM)."""
 
     def __init__(self, *, disk_l3_store: Any = None):
+        self.relation_mode = "original"
+        self.develop_prefix = None
         self.fed: list[int] = []
         self.unfed_tail: list[int] = []
         self.chatml_think_format: bool = False
@@ -1510,6 +1493,7 @@ class QuintessentiaKVPrefixSession:
 
     def reset(self) -> None:
         self._close_parked_disk_files()
+        self.develop_prefix = None
         self.fed = []
         self.unfed_tail = []
         self.chatml_think_format = False
@@ -1767,6 +1751,8 @@ class QuintessentiaKVPrefixSession:
                 entry.pop("_backing_v", None)
                 total_bytes += entry["keys"].nbytes + entry["values"].nbytes
         self.fed = list(self.fed[:n])
+        if self.develop_prefix is not None:
+            self.develop_prefix = self.develop_prefix[:n].clone()
         self.unfed_tail = []
         self.parked_bytes = total_bytes
         self.parked_disk_bytes = total_disk_bytes
@@ -1774,6 +1760,8 @@ class QuintessentiaKVPrefixSession:
 
     def kv_prefix_reuse(self, new_prompt_ids: list[int], *, allow_truncate: bool = True) -> int:
         L = len(self.fed)
+        if self.relation_mode == "develop" and (self.develop_prefix is None or len(self.develop_prefix) != L):
+            return 0
         if self.tainted or L <= 0 or self.parked_backbone is None:
             return 0
         if L < len(new_prompt_ids) and new_prompt_ids[:L] == self.fed:
@@ -2008,6 +1996,7 @@ class _IncrementalThinkSplitter:
         # `assistant\n` and the reasoning block opens in the generated text itself.
         self._may_open = not start_in_thinking
         self._strip_think_newlines = False
+        self._answer_boundary = True
 
     def push(self, new_text: str, final: bool = False) -> list[tuple[str, str]]:
         if not new_text and not final:
@@ -2069,6 +2058,26 @@ class _IncrementalThinkSplitter:
                     return out
                 self.buf = stripped
                 self._strip_leading_newlines = False
+            # Some chat templates produce an orphan close, or repeat the
+            # delimiter around one stray character ("Б\n</think>\nБ").
+            # Resolve it before publishing the first answer delta. Limit
+            # lookahead to one alphanumeric and the delimiter, never scan
+            # ordinary prose, code or subsequent occurrences for markup.
+            while self._answer_boundary and self.buf:
+                head = self.buf.lstrip("\r\n")
+                if head[:1].isalnum():
+                    head = head[1:].lstrip("\r\n")
+                n = len(self.buf) - len(head)
+                if n <= len(self.CLOSE_TAG):
+                    if head.startswith(self.CLOSE_TAG):
+                        if n:
+                            out.append(("thinking", self.buf[:n]))
+                        self.buf = head[len(self.CLOSE_TAG):].lstrip("\r\n")
+                        self._strip_leading_newlines = not self.buf
+                        continue
+                    if not final and self.CLOSE_TAG.startswith(head):
+                        return out
+                self._answer_boundary = False
             if self.buf:
                 out.append(("answer", self.buf))
                 self.buf = ""
@@ -2814,6 +2823,27 @@ _CHAT_TEMPLATE_TURN_STOP_TOKENS: tuple[str, ...] = (
 )
 
 
+def _relation_boundary_ids(tokenizer: Any, eos_ids) -> set[int]:
+    """Keep atomic protocol markers out of structural votes without adding stops."""
+    ids = set(getattr(tokenizer, "all_special_ids", ()) or ()).union(eos_ids)
+    encode = getattr(tokenizer, "encode", None)
+    decode = getattr(tokenizer, "decode", None)
+    if not callable(encode) or not callable(decode):
+        return ids
+    for marker in ("<think>", "</think>", "<|im_start|>", "<|im_end|>",
+                   "<|channel|>", "<|message|>", "<|start|>", "<|end|>", "<|return|>"):
+        try:
+            pieces = encode(marker, add_special_tokens=False)
+            if len(pieces) != 1:
+                continue  # never mask ordinary fragments such as '<' or 'think'
+            token = int(pieces[0])
+            if token not in ids and token >= 0 and decode([token], skip_special_tokens=False) == marker:
+                ids.add(token)
+        except (KeyError, ValueError, TypeError, NotImplementedError, OverflowError):
+            continue
+    return ids
+
+
 def _resolve_effective_eos_ids(tokenizer: Any, config: Any = None, model_dir: Path | None = None) -> set[int]:
     """Collects primary EOS plus chat-template turn-end tokens (e.g. Phi `<|end|>`, Gemma `<end_of_turn>`).
 
@@ -2956,6 +2986,7 @@ def sample_next_token(
     cfg: SamplingConfig | None,
     *,
     rng: torch.Generator | None = None,
+    relations=None,
 ) -> int:
     """Selects next token id on GPU/CPU with optional anti-loop penalties and top-k/top-p sampling.
 
@@ -2964,6 +2995,8 @@ def sample_next_token(
     """
     row = logits_row.reshape(-1)
     if cfg is None or cfg.is_greedy_plain:
+        if relations is not None:
+            return relations.greedy(row)
         return int(row.argmax(dim=-1).item())
 
     scores = row.float().clone()
@@ -2986,16 +3019,24 @@ def sample_next_token(
 
     temp = float(cfg.temperature)
     if temp <= 0.0:
+        if relations is not None:
+            return relations.greedy(scores)
         return int(scores.argmax(dim=-1).item())
 
     scores = scores / temp
     top_k = int(cfg.top_k)
     top_p = float(cfg.top_p)
 
-    def _multinomial_pick(p: torch.Tensor) -> int:
+    def _multinomial_pick(p: torch.Tensor, ids=None) -> int:
+        if relations is not None:
+            p, witness = relations.distribution(p, ids)
         if rng is not None and rng.device != p.device:
             p = p.to(rng.device)
-        return int(torch.multinomial(p, num_samples=1, generator=rng).item())
+        pos = int(torch.multinomial(p, num_samples=1, generator=rng).item())
+        token = pos if ids is None else int(ids[pos].item())
+        if relations is not None:
+            relations.commit(token, witness)
+        return token
 
     if 0 < top_k < vocab:
         top_v, top_i = torch.topk(scores, k=top_k)
@@ -3006,8 +3047,7 @@ def sample_next_token(
             keep[0] = True
             probs = torch.where(keep, probs, torch.zeros_like(probs))
             probs = probs / probs.sum().clamp_min(1e-12)
-        pos = _multinomial_pick(probs)
-        return int(top_i[pos].item())
+        return _multinomial_pick(probs, top_i)
 
     if 0.0 < top_p < 1.0:
         sorted_v, sorted_i = torch.sort(scores, descending=True)
@@ -3017,8 +3057,7 @@ def sample_next_token(
         keep[0] = True
         probs = torch.where(keep, probs, torch.zeros_like(probs))
         probs = probs / probs.sum().clamp_min(1e-12)
-        pos = _multinomial_pick(probs)
-        return int(sorted_i[pos].item())
+        return _multinomial_pick(probs, sorted_i)
 
     probs = torch.softmax(scores, dim=-1)
     return _multinomial_pick(probs)
@@ -3101,7 +3140,22 @@ class QuintessentiaUnifiedEngine:
         token_ledger_dir: str | Path | None = None,
         session_id: str = "default",
         ram_pool: str = "off",
+        execution_feedback: str = "active",
+        graph_attention: str = "sdpa",
+        relation_mode: str = "original",
     ):
+        if graph_attention not in ("sdpa", "tiled"):
+            raise ValueError("graph_attention must be sdpa or tiled")
+        self.graph_attention = graph_attention
+        from src.relational_state import check_mode
+        self.relation_mode = check_mode(relation_mode)
+        self._turn_relations = None
+        from src.execution_feedback import MODES
+        if execution_feedback not in MODES:
+            raise ValueError(f"execution_feedback must be one of {MODES}")
+        self.execution_feedback = execution_feedback if enable_rssf_balance else "off"
+        self._turn_feedback = None
+        self._session_router_evidence = None
         if device not in ("auto", "cpu"):
             raise ValueError("device must be auto or cpu")
         if q1_micro_agent_tol is not None and (
@@ -4060,10 +4114,44 @@ class QuintessentiaUnifiedEngine:
             except Exception:
                 pass
 
+    def _attach_feedback(self, feedback):
+        """The engine owns one request. Reset forecasts even on error, cancellation and compaction."""
+        self._turn_feedback = feedback
+        runner = getattr(self, "_q1_cubes_runner", None)
+        if runner is not None:
+            runner.execution_feedback = feedback
+            overlay = getattr(getattr(runner, "moe_cache", None), "_imprint_overlay", None)
+            if overlay is not None and hasattr(overlay, "set_execution_feedback"):
+                overlay.set_execution_feedback(feedback)
+
+    @staticmethod
+    def _prefill_forecast_available(physical, driver, device):
+        """Compare like-for-like free bytes for the optional drain forecast.
+
+        The physical estimator already includes a cap for context, pending
+        weights, and allocator reuse. A raw driver sample by itself treats
+        idle blocks held by this same allocator as if another process owned
+        them. Inactive split blocks cannot be returned to the driver yet,
+        but they can serve this allocator again for repeated tensor shapes.
+        Exclude all still-active bytes (including pending stream frees).
+        This is a trend signal only, never a grant for a new allocation.
+        """
+        if driver is None or driver >= physical:
+            return physical
+        try:
+            stats = torch.cuda.memory_stats(device)
+            reserved = int(stats["reserved_bytes.all.current"])
+            active = int(stats["active_bytes.all.current"])
+        except (RuntimeError, KeyError, AttributeError, TypeError, ValueError):
+            return driver
+        return min(physical, driver + max(0, reserved - active))
+
     def _effective_prefill_chunk(self, remaining_tokens: int) -> int:
         """Adapts the prefill chunk size via calibrated workspace need + RSSF EC/FDS/8-force balance."""
-        base = max(1, int(self.prefill_chunk_tokens))
-        if remaining_tokens <= 128 or self.engine is None or getattr(self.engine, "device", None) is None:
+        base = max(1, min(int(self.prefill_chunk_tokens), getattr(self, "_kv_chunk_cap", self.prefill_chunk_tokens)))
+        prior = getattr(self, "_turn_feedback", None)
+        keep_observing = prior is not None and prior.mode != "off" and prior.prefill.previous is not None
+        if (remaining_tokens <= 128 and not keep_observing) or self.engine is None or getattr(self.engine, "device", None) is None:
             return base
         gpu_dev = self._gpu_metric_device()
         is_cuda = bool(gpu_dev is not None and gpu_dev.type == "cuda" and torch.cuda.is_available())
@@ -4112,18 +4200,37 @@ class QuintessentiaUnifiedEngine:
                     secondary_free_bytes=sec_free_b,
                 )
                 advised = min(advised, max(128, rssf_chunk))
+            feedback = getattr(self, "_turn_feedback", None)
+            if feedback is not None and total_b > 0:
+                # Preserve every independently established ceiling, including
+                # EC/FDS. A pressure forecast must never relax a physical guard.
+                free = (self._prefill_forecast_available(free_b, sec_free_b, gpu_dev)
+                        if is_cuda else free_b)
+                stride = 4 if (getattr(self, "prefill_wavefront", False) and is_cuda
+                               and getattr(self, "_develop_history", None) is None) else 1
+                return feedback.prefill.advise(
+                    limit=advised, remaining=remaining_tokens, available=free,
+                    reserve=max(192 * MiB, int(total_b * 0.05)), stride=stride,
+                    resident_bytes=getattr(getattr(self, "_q1_cubes_runner", None), "resident_bytes", None),
+                    sensor="cuda" if is_cuda else "host")
             return advised
         except Exception:
-            pass
-        return base
+            # A missing sensor breaks the trajectory. Never fall through to
+            # a larger chunk if an earlier guard has already reduced it.
+            if getattr(self, "_turn_feedback", None) is not None:
+                self._turn_feedback.prefill.sensor_gap()
+            return advised
 
-    def _abort_cleanup(self) -> None:
+    def _abort_cleanup(self, *, preserve_session: bool = False) -> None:
         """Restores a clean engine after a cancelled or failed generation (no VRAM or busy ring slot may stay behind)."""
-        self.session.reset()
-        self._session_messages.clear()
-        self._session_prompt_messages.clear()
-        self._session_last_tool_calls.clear()
-        self._session_tools_sig = ""
+        if not preserve_session:
+            self._session_router_evidence = None
+            self._session_thought_anchor = None
+            self.session.reset()
+            self._session_messages.clear()
+            self._session_prompt_messages.clear()
+            self._session_last_tool_calls.clear()
+            self._session_tools_sig = ""
         eng = self.engine
         if eng is not None:
             if hasattr(eng, "reset_after_cancel"):
@@ -4193,7 +4300,97 @@ class QuintessentiaUnifiedEngine:
                 self.session.disk_l3_store = store
         return store
 
+    def _discard_paused_turn(self):
+        paused = getattr(self, "_paused_turn", None)
+        self._paused_turn = None
+        if paused is not None:
+            paused.discard()
+
+    def can_resume_turn(self, key, messages, enable_thinking, tools, tool_choice, owner=""):
+        from .paused_turn import request_digest
+        paused = getattr(self, "_paused_turn", None)
+        return paused is not None and paused.matches(
+            key, request_digest(messages, enable_thinking, tools, tool_choice, owner))
+
+    def _park_interruption(self, point, key, request, prompt, generated, *, feedback=None):
+        from .paused_turn import PausedTurn
+        paused = PausedTurn(hashlib.sha256(key.encode()).digest(), request, list(prompt), list(generated),
+                            bool(getattr(self, "_last_prompt_opened_think", False)),
+                            bool(getattr(self, "_last_prompt_chatml_think", False)),
+                            recovery=dict(getattr(self, "_last_ledger_recovery", {}) or {}))
+        self._discard_paused_turn()
+        self._paused_turn = paused
+        ids = paused.prompt + paused.generated
+        try:
+            past, cursor = point.take(ids)
+            if past is None or getattr(self, "fast_qwen", False):
+                return
+            cache = QuintessentiaKVPrefixSession(disk_l3_store=self._get_kv_disk_l3_store())
+            paused.cache = cache
+            # Park only verified backbone inputs. The last sampled token
+            # belongs to the next forward, never to a speculative MTP draft.
+            cache.record_turn_end(config=self.engine.config, all_ids_full=ids[:cursor],
+                                  past_key_values=past, last_fed_h_post=None, engine=self.engine,
+                                  mtp_head=None, captured={}, consumed_tokens=cursor,
+                                  chatml_think_format=paused.chatml)
+            if not cache.parked_backbone or cache.tainted:
+                paused.discard()
+            elif feedback is not None and feedback.mode == "active":
+                # Only completed prompt inputs. A verified draft, a guess or
+                # the current forecast policy is never a prefix observation.
+                paused.router_evidence = feedback.prompt.snapshot(prompt[:cursor])
+        except Exception as exc:
+            # A failed optional park must not mask cancellation or keep a
+            # partially written cache. Token-only resume is still safe.
+            paused.discard()
+            _warn_runtime_once("pause_park", f"Token-only pause ({type(exc).__name__})")
+
+    def _drop_gateway_prefix(self) -> None:
+        state = getattr(self, "_gateway_prefix", None)
+        self._gateway_prefix = None
+        if state is not None:
+            _, fields = state
+            fields["session"].reset()
+            if fields["_paused_turn"] is not None:
+                fields["_paused_turn"].discard()
+
+    @contextlib.contextmanager
+    def gateway_session(self, scope: str, *, cache: bool):
+        """One volatile gateway prefix, separate from the Desktop chat and its disk ledger.
+
+        Hold the generation coordinator throughout, including the final generator.close().
+        Only the local gateway creates the process nonce. Every request still needs its
+        own history and passes the normal prompt, tool and token-prefix checks.
+        """
+        saved = getattr(self, "_gateway_prefix", None)
+        if saved is not None and (not cache or saved[0] != scope):
+            self._drop_gateway_prefix()
+            saved = None
+        remote = saved[1] if saved is not None else {
+            "session": QuintessentiaKVPrefixSession(disk_l3_store=getattr(self, "_kv_disk_l3_store", None)),
+            "_session_messages": [], "_session_prompt_messages": [], "_session_last_tool_calls": [],
+            "_session_tools_sig": "", "_session_thought_anchor": None, "_session_router_evidence": None,
+            "_paused_turn": None, "_last_ledger_recovery": {}, "token_ledger": None,
+        }
+        local = {key: getattr(self, key, None) for key in remote}
+        self._gateway_prefix = None
+        self.__dict__.update(remote)
+        try:
+            yield
+        finally:
+            try:
+                if cache and (self.session.parked_backbone is not None or self._paused_turn is not None):
+                    self._gateway_prefix = (scope, {key: getattr(self, key) for key in remote})
+                else:
+                    self.session.reset()
+                    self._discard_paused_turn()
+            finally:
+                self.__dict__.update(local)
+
     def reset_session(self, *, clear_ledger: bool = True) -> None:
+        self._drop_gateway_prefix()
+        self._discard_paused_turn()
+        self._session_router_evidence = None
         self.session.reset()
         self._session_messages.clear()
         self._session_prompt_messages.clear()
@@ -4206,6 +4403,33 @@ class QuintessentiaUnifiedEngine:
             "disk_prefix_tokens": 0,
             "kv_reused_tokens": 0,
         }
+        self._reset_turn_strategy()
+        if clear_ledger and getattr(self, "token_ledger", None) is not None:
+            self.token_ledger.clear_active_window(reason="session_reset")
+        self._release_transient_state()
+
+    def _reset_turn_strategy(self) -> None:
+        """Release predictions, independently of the verified token/KV prefix."""
+        self._reset_prompt_trackers()
+        spec = getattr(self, "speculator", None)
+        mirror = getattr(spec, "mirror_spec", None)
+        if mirror is not None:
+            mirror.reset()
+        reset_draft = getattr(getattr(spec, "native", None), "reset_draft_history", None)
+        if reset_draft is not None:
+            reset_draft()
+        runner = getattr(self, "_q1_cubes_runner", None)
+        clear = getattr(runner, "clear_turn_anchors", None)
+        if clear is not None:
+            clear()
+        route = getattr(self, "_region_controller", None)
+        if route is not None:
+            route.cancel_capture()
+            route.decisions.clear()
+        self._session_thought_anchor = None
+
+    def _reset_prompt_trackers(self) -> None:
+        """Discard per-prompt predictions without deleting a parked conversation or its ledger."""
         warmup = getattr(self.engine, "probability_warmup", None)
         if warmup is not None:
             warmup.reset()
@@ -4213,9 +4437,6 @@ class QuintessentiaUnifiedEngine:
             self.survivor_tracker.reset()
         if getattr(self, "generation_balance", None) is not None:
             self.generation_balance.reset_session()
-        if clear_ledger and getattr(self, "token_ledger", None) is not None:
-            self.token_ledger.clear_active_window(reason="session_reset")
-        self._release_transient_state()
 
     def compact_session(
         self,
@@ -4296,8 +4517,10 @@ class QuintessentiaUnifiedEngine:
         eos_ended = bool(compacted_ids and compacted_ids[-1] in eos_ids)
 
         # Drop old parked RAM KV (prefix changed to the new compact epoch), keep disk archive intact
+        self._discard_paused_turn()
         self.session.reset()
         self._session_messages = list(compacted_msgs)
+        self._session_router_evidence = None
         self._session_prompt_messages = list(compacted_msgs[:-1]) if compacted_msgs else []
         self._session_last_tool_calls.clear()
         self._session_thought_anchor = None
@@ -4603,7 +4826,10 @@ class QuintessentiaUnifiedEngine:
                 "pcie_h2d_gb_s": pcie_gb_s,
                 "elapsed_s": round(time.perf_counter() - t_all, 2),
             }
-            lim = self.runtime_limits(busy=False)
+            # Only after the probe has released its KV. A live server must
+            # never treat the free space left during a turn as the whole window.
+            lim = compute_runtime_limits(self, simulate=True)
+            self._calibrated_limits = lim
             self.calibration["fast_vram_context_length"] = lim.get("fast_vram_context_length")
             self.calibration["effective_context_length"] = lim.get("effective_context_length")
             if verbose:
@@ -4617,6 +4843,7 @@ class QuintessentiaUnifiedEngine:
             return dict(self.calibration)
         except Exception as exc:
             self.reset_session(clear_ledger=False)
+            self._calibrated_limits = None
             self.calibration = {"ok": False, "error": str(exc)}
             return dict(self.calibration)
 
@@ -4666,6 +4893,7 @@ class QuintessentiaUnifiedEngine:
                 "prefill_wavefront_enabled": self.prefill_wavefront,
                 "parked_session_tokens": len(self.session.fed),
                 "parked_session_ram_mib": round(self.session.parked_bytes / MiB, 2),
+                "parked_session_disk_mib": round(getattr(self.session, "parked_disk_bytes", 0) / MiB, 2),
                 "session_park_error": getattr(self.session, 'last_park_error', None),
                 "generations_started": self.generations_started,
                 "generations_cancelled": self.generations_cancelled,
@@ -4736,6 +4964,8 @@ class QuintessentiaUnifiedEngine:
             if getattr(self, "token_ledger", None) is not None:
                 snap["token_ledger"] = self.token_ledger.stats()
             snap["rssf_balance_enabled"] = bool(getattr(self, "enable_rssf_balance", True))
+            snap["execution_feedback_mode"] = getattr(self, "execution_feedback", "off")
+            snap["relation_mode"] = getattr(self, "relation_mode", "original")
             diag_map = dict(getattr(self, "_diagnostics", {}))
             if diag_map:
                 snap["diagnostics"] = diag_map
@@ -4799,6 +5029,14 @@ class QuintessentiaUnifiedEngine:
             and len(self.session.fed) > 0
             and self.session.parked_backbone is not None
         )
+        # Request-local evidence. Never serialize message text, token IDs or hashes.
+        prior_len = len(self.session.fed)
+        trace = self._prefix_trace = {
+            "prior_fed": prior_len, "tools_match": cur_tools_sig == getattr(self, "_session_tools_sig", ""),
+            "reason": ("disabled" if not use_session_cache else "empty" if not prior_len else
+                       "no_backbone" if self.session.parked_backbone is None else
+                       "tools_changed" if not has_parked else "history_shape"),
+        }
 
         def _unpark_for(full_ids: list[int], reused: int) -> tuple[Any, float]:
             target_len = len(full_ids) + min(2048, max(0, int(max_new_tokens)))
@@ -4818,8 +5056,10 @@ class QuintessentiaUnifiedEngine:
         def _try_unpark_for(full_ids: list[int], reused: int) -> tuple[Any, float, int]:
             try:
                 past_kv, unpark_ms = _unpark_for(full_ids, reused)
+                trace["reason"] = "reused"
                 return past_kv, unpark_ms, reused
             except PoolExhausted:
+                trace["reason"] = "unpark_pool_exhausted"
                 # Optional parked session KV + growth transiently overflowed/fragmented the fixed RAM pool.
                 # Drop the parked prefix cleanly and fall back to fresh 1.0x prefill without failing the turn!
                 self.session.reset()
@@ -4831,6 +5071,36 @@ class QuintessentiaUnifiedEngine:
                     except Exception:
                         pass
                 return None, 0.0, 0
+
+        resume = getattr(self, "_resuming_turn", None)
+        if resume is not None and use_session_cache:
+            ids = resume.prompt + resume.generated
+            self._check_context_budget(len(ids), max_new_tokens)
+            self._last_prompt_opened_think = resume.opened_think
+            self._last_prompt_chatml_think = resume.chatml
+            if resume.recovery.get("epoch") == self._last_ledger_recovery["epoch"]:
+                self._last_ledger_recovery.update(resume.recovery)
+            self._last_ledger_recovery.update(recovery_mode="paused_tokens", kv_reused_tokens=0)
+            if resume.cache is not None:
+                reused = resume.cache.kv_prefix_reuse(ids, allow_truncate=False)
+                if reused:
+                    self.session.reset()
+                    self.session, resume.cache = resume.cache, None
+                    past, ms, count = _try_unpark_for(ids, reused)
+                    if count:
+                        self._last_ledger_recovery.update(recovery_mode="paused_kv", kv_reused_tokens=count)
+                    return ids, count, past, ms
+            return ids, 0, None, 0.0
+
+        def _adopt_exact_pause(ids):
+            # Normal conversation uses only what the client actually supplied.
+            # No replay of a generated suffix or a guessed assistant turn.
+            paused = getattr(self, "_paused_turn", None)
+            if (use_session_cache and paused is not None and paused.cache is not None
+                    and getattr(paused, "relation_mode", "original") == getattr(self.session, "relation_mode", "original")):
+                if paused.cache.kv_prefix_reuse(ids, allow_truncate=False):
+                    self.session.reset()
+                    self.session, paused.cache = paused.cache, None
 
         def _render_suffix(tail_msgs: list[dict[str, Any]], prev_ended_eos: bool, chatml_fmt: bool) -> str | None:
             s = render_incremental_turn_suffix(
@@ -4860,17 +5130,42 @@ class QuintessentiaUnifiedEngine:
             )
             is_direct_continuation = False
             tail_msgs: list[dict[str, Any]] = []
+            before_sigs = canonical_message_sigs(prev_prompt_msgs)
+            current_sigs = canonical_message_sigs(norm_msgs[:prev_n])
+            if before_sigs != current_sigs:
+                first = next((i for i, (a, b) in enumerate(zip(before_sigs, current_sigs)) if a != b),
+                             min(len(before_sigs), len(current_sigs)))
+                trace.update(reason="history_changed", changed_message=first)
+                if first < min(prev_n, len(norm_msgs)):
+                    old, new = prev_prompt_msgs[first], norm_msgs[first]
+                    role = new.get("role")
+                    trace["changed_role"] = role if role in ("system", "user", "assistant", "tool") else "other"
+                    if old.get("role") != role:
+                        trace["changed_field"] = "role"
+                    elif old.get("content") != new.get("content"):
+                        trace["changed_field"] = "content"
+                        if role == "system":
+                            a, b = str(old.get("content") or ""), str(new.get("content") or "")
+                            common = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+                            trace["system_common_chars"] = common
+                            trace["system_prev_chars"] = len(a)
+                            trace["system_now_chars"] = len(b)
+                    else:
+                        trace["changed_field"] = "tool_metadata"
             if (
                 prev_n > 0
                 and len(norm_msgs) >= prev_n + 2
-                and canonical_message_sigs(norm_msgs[:prev_n]) == canonical_message_sigs(prev_prompt_msgs)
+                and current_sigs == before_sigs
             ):
                 asst_msg = norm_msgs[prev_n]
                 cand_tail = norm_msgs[prev_n + 1 :]
+                trace["reason"] = "unexpected_tail"
                 if asst_msg.get("role") == "assistant" and cand_tail and all(
                     m.get("role") in ("tool", "user") for m in cand_tail
                 ):
+                    trace["reason"] = "assistant_changed"
                     if asst_msg.get("tool_calls") and prev_tool_calls:
+                        trace["reason"] = "calls_changed"
                         is_direct_continuation = tool_calls_match_signature(
                             asst_msg.get("tool_calls"), prev_tool_calls
                         )
@@ -4891,6 +5186,7 @@ class QuintessentiaUnifiedEngine:
                 prev_full = self.session.fed + self.session.unfed_tail
                 prev_ended_eos = bool(prev_full and prev_full[-1] in eos_ids)
                 suffix_str = _render_suffix(tail_msgs, prev_ended_eos, self.session.chatml_think_format)
+                trace["reason"] = "parked_state_invalid" if suffix_str else "no_template_suffix"
                 if suffix_str:
                     suffix_ids = self.tokenizer(suffix_str, add_special_tokens=False).input_ids
                     full_ids = prev_full + suffix_ids
@@ -4931,6 +5227,7 @@ class QuintessentiaUnifiedEngine:
                     self._last_prompt_chatml_think = (
                         ledger.chatml_think_format or "<|im_start|>assistant\n<think>" in suffix_str
                     )
+                    _adopt_exact_pause(full_ids)
                     reused = 0
                     if len(self.session.fed) > 0 and self.session.parked_backbone is not None:
                         reused = self.session.kv_prefix_reuse(full_ids, allow_truncate=True)
@@ -4980,6 +5277,7 @@ class QuintessentiaUnifiedEngine:
         prompt_ids = self.tokenizer(prompt_str, return_tensors="pt").input_ids[0].tolist()
         self._check_context_budget(len(prompt_ids), max_new_tokens)
 
+        _adopt_exact_pause(prompt_ids)
         can_reuse_prefix = (
             use_session_cache
             and len(self.session.fed) > 0
@@ -4987,11 +5285,22 @@ class QuintessentiaUnifiedEngine:
         )
         if can_reuse_prefix:
             reused = self.session.kv_prefix_reuse(prompt_ids, allow_truncate=False)
+            if not reused:
+                trace["common_prefix_tokens"] = next(
+                    (i for i, (a, b) in enumerate(zip(self.session.fed, prompt_ids)) if a != b),
+                    min(len(self.session.fed), len(prompt_ids)))
             if reused > 0:
                 past_kv, unpark_ms, reused = _try_unpark_for(prompt_ids, reused)
                 if reused > 0:
+                    # A paused prefill may match only part of a brand-new
+                    # prompt. It proves nothing about the last *completed*
+                    # disk turn. Never splice that turn's delta onto these IDs.
+                    archived = getattr(ledger, "active_tokens", ())
+                    same_branch = (not archived or
+                                   (len(archived) <= len(prompt_ids)
+                                    and prompt_ids[:len(archived)] == archived))
                     self._last_ledger_recovery = {
-                        "kind": "exact_continuation",
+                        "kind": "exact_continuation" if same_branch else "fresh",
                         "recovery_mode": "exact_kv_reuse",
                         "matched_turn_index": -1,
                         "disk_prefix_tokens": 0,
@@ -5023,6 +5332,11 @@ class QuintessentiaUnifiedEngine:
 
         return _check
 
+    def _commit_develop(self, count):
+        history = getattr(self, "_develop_history", None)
+        if history is not None:
+            history.commit(count)
+
     def _prefill(
         self,
         tail_ids: list[int],
@@ -5047,6 +5361,8 @@ class QuintessentiaUnifiedEngine:
             cur_chunk = self._effective_prefill_chunk(n - a)
             b = min(n, a + cur_chunk)
             is_last = b == n
+            if getattr(self, "_turn_feedback", None) is not None:
+                self._turn_feedback.prefill_final = is_last
             lg, past = forward_step_all_logits(
                 self.engine,
                 torch.tensor([tail_ids[a:b]], dtype=torch.long),
@@ -5055,11 +5371,14 @@ class QuintessentiaUnifiedEngine:
                 logits_to_keep=1,
             )
             h_chunk = self.captured["post_norm"].clone()
+            self._commit_develop(b - a)
             if is_last:
                 t_anchor = getattr(self, "_active_thought_anchor", None)
                 if t_anchor is not None:
                     lg = t_anchor.on_prefill_end(self, past, lg)
-                picked = int(lg[0, -1].argmax(dim=-1).item())
+                relations = getattr(self, "_turn_relations", None)
+                picked = (int(lg[0, -1].argmax(dim=-1).item()) if relations is None
+                          else self._sample_next_token(lg[0, -1], list(self._resumed_output_ids)))
                 last_h = h_chunk[:, -1:, :].clone()
             del lg
             if use_mtp:
@@ -5068,6 +5387,8 @@ class QuintessentiaUnifiedEngine:
             del h_chunk
             self.captured.pop("post_norm", None)
             a = b
+        if getattr(self, "_turn_feedback", None) is not None:
+            self._turn_feedback.finish_prefill()
         return picked, past, last_h, mtp_draft
 
     def _sample_next_token(self, logits_row: torch.Tensor, gen_history: list[int] | None = None) -> int:
@@ -5076,6 +5397,7 @@ class QuintessentiaUnifiedEngine:
             gen_history,
             getattr(self, "_active_sampling", None),
             rng=getattr(self, "_sampling_rng", None),
+            relations=getattr(self, "_turn_relations", None),
         )
 
     def _stream_bf16(
@@ -5086,6 +5408,7 @@ class QuintessentiaUnifiedEngine:
         cancel_check: Callable[[], bool] | None,
         cached_prefix_len: int = 0,
         past_kv: Any = None,
+        disk_l3_store: Any = None,
     ) -> Iterator[dict[str, Any]]:
         """Greedy BF16 generation for HF and GGUF checkpoints on the ring.
 
@@ -5101,7 +5424,7 @@ class QuintessentiaUnifiedEngine:
         n = len(prompt_ids)
         start = max(0, min(int(cached_prefix_len), n - 1))
         all_ids = list(prompt_ids)
-        gen_history: list[int] = []
+        gen_history: list[int] = list(getattr(self, "_resumed_output_ids", ()))
         past = past_kv if start > 0 else None
         if past is None:
             from .kv_offload import make_offloaded_kv_cache, plan_kv_cache
@@ -5117,13 +5440,17 @@ class QuintessentiaUnifiedEngine:
                     device=self.engine.device,
                     disable_prefetch=disable_pf,
                     offload_layer_count=n_offload,
-                    disk_l3_store=self._get_kv_disk_l3_store(),
+                    disk_l3_store=disk_l3_store if disk_l3_store is not None else self._get_kv_disk_l3_store(),
                 )
         picked = -1
         phase_ref = ["prefill"]
         self._wavefront_windows = []
-        stride = chunk * (4 if self.prefill_wavefront else 1)
-        if cancel_check is not None:
+        # A wavefront interleaves chunks of several layers. Develop requires
+        # a completed sequence of decoder blocks per verified chunk.
+        wavefront = self.prefill_wavefront and getattr(self, "_develop_history", None) is None
+        stride = chunk * (4 if wavefront else 1)
+        pause = getattr(self, "_pause_point", None)
+        if cancel_check is not None and pause is None:
             self.engine._step_cancel_check = lambda: check(phase_ref[0])
         try:
             with torch.no_grad():
@@ -5136,8 +5463,10 @@ class QuintessentiaUnifiedEngine:
                 hud_beacon = getattr(self, "_hud_beacon", None)
                 while a < n:
                     check("prefill")
+                    if pause is not None:
+                        pause.writing()
                     cur_chunk = self._effective_prefill_chunk(n - a)
-                    cur_stride = cur_chunk * (4 if self.prefill_wavefront else 1)
+                    cur_stride = cur_chunk * (4 if wavefront and self.engine.device.type == "cuda" else 1)
                     step_stride = (
                         min(cur_stride, 2)
                         if (
@@ -5146,15 +5475,17 @@ class QuintessentiaUnifiedEngine:
                             and prog.error is None
                             and not prog.complete
                             and not prog.bundle_ready.is_set()
-                            and not self.prefill_wavefront
+                            and not wavefront
                             and has_moe_loader
                         )
                         else cur_stride
                     )
                     b = min(n, a + step_stride)
+                    if getattr(self, "_turn_feedback", None) is not None:
+                        self._turn_feedback.prefill_final = b == n
                     step = torch.tensor([prompt_ids[a:b]], dtype=torch.long)
                     cache_pos = torch.arange(a, b, dtype=torch.long)
-                    if self.prefill_wavefront and b - a > cur_chunk and self.engine.device.type == "cuda":
+                    if wavefront and b - a > cur_chunk and self.engine.device.type == "cuda":
                         logits, past = self.engine.prefill_wavefront(step, cur_chunk, past)
                         self._wavefront_windows.append(dict(self.engine.last_wavefront_stats))
                     else:
@@ -5165,6 +5496,7 @@ class QuintessentiaUnifiedEngine:
                             cache_position=cache_pos,
                             prefill=True, prefill_end=(b == n),
                         )
+                    self._commit_develop(b - a)
                     if b == n:
                         t_anchor = getattr(self, "_active_thought_anchor", None)
                         if t_anchor is not None:
@@ -5172,14 +5504,21 @@ class QuintessentiaUnifiedEngine:
                         picked = self._sample_next_token(logits[0], gen_history)
                     del logits
                     a = b
+                    if pause is not None:
+                        pause.commit(past, b)
                     if hud_beacon is not None and b < n:
                         hud_beacon.on_prefill_progress(b, n)
+                if getattr(self, "_turn_feedback", None) is not None:
+                    self._turn_feedback.finish_prefill()
                 all_ids.append(picked)
                 gen_history.append(picked)
                 self._sync_compute()
                 prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
                 yield {"kind": "tokens", "new_ids": [picked]}
 
+                if pause is not None:
+                    check("decode")
+                    pause.writing()
                 generated = 1
                 passes = 0
                 cursor = n
@@ -5239,7 +5578,7 @@ class QuintessentiaUnifiedEngine:
                 target_graph_seq = cursor + min(max(64, int(max_new_tokens)), 1024) + 32
                 target_graph_seq = StaticDenseGraphRunner.safe_target_seq(past,cursor,max_new_tokens)
                 _,graph_runner = graph_session.ensure(past,cursor,picked,max_new_tokens,False)
-                if graph_runner is None and (
+                if graph_runner is None and getattr(self, "_develop_history", None) is None and (
                     self.moe_fast_draft or os.environ.get("QUINTESSENTIA_MOE_FAST_DRAFT") == "1"
                 ):
                     try:
@@ -5260,7 +5599,11 @@ class QuintessentiaUnifiedEngine:
                     while generated < max_new_tokens:
                         if stop_on_eos and picked in eos_ids:
                             break
+                        if pause is not None:
+                            pause.commit(past, cursor)
                         check("decode")
+                        if pause is not None:
+                            pause.writing()
                         if moe_graph_runner is None:
                             _,graph_runner = graph_session.ensure(past,cursor,picked,max_new_tokens-generated,False)
                         if graph_runner is not None and cursor < graph_runner.max_seq:
@@ -5281,6 +5624,7 @@ class QuintessentiaUnifiedEngine:
                                 cache_position=torch.tensor([cursor], dtype=torch.long),
                                 prefill=False,
                             )
+                        self._commit_develop(1)
                         cursor += 1
                         t_anchor = getattr(self, "_active_thought_anchor", None)
                         if t_anchor is not None:
@@ -5296,6 +5640,8 @@ class QuintessentiaUnifiedEngine:
                         gen_history.append(picked)
                         generated += 1
                         passes += 1
+                        if pause is not None:
+                            pause.commit(past, cursor)
                         yield {"kind": "tokens", "new_ids": [picked]}
                 finally:
                     graph_session.close()
@@ -5326,7 +5672,9 @@ class QuintessentiaUnifiedEngine:
             "decode_s": dec_s,
             "decode_tokens": max(0, generated - 1),
             "backbone_passes": passes,
-            "spec_gate": {"overall_accept_rate_pct": 0.0, "mtp_accept_rate_pct": 0.0},
+            "spec_gate": {"overall_accept_rate_pct": 0.0, "mtp_accept_rate_pct": 0.0,
+                          **({"cudagraph_windows": list(graph_session.events)}
+                             if getattr(self, "graph_attention", "sdpa") == "tiled" else {})},
             "kv_offloaded": bool(getattr(past, "is_quintessentia_offloaded", False)),
             "kv_gpu_layers": int(getattr(past, "gpu_kv_layer_count", 0)),
             "kv_offloaded_layers": int(getattr(past, "offloaded_kv_layer_count", 0)),
@@ -5341,6 +5689,7 @@ class QuintessentiaUnifiedEngine:
         cached_prefix_len: int,
         past_kv: Any,
         cancel_check: Callable[[], bool] | None = None,
+        compaction_store: Any = None,
     ) -> Iterator[dict[str, Any]]:
         if not self.fast_qwen:
             sampling = getattr(self, "_active_sampling", None)
@@ -5358,7 +5707,7 @@ class QuintessentiaUnifiedEngine:
             )
             if self.speculator is not None and not use_cudagraph_for_chat:
                 yield from self.speculator.stream(prompt_ids, max_new_tokens, stop_on_eos,
-                    cached_prefix_len, past_kv, cancel_check)
+                    cached_prefix_len, past_kv, cancel_check, compaction_store=compaction_store)
                 return
             if self.speculator is not None and getattr(self.speculator, "native", None) is not None:
                 try:
@@ -5375,17 +5724,23 @@ class QuintessentiaUnifiedEngine:
                 cancel_check=cancel_check,
                 cached_prefix_len=cached_prefix_len,
                 past_kv=past_kv,
+                disk_l3_store=compaction_store,
             )
             return
         eos_ids = self._effective_eos_token_ids()
         check = self._make_cancel_checker(cancel_check)
         all_ids = list(prompt_ids)
-        gen_history_fq: list[int] = []
+        gen_history_fq: list[int] = list(getattr(self, "_resumed_output_ids", ()))
         tail_ids = prompt_ids[cached_prefix_len:]
         assert len(tail_ids) >= 1
         past = None
 
-        if not self.mtp_enabled or self.mtp_head is None or self.draft_vocab is None:
+        # The legacy fast Qwen verifier is greedy only. Use the ordinary
+        # sampler for a non-greedy develop request on this backend.
+        relations = getattr(self, "_turn_relations", None)
+        cfg = getattr(self, "_active_sampling", None)
+        needs_sampler = relations is not None and cfg is not None and not cfg.is_greedy_plain
+        if not self.mtp_enabled or self.mtp_head is None or self.draft_vocab is None or needs_sampler:
             with torch.no_grad():
                 self._reset_compute_peaks()
                 self._sync_compute()
@@ -5414,6 +5769,7 @@ class QuintessentiaUnifiedEngine:
                         prefetch_next=(generated_count + 1 < max_new_tokens),
                     )
                     last_fed_h = self.captured["post_norm"][:, -1:, :].clone()
+                    self._commit_develop(1)
                     t_anchor = getattr(self, "_active_thought_anchor", None)
                     if t_anchor is not None:
                         lg = t_anchor.transform_logits(lg, past, generated_count)
@@ -5473,10 +5829,12 @@ class QuintessentiaUnifiedEngine:
                 rem = max_new_tokens - generated_count
 
                 lkp = quintessentia_spec_lookup(all_ids, max_drafts=min(self.max_drafts, rem))
-                if len(lkp) >= 2 or (len(lkp) == 1 and p1 < 0.45):
+                if lkp and (not gate.verifies[gate.SRC_LOOKUP] or
+                            gate.expected_gain(gate.SRC_LOOKUP, [None] * len(lkp)) >=
+                            gate.expected_gain(gate.SRC_MTP, [p1])):
                     src = QuintessentiaSpecGate.SRC_LOOKUP
                     cand_drafts = lkp[: min(self.max_drafts, rem)]
-                    cand_probs = [0.75] * len(cand_drafts)
+                    cand_probs = [None] * len(cand_drafts)
                 else:
                     src = QuintessentiaSpecGate.SRC_MTP
                     cand_drafts = [d1]
@@ -5510,7 +5868,16 @@ class QuintessentiaUnifiedEngine:
                 if t_anchor is not None:
                     logits_b = t_anchor.transform_logits(logits_b, past, generated_count)
 
-                row_preds = logits_b[0].argmax(dim=-1).tolist()
+                if relations is None:
+                    row_preds = logits_b[0].argmax(dim=-1).tolist()
+                else:
+                    row_preds = []
+                    for j in range(k_use + 1):
+                        prediction = relations.greedy(logits_b[0, j])
+                        row_preds.append(prediction)
+                        if (j == k_use or prediction != drafts[j]
+                                or (stop_on_eos and prediction in eos_ids)):
+                            break
                 del logits_b
                 gate.record_forward(1 + k_use, time.perf_counter() - t_f0)
                 backbone_passes += 1
@@ -5536,6 +5903,7 @@ class QuintessentiaUnifiedEngine:
                     gate.record_result(src, judged=judged, accepted=accepted, probs=probs_used)
 
                 self.snap_mgr.rollback_to_accepted(past, accepted_drafts=accepted, total_drafts=k_use)
+                self._commit_develop(1 + accepted)
                 if t_anchor is not None:
                     t_anchor.on_step_committed(past, accepted + (0 if (hit_eos or generated_count >= max_new_tokens) else 1))
 
@@ -5603,19 +5971,54 @@ class QuintessentiaUnifiedEngine:
         seed: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        compaction: bool = False,
+        pause_id: str | None = None,
+        resume_id: str | None = None,
+        pause_owner: str = "",
+        relation_mode: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Streams UTF-8-safe `thinking` and `answer` deltas, followed by a `done` telemetry packet.
 
         Pass ``max_new_tokens=0`` (or ``None``) for unlimited generation up to natural EOS or the
         model's context window. ``cancel_check`` is polled before every prefill chunk, every decode
-        step, and every streamed layer pre-hook; when it returns True the generation stops with
-        ``GenerationCancelled``. On cancellation, errors and early close (``generator.close()``)
-        every per-request tensor and ring slot is released in ``finally``.
+        step and, outside resumable mode, at streamed layer boundaries. A resumable
+        request keeps only verified tokens and a complete checkpoint when possible.
+        Speculative state is discarded even when a KV prefix can be reused.
         """
+        from src.relational_state import check_mode
+        requested = check_mode(getattr(self, "relation_mode", "original") if relation_mode is None else relation_mode)
+        # Tool availability belongs to the chat template, not the decoder mode.
+        # Keep isolated summaries on the original operator.
+        effective_mode = "original" if compaction else requested
+        development = None
+        # The client owns each summary. Never reuse or park its prompt, including on retry.
+        if compaction:
+            use_session_cache = False
         eos_ids = self._effective_eos_token_ids()
         check = self._make_cancel_checker(cancel_check)
         self.generations_started += 1
+        from src.execution_feedback import ExecutionFeedback
+        from .paused_turn import PausePoint, request_digest
+        if resume_id is not None and (not use_session_cache or not self.can_resume_turn(
+                resume_id, messages, enable_thinking, tools, tool_choice, pause_owner)):
+            raise ValueError("No matching paused request")
+        pause_id = (pause_id or resume_id) if use_session_cache else None
+        resume = getattr(self, "_paused_turn", None) if resume_id is not None else None
+        if resume is not None and getattr(resume, "relation_mode", "original") != effective_mode:
+            raise ValueError("Paused request belongs to another relation_mode")
+        fingerprint = request_digest(messages, enable_thinking, tools, tool_choice, pause_owner) if pause_id else None
+        point = PausePoint() if pause_id else None
+        restored = resume.generated if resume is not None else []
+        prompt_ids = None
+        raw_gen_ids = []
+        feedback = ExecutionFeedback(getattr(self, "execution_feedback", "off"))
+        # A tight KV placement can shrink this turn's chunk without changing
+        # the configured size or carrying pressure into the next request.
+        self._kv_chunk_cap = max(1, int(self.prefill_chunk_tokens))
+        self._prefix_trace = {}
+        self._prefill_plan_trace = {}
         completed = False
+        compaction_store = None
         inner = None
         final_info: dict[str, Any] = {}
         auto_anchor_installed = False
@@ -5639,13 +6042,56 @@ class QuintessentiaUnifiedEngine:
                 raise ValueError("max_new_tokens must be >= 0 (0 = unlimited until EOS)")
             unlimited_tokens = (max_new_tokens is None) or (int(max_new_tokens) == 0)
             plan_reserve_tokens = 4096 if unlimited_tokens else int(max_new_tokens)
+            if effective_mode == "develop":
+                from src.develop_state import DevelopState
+                development = DevelopState(self.engine.model)
+            # Token text can be replayed. Recurrent state, MTP and KV are
+            # valid only for the forward operator that produced them.
+            if use_session_cache and getattr(self.session, "relation_mode", "original") != effective_mode:
+                self.session.reset()
+                self._session_router_evidence = None
+                self._session_thought_anchor = None
+                self.session.relation_mode = effective_mode
             had_prior_archive = bool(
                 use_session_cache and len(self.session.fed) > 0 and self.session.parked_backbone is not None
             )
+            self._resuming_turn = resume
+            self._reset_turn_strategy()
             prompt_ids, cached_len, past_kv, unpark_ms = self._prepare_prompt_and_cache(
                 messages, enable_thinking=enable_thinking, use_session_cache=use_session_cache,
                 max_new_tokens=plan_reserve_tokens, tools=tools, tool_choice=tool_choice,
             )
+            self._resuming_turn = None
+            if (use_session_cache and resume is not None and feedback.mode == "active"
+                    and cached_len and self._last_ledger_recovery.get("recovery_mode") == "paused_kv"):
+                feedback.prompt.restore(resume.router_evidence, prompt_ids, cached_len)
+            if restored:
+                # The unconsumed suffix belongs to the partial answer. Replaying
+                # it is not evidence for the original user prompt. A token-only
+                # fallback cannot safely split a mixed prompt/answer chunk.
+                feedback.finish_prefill()
+            if use_session_cache:
+                self._discard_paused_turn()
+            self._pause_point = point
+            if point is not None and past_kv is not None:
+                point.commit(past_kv, cached_len)
+            if (use_session_cache and resume is None and feedback.mode == "active" and cached_len
+                    and self._last_ledger_recovery.get("kind") == "exact_continuation"):
+                feedback.prompt.restore(getattr(self, "_session_router_evidence", None), prompt_ids, cached_len)
+            if not compaction:
+                self._session_router_evidence = None
+            self._attach_feedback(feedback)
+            self._turn_relations = None  # no post-logit votes in either execution path
+            self._develop_history = None
+            if development is not None:
+                prefix = getattr(self.session, "develop_prefix", None) if cached_len else None
+                if cached_len and (prefix is None or len(prefix) != cached_len):
+                    raise ValueError("Missing matching Develop history for KV prefix")
+                development.enable_history(
+                    max(int(self.prefill_chunk_tokens), int(getattr(self, "max_drafts", 0)) + 1, 64),
+                    self.engine.device, prefix=prefix, park=use_session_cache)
+                self._develop_history = development.history
+                development.install()
             gb = getattr(self, "generation_balance", None)
             if gb is not None:
                 try:
@@ -5696,12 +6142,11 @@ class QuintessentiaUnifiedEngine:
                 self._sampling_rng = None
             if self.thought_anchor_enabled and active_anchor_ref is None:
                 from .thought_buffer import InitialProbabilityAnchor
-                if use_session_cache and cached_len > 0 and self._session_thought_anchor is not None:
-                    active_anchor_ref = self._session_thought_anchor
-                else:
-                    active_anchor_ref = InitialProbabilityAnchor(
-                        mirror_mode=(self.q1_graphify_feedback == "mirror_scales"),
-                    )
+                # M8 contains evolving probabilities and split leaves. Even
+                # an exact chat continuation has a new first distribution.
+                active_anchor_ref = InitialProbabilityAnchor(
+                    mirror_mode=(self.q1_graphify_feedback == "mirror_scales"),
+                )
                 self._active_thought_anchor = active_anchor_ref
                 auto_anchor_installed = True
             if self.probability_bus is not None and active_anchor_ref is not None:
@@ -5724,6 +6169,16 @@ class QuintessentiaUnifiedEngine:
             if hud_beacon is not None:
                 hud_beacon.begin_turn(len(prompt_ids), cached_len)
 
+            if compaction:
+                # A fragment can spill during prefill or decode. Give it its own lazy directory
+                # even under speculative decoding, where the default store is process-wide.
+                from .kv_disk_l3 import TempDiskKVL3Store
+                compaction_store = TempDiskKVL3Store()
+            # Repetition penalties depend on verified output tokens. The
+            # predictor and the sampling strategy are freshly initialized.
+            self._resumed_output_ids = tuple(restored)
+            tracker = getattr(self, "survivor_tracker", None)
+            feedback.network.begin_paths(tracker, active_anchor_ref)
             inner = self._stream_token_ids(
                 prompt_ids,
                 max_new_tokens=eff_max_new,
@@ -5731,11 +6186,20 @@ class QuintessentiaUnifiedEngine:
                 cached_prefix_len=cached_len,
                 past_kv=past_kv,
                 cancel_check=cancel_check,
+                compaction_store=compaction_store,
             )
             del past_kv
-            for ev in inner:
+            events = feedback.decode.measure(inner)
+            if restored:
+                # Replace the partial assistant message, including a possibly
+                # truncated network chunk. No previous tool is executed here.
+                from itertools import chain
+                events = chain(({"kind": "tokens", "new_ids": restored, "replayed": True},), events)
+            for ev in events:
                 if ev["kind"] == "tokens":
                     new_ids = ev["new_ids"]
+                    if new_ids and not ev.get("replayed"):
+                        feedback.network.committed_paths(tracker, active_anchor_ref)
                     raw_gen_ids.extend(new_ids)
                     emitted_delta = False
                     for tid in new_ids:
@@ -5767,8 +6231,8 @@ class QuintessentiaUnifiedEngine:
                                 if hud_beacon is not None:
                                     hud_beacon.on_tokens(
                                         len(raw_gen_ids),
-                                        "".join(answer_acc),
-                                        "".join(thinking_acc),
+                                        "" if compaction else "".join(answer_acc),
+                                        "" if compaction else "".join(thinking_acc),
                                         phase=phase,
                                     )
                                 emitted_delta = True
@@ -5801,8 +6265,12 @@ class QuintessentiaUnifiedEngine:
             answer_text = "".join(answer_acc)
             thinking_text = "".join(thinking_acc)
 
+            if point is not None:
+                point.writing()
             park_ms = 0.0
-            if use_session_cache and final_info.get("past") is not None:
+            has_past = final_info.get("past") is not None
+            parked_turn = use_session_cache and has_past
+            if parked_turn:
                 park_ms = self.session.record_turn_end(
                     config=self.engine.config,
                     all_ids_full=final_info["all_ids"],
@@ -5814,6 +6282,14 @@ class QuintessentiaUnifiedEngine:
                     chatml_think_format=bool(getattr(self, "_last_prompt_chatml_think", False)),
                     consumed_tokens=final_info.get("consumed_tokens"),
                 )
+                if development is not None and self.session.parked_backbone is not None:
+                    history = development.history
+                    # record_turn_end may forward a previously unfed tail to
+                    # construct the next MTP bridge. It is now part of KV.
+                    extra = len(self.session.fed) - history.cursor
+                    if extra > 0:
+                        history.commit(extra)
+                    self.session.develop_prefix = history.snapshot(len(self.session.fed))
                 from .tool_calling import normalize_messages, parse_tool_calls, tools_signature
                 norm_prompt_msgs = normalize_messages(messages, parse_tool_args_as_dict=False)
                 self._session_prompt_messages = norm_prompt_msgs
@@ -5831,7 +6307,7 @@ class QuintessentiaUnifiedEngine:
                     ledger_ref.record_turn(
                         full_messages=self._session_messages,
                         all_token_ids=final_info["all_ids"],
-                        prompt_token_len=len(prompt_ids),
+                        prompt_token_len=len(prompt_ids) - len(restored),
                         committed_len=len(self.session.fed),
                         eos_ended=bool(raw_gen_ids and raw_gen_ids[-1] in eos_ids),
                         tools_sig=self._session_tools_sig,
@@ -5839,6 +6315,9 @@ class QuintessentiaUnifiedEngine:
                         recovery_kind=str(rec_info.get("kind", "fresh")),
                         matched_turn_index=int(rec_info.get("matched_turn_index", -1)),
                     )
+            if compaction_store is not None:
+                spill_bytes = compaction_store.total_disk_bytes()
+                spill_layers = int(getattr(final_info.get("past"), "disk_kv_layer_count", 0))
             final_info.pop("past", None)
             final_info.pop("last_fed_h", None)
             if not use_session_cache:
@@ -5858,8 +6337,19 @@ class QuintessentiaUnifiedEngine:
 
             stopped_by_eos = bool(raw_gen_ids and raw_gen_ids[-1] in eos_ids)
             metrics = {
-                "prompt_tokens": len(prompt_ids),
+                "prompt_tokens": len(prompt_ids) - len(restored),
                 "cached_prefix_tokens": cached_len,
+                "prefix_trace": {
+                    **self._prefix_trace, **self._prefill_plan_trace,
+                    "effective_use_session_cache": use_session_cache, "has_past": has_past,
+                    "save_skip_reason": ("compaction" if compaction else "disabled_by_request" if not use_session_cache
+                                         else "missing_past" if not has_past else "incompatible_state"
+                                         if not self.session.fed or self.session.parked_backbone is None
+                                         or self.session.tainted else "none"),
+                },
+                "resumed_tokens": len(restored),
+                "newly_generated_tokens": len(raw_gen_ids) - len(restored),
+                "prefill_input_tokens": len(prompt_ids) - cached_len,
                 "generated_tokens": len(raw_gen_ids),
                 "stopped_by_eos": stopped_by_eos,
                 "finish_reason": "stop" if stopped_by_eos else "length",
@@ -5936,7 +6426,7 @@ class QuintessentiaUnifiedEngine:
                     gb_summary = self.generation_balance.finish_turn(
                         prompt_tokens=len(prompt_ids),
                         cached_prefix_tokens=cached_len,
-                        generated_tokens=len(raw_gen_ids),
+                        generated_tokens=len(raw_gen_ids) - len(restored),
                         free_bytes=end_free_b,
                         total_bytes=max(1, end_total_b),
                         kv_offloaded_layers=int(final_info.get("kv_offloaded_layers", 0)),
@@ -5992,16 +6482,39 @@ class QuintessentiaUnifiedEngine:
                     _warn_runtime_once("rssf_summary", f"RSSF balance summary failed: {exc}")
             if self.prefill_wavefront:
                 metrics["prefill_wavefront"] = {"enabled": True, "windows": list(self._wavefront_windows)}
-            if auto_anchor_installed and use_session_cache:
-                self._session_thought_anchor = active_anchor_ref
             pool = getattr(self, '_host_memory_pool', None)
             if pool is not None:
                 pool.reclaim()
             metrics['ram_pool'] = engine_pool_stats(self)
+            if compaction_store is not None:
+                metrics["compaction"] = True
+                metrics["compaction_kv"] = {"disk_layers_at_finish": spill_layers, "disk_bytes_at_finish": spill_bytes}
+            metrics["execution_feedback"] = feedback.stats()
+            metrics["relations"] = (development.stats(len(raw_gen_ids)) if development is not None
+                                    else {"mode": "original"})
+            if effective_mode != requested:
+                metrics["relations"].update(requested=requested, reason="compaction")
+            if development is not None:
+                development.close()
+                development = None
+                self._develop_history = None
+            self._turn_relations = None
+            if getattr(self, "graph_attention", "sdpa") == "tiled":
+                windows = (metrics.get("spec_gate") or {}).get("cudagraph_windows", ())
+                metrics["graph_attention"] = [
+                    w.get("attention", {"requested": "tiled", "used": "standard", "route": w.get("route")})
+                    for w in windows
+                ]
+            if parked_turn and feedback.mode == "active" and self.session.parked_backbone is not None:
+                prefix = resume.prompt if resume is not None else prompt_ids
+                self._session_router_evidence = feedback.prompt.snapshot(prefix)
             self.last_metrics = metrics
+            self._resumed_output_ids = ()
+            self._attach_feedback(None)
+            self._reset_turn_strategy()
             completed = True
             if hud_beacon is not None:
-                hud_beacon.finish_turn(self, metrics, answer_text, thinking_text)
+                hud_beacon.finish_turn(self, metrics, "" if compaction else answer_text, "" if compaction else thinking_text)
             yield {
                 "type": "done",
                 "thinking_text": thinking_text,
@@ -6018,6 +6531,14 @@ class QuintessentiaUnifiedEngine:
             traceback.clear_frames(exc.__traceback__)
             raise
         finally:
+            history = getattr(self, "_develop_history", None)
+            self._develop_history = None
+            if development is not None:
+                development.close()
+            self._turn_relations = None
+            if getattr(self, "_turn_feedback", None) is feedback:
+                self._attach_feedback(None)
+            self._resumed_output_ids = ()
             if _rssf_scoped:
                 set_rssf_balance_enabled(_prev_rssf_override)
             self._active_sampling = None
@@ -6026,15 +6547,44 @@ class QuintessentiaUnifiedEngine:
                 self._active_thought_anchor = None
                 if self.probability_bus is not None:
                     self.probability_bus.initial_anchor = None
-            if inner is not None:
-                inner.close()
-                inner = None
-            final_info.clear()
-            if not completed:
-                hb = getattr(self, "_hud_beacon", None)
-                if hb is not None and hasattr(hb, "cancel_turn"):
-                    hb.cancel_turn()
-                self._abort_cleanup()
+            try:
+                if inner is not None:
+                    inner.close()
+                self._pause_point = None
+                self._resuming_turn = None
+                final_info.clear()
+                if not completed:
+                    if point is not None and prompt_ids:
+                        original = resume.prompt if resume is not None else prompt_ids
+                        self._park_interruption(point, pause_id, fingerprint, original, raw_gen_ids or restored,
+                                                feedback=feedback)
+                        if self._paused_turn is not None:
+                            self._paused_turn.relation_mode = effective_mode
+                            paused_cache = self._paused_turn.cache
+                            if history is not None and paused_cache is not None:
+                                if history.cursor == len(paused_cache.fed):
+                                    paused_cache.relation_mode = effective_mode
+                                    paused_cache.develop_prefix = history.snapshot(history.cursor)
+                                else:
+                                    self._paused_turn.discard()
+                    hb = getattr(self, "_hud_beacon", None)
+                    if hb is not None and hasattr(hb, "cancel_turn"):
+                        hb.cancel_turn()
+                    self._abort_cleanup(preserve_session=compaction)
+            finally:
+                if not completed:
+                    self._reset_turn_strategy()
+                if compaction_store is not None:
+                    spill_dir = compaction_store.temp_dir
+                    compaction_store.close()
+                    cleaned = spill_dir is None or not spill_dir.exists()
+                    if completed:
+                        metrics["compaction_kv"].update(temp_created=spill_dir is not None, temp_cleaned=cleaned)
+                    if not cleaned:
+                        _warn_runtime_once("compaction_cleanup", "Could not remove a temporary compaction KV directory.")
+                    self.last_fds_monitor = None
+                    if self.snap_mgr is not None:
+                        self.snap_mgr.clear_snapshots()
 
     def close(self) -> None:
         lock = getattr(self, "_lifecycle_lock", None)

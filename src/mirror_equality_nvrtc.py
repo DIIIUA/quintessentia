@@ -898,15 +898,15 @@ __device__ __forceinline__ double develop_sum(double x, double* lane_sum) {
 extern "C" __global__ void develop_contact_bf16(
     const float* a, const float* b, const unsigned short* x, const unsigned short* y,
     const int* scores, int* lower, signed char* stage, float* d, unsigned short* out,
-    int rows, int width) {
+    int rows, int width, int levels, int depth) {
     __shared__ double sums[8];
-    __shared__ int state[3], prior[2];
+    extern __shared__ int state[];
+    __shared__ int chosen;
     const int t = threadIdx.x;
-    if (t<3) state[t] = scores[t];
+    for(int k=t;k<depth;k+=256) state[k]=scores[k];
+    __syncthreads();
     for (int row=0; row<rows; ++row) {
         int start=row*width;
-        if (t<2) prior[t]=lower[row*3+t];
-        __syncthreads();
         // Votes affect future positions. Make the same comparisons as
         // compare_moves without rounding two large squared losses to FP32.
         double aa=0., bb=0., ab=0., dd=0., da=0., db=0.;
@@ -930,19 +930,37 @@ extern "C" __global__ void develop_contact_bf16(
         bool valid=aa>0. && bb>0. && isfinite(aa) && isfinite(bb)
                    && isfinite(ip) && isfinite(iq) && isfinite(dd);
         int vote=valid && (ip>0. || iq>0.) ? int(iq>ip)-int(iq<ip) : 0;
-        // Same outward comparison and inward resolution as compare_scales.
-        int evidence[3]={vote,0,0};
-        bool own[2], peer[2];
-        #pragma unroll
-        for (int k=0;k<2;++k) {
-            own[k]=state[k]>0;
-            peer[k]=prior[k] ? prior[k]>0 : own[k];
-            evidence[k+1]=own[k]==peer[k] ? 0 : (peer[k] ? evidence[k] : -evidence[k]);
+        // Same comparison as scale_decision.compare_scales. A block can
+        // see completed preceding blocks, never this block's current vote.
+        if(t==0) {
+            signed char* dst=stage+row*(2*levels+3);
+            int* exterior=lower+row*levels;
+            bool left=false, right=true, decision=false;
+            bool local=false, first_review=false;
+            for(int k=0;k<depth;++k) {
+                int count=state[k], peer_count=exterior[k];
+                bool own=count>0, other=peer_count ? peer_count>0 : own;
+                bool prev=decision;
+                bool a=own ? right : left;
+                bool b=other ? right : left;
+                if(k && !count && !peer_count) a=b=decision;
+                left=a; right=b;
+                decision=count ? left : right;
+                if(!k) local=own;
+                if(k<=1) first_review=decision;
+                dst[levels+3+k]=(decision!=(k ? prev : own));
+                dst[k]=vote;
+                state[k]+=vote;
+                exterior[k]+=state[k];
+                vote*=int(other)-int(own);
+            }
+            chosen=decision;
+            dst[levels]=decision;
+            dst[levels+1]=decision!=local;
+            dst[levels+2]=decision!=first_review;
         }
-        bool reverse=state[2]>0;
-        #pragma unroll
-        for (int k=1;k>=0;--k) reverse=reverse ? peer[k] : own[k];
-        bool unreviewed=own[1] ? peer[0] : own[0];
+        __syncthreads();
+        bool reverse=chosen;
         double improvement=reverse ? iq : ip;
         float gain=valid && improvement>0. && 2.*dd>improvement ?
                    float(improvement/(2.*dd-improvement)) : 0.f;
@@ -959,15 +977,6 @@ extern "C" __global__ void develop_contact_bf16(
         // All readers have finished using state before lane zero advances it.
         if (__syncthreads_or(invalid)) {
             for (int j=t; j<width; j+=256) out[start+j]=y[start+j];
-        }
-        if (t==0) {
-            signed char* dst=stage+row*6;
-            dst[3]=reverse; dst[4]=reverse!=own[0]; dst[5]=reverse!=unreviewed;
-            for(int k=0;k<3;++k) {
-                dst[k]=evidence[k];
-                state[k]+=dst[k];
-                lower[row*3+k]+=dst[k];
-            }
         }
     }
 }

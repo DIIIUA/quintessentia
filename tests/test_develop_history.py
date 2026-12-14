@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from src.develop_history import DevelopHistory, choose_rule, compare_moves
+from src.develop_history import DevelopHistory, choose_rule, compare_moves, restore_votes
 from src.develop_state import DevelopState
 from test_pause_resume import engine, MESSAGES, OPTIONS
 from quintessentia_cli.unified_runtime import GenerationCancelled
@@ -52,7 +52,7 @@ def test_policy_compares_a_local_rule_to_advice_about_that_rule():
     _, result, evidence, effects = apply(b, (.5,.1))
     assert not torch.equal(result, sample([(.5,.1)])[-1])
     assert evidence.tolist() == [[1,1,1]]
-    assert effects.tolist() == [[True,True,True]]
+    assert effects.tolist() == [[True, True, True, True, True, True]]
     # A contrary outcome makes the same transfer lose its authority.
     _, _, contrary, _ = apply(b, (1.,1.))
     assert contrary.tolist() == [[-1,-1,-1]]
@@ -133,12 +133,68 @@ def test_real_decoder_before_head_across_new_participants_and_clean_restart():
             handle.remove()
             state.close()
     evidence, _, _ = execute(prompt)
-    assert evidence[:,:,0].abs().sum() and evidence[:,:,1].abs().sum()
+    _, support = restore_votes(evidence, 8)
+    assert support[:,0].sum() and support[:,1].sum()
     _, original, logits = execute(probe)
     _, learned, changed = execute(probe, evidence)
     assert not torch.equal(original, learned)
     assert not torch.equal(logits, changed)
     assert torch.equal(execute(probe)[1], original)
+
+
+def test_nonuniform_tree_is_independent_of_chunk_boundaries_and_restores_every_depth():
+    # Eight eligible blocks, repeated forecasts in opposing directions.
+    # Preserve the whole causal cone across arbitrary prefill cuts.
+    gen = torch.Generator().manual_seed(120)
+    moves = torch.where(torch.randint(0, 2, (8, 63, 1), generator=gen).bool(),
+                        torch.tensor([.5, .1]), torch.tensor([1., .7]))
+
+    def process(h, start, end):
+        rows = []
+        for index, seq in enumerate(moves):
+            x = sample(seq[start:end].tolist())
+            if not index:
+                h.begin(x[-1])
+            rows.append(h.step(index, *x)[1])
+        h.commit(end-start)
+        return torch.cat(rows)
+
+    full = DevelopHistory(8, 63, "cpu", park=True)
+    result = process(full, 0, 63)
+    split = DevelopHistory(8, 40, "cpu", park=True)
+    first = process(split, 0, 7)
+    second = process(split, 7, 23)
+    restored = DevelopHistory(8, 40, "cpu", prefix=split.snapshot(23), park=True)
+    last = process(restored, 23, 63)
+    assert torch.equal(result, torch.cat((first, second, last), dim=1))
+    assert torch.equal(restored.snapshot(63), full.snapshot(63))
+    assert torch.equal(restored.state, full.state)
+    assert torch.equal(restored.support, full.support)
+    assert not full.support.triu(1).any()
+    assert (full.support[:, 1:] <= full.support[:, :-1]).all()
+    assert full.support[:, 3:].sum() > 0
+    assert full.stats()["bytes_per_position"] == 16
+
+
+def test_outside_opinion_and_next_review_can_reverse_the_same_action():
+    # Each extra reading can resolve the very same lower-level dispute.
+    history = torch.tensor([-1, -1, -1, -1, -1])
+    peers = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.int32)
+    for actual in (-1, 0, 1):
+        base, rows, _ = choose_rule(torch.tensor([actual]), history, peers)
+        changed, _, _ = choose_rule(torch.tensor([actual]), -history, -peers)
+        assert not base and changed
+        assert rows[0, -1] == actual
+        for level in range(1, 5):
+            intervention = history.clone()
+            intervention[level] = 1
+            selected, _, _ = choose_rule(torch.tensor([actual]), intervention, peers)
+            assert selected
+    tie = torch.zeros(5, dtype=torch.int32)
+    external = torch.tensor([[1, 1, 1, 1, 1]], dtype=torch.int32)
+    assert choose_rule(torch.tensor([0]), tie, external)[0].item()
+    external[0, -1] = -1
+    assert not choose_rule(torch.tensor([0]), tie, external)[0].item()
 
 
 def test_pause_restores_only_verified_history_and_mode(engine):
@@ -186,7 +242,7 @@ def test_fused_bf16_matches_reference_and_graph_replay(n, width):
     stream = torch.cuda.Stream()
     h = DevelopHistory(1, n, "cuda", park=True)
     assert h.kernel is not None, h.kernel_error
-    h.state[0].copy_(torch.tensor([1,1,1], device="cuda"))
+    h.state[0].fill_(1)
     def body():
         h.begin(values[-1])
         h.lower.fill_(-1)
@@ -205,8 +261,8 @@ def test_fused_bf16_matches_reference_and_graph_replay(n, width):
         graph.replay()
         torch.testing.assert_close(d, expected[0])
         torch.testing.assert_close(result.float(),expected[1].float(),rtol=.008,atol=1.e-5)
-        assert torch.equal(h.stage[0,:,:3], expected[2])
-        assert torch.equal(h.stage[0,:,3:], expected[3])
+        assert torch.equal(h.stage[0,:,:1], expected[2])
+        assert torch.equal(h.stage[0,:,1:], expected[3])
         h.commit(1)
     assert h.cursor == 3
 

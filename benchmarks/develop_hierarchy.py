@@ -1,9 +1,10 @@
 """CPU ablation on an untrained decoder. Run python -m benchmarks.develop_hierarchy.
 
-Only the third level's decision is removed in the control arm. Inputs and
+The control arm stops after the first transfer decision. Inputs and
 parameters are identical. Differences establish reach, never answer quality.
 """
 import json
+from functools import partial
 from unittest.mock import patch
 
 import torch
@@ -13,13 +14,11 @@ from src.develop_history import choose_rule
 from src.develop_state import DevelopState
 
 
-def without_review(vote, past, lower):
-    # Keep local and cross-layer trust, suppress only voting about trust.
-    empty = torch.zeros_like(vote)
-    trust = torch.stack((past[0], past[1], torch.zeros_like(past[2])))
-    masked = torch.stack((lower[:, 0], empty, lower[:, 2]), -1)
-    local, evidence, effects = choose_rule(vote, trust, masked)
-    return local, evidence, effects
+def limited(vote, past, lower, *, levels=2):
+    # Resolve only the allowed prefix. Higher slots receive no evidence.
+    choice, evidence, effects = choose_rule(vote, past[:levels], lower[:, :levels])
+    pad = (0, max(0, len(past)-levels))
+    return choice, torch.nn.functional.pad(evidence, pad), torch.nn.functional.pad(effects, pad)
 
 
 def run(model, ids, policy):
@@ -44,8 +43,17 @@ def ablate(seed):
     )).eval()
     ids = torch.randint(1, 255, (1, 256))
     original = model(input_ids=ids, use_cache=False).logits
-    baseline, control = run(model, ids, without_review)
+    baseline, control = run(model, ids, limited)
     active, stats = run(model, ids, choose_rule)
+    by_level = {}
+    previous = baseline
+    for n in range(3, len(stats["by_block"])+1):
+        current, _ = run(model, ids, partial(limited, levels=n))
+        by_level[n] = dict(changed_rows=int((current != previous).any(-1).sum()),
+                           changed_top1=int((current.argmax(-1) != previous.argmax(-1)).sum()),
+                           max_delta=float((current-previous).abs().max()))
+        previous = current
+    assert torch.equal(previous, active)
     after = model(input_ids=ids, use_cache=False).logits
     assert torch.equal(original, after)
     assert control["review_changed_choices"] == 0
@@ -54,7 +62,7 @@ def ablate(seed):
                 changed_logit_rows=int((active != baseline).any(-1).sum()),
                 changed_top1=int((active.argmax(-1) != baseline.argmax(-1)).sum()),
                 largest_logit_delta=float((active - baseline).abs().max()),
-                history=stats)
+                marginal_effect=by_level, history=stats)
 
 
 if __name__ == "__main__":

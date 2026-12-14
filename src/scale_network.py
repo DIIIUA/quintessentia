@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
+from itertools import zip_longest
 import math
 from src.mirror_contacts import directed_contact, RoleFrame, centered_mirror_step
 from src.scale_decision import compare_scales
@@ -244,6 +245,8 @@ class Signal:
         self.contribution = {}
         self.sealed = None
         self.review_changes = 0
+        self.changed_at = Counter()
+        self.observed_at = Counter()
         self.last_change = None
         self.contact = None
         self.samples = self.comparisons = self.revisions = 0
@@ -261,6 +264,9 @@ class Signal:
         # Another signal may already have changed since then.
         pair, history, peers, fallback = self.sealed
         _, evidence, _ = compare_scales(observed, history, peers, fallback=fallback)
+        while len(evidence) > 1 and not evidence[-1]:
+            evidence.pop()
+        self.observed_at.update(i+1 for i, v in enumerate(evidence) if v)
         self.trials.append((*pair, observed))
         self.assessments.append((pair, evidence))
         self.detach_transfers(net)
@@ -268,7 +274,7 @@ class Signal:
         for key, row in self.assessments:
             grouped.setdefault(key, []).append(row)
         for key, rows in grouped.items():
-            for i, column in enumerate(zip(*rows)):
+            for i, column in enumerate(zip_longest(*rows, fillvalue=0.)):
                 # Each source reports the direction of its measured
                 # preference once. Local scores retain the error magnitude.
                 total = math.fsum(column)
@@ -279,14 +285,24 @@ class Signal:
     def _choose_transfer(self, net, best):
         pair = self.local, best
         rows = [row for key, row in self.assessments if key == pair]
-        history = tuple(math.fsum(column) for column in zip(*rows)) if rows else (0., 0., 0.)
+        # A new distinction can grow one level beyond a reading already
+        # available outside. Do not pad the empirical history with fake votes.
+        keys = net.transfer_totals.keys() | self.contribution.keys()
+        available = max((i+1 for key, i in keys if key == pair and
+                         net.transfer_totals[key, i] != self.contribution.get((key, i), 0)), default=0)
+        totals = [math.fsum(column) for column in zip_longest(*rows, fillvalue=0.)]
+        history = tuple(totals + [0.] * max(0, available+1-len(totals)))
         peers = tuple(net.transfer_totals[pair, i] - self.contribution.get((pair, i), 0)
-                      for i in range(len(history)-1))
+                      for i in range(len(history)))
         fallback = not rows and best not in self.gain and best != "last"
         self.sealed = pair, history, peers, fallback
         decision, _, pairs = compare_scales(0., history, peers, fallback=fallback)
-        (local, shared), (trust, _) = pairs
-        self.review_changes += int(decision != (shared if trust else local))
+        self.review_changes += int(decision != pairs[min(1, len(pairs)-1)][2])
+        previous = pairs[0][0]
+        for i, (_, _, action) in enumerate(pairs):
+            if action != previous:
+                self.changed_at[i+1] += 1
+            previous = action
         return decision
 
     def observe(self, net, name, value, *, candidates=None):
@@ -373,4 +389,5 @@ class Signal:
         return dict(samples=self.samples, local=self.local, chosen=self.choice,
                     peer=self.peer, paired=self.comparisons, revisions=self.revisions,
                     review_changed_choices=self.review_changes,
+                    hierarchy=dict(evidence=dict(self.observed_at), changes=dict(self.changed_at)),
                     error=self.error, contact=self.contact, forecast=self.pending.get(self.choice))

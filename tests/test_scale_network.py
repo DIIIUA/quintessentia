@@ -65,7 +65,7 @@ def test_transfer_is_judged_using_readings_sealed_before_the_fact():
     net.observe("bytes", 500)
     expected = compare_scales(-1, history, peers, fallback=fallback)[1]
     assert node.assessments[-1] == (pair, expected)
-    assert expected == [-1, 0, 0]
+    assert expected == [-1]
 
 
 def test_inner_move_keeps_observed_update_and_tests_forecast():

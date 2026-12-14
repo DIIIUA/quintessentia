@@ -27,21 +27,31 @@ def compare_scales(observation, history, peers, *, prior=_sealed, select=_select
     depth = len(history)
     if not depth or len(peers) < depth - 1:
         raise ValueError("Each transferable level needs a peer reading")
-    evidence, pairs = [], []
+    evidence, chain = [], []
+    # Keep the image of each possible choice through all preceding pairs.
+    # A collapsed pair cannot be reopened by an unrelated higher reading.
+    left, right = False, True
     for i in range(depth):
         evidence.append(observation)
         count = prior(history[i], observation)
-        local = count > 0
+        own = count > 0
         if i == 0 and fallback:
-            local = select(count == 0, True, local)
-        if i == depth - 1:
-            break
-        peer = select(peers[i] != 0, peers[i] > 0, local)
-        pairs.append((local, peer))
-        observation = select(local == peer, 0, select(peer, observation, -observation))
-    # Resolve the nested alternatives in the opposite direction. The
-    # highest measured level has no invented peer beyond the supplied data.
-    decision = local
-    for own, other in reversed(pairs):
-        decision = select(decision, other, own)
-    return decision, evidence, pairs
+            own = select(count == 0, True, own)
+        other = select(peers[i] != 0, peers[i] > 0, own) if i < len(peers) else own
+        if i:
+            left, right = select(own, right, left), select(other, right, left)
+        else:
+            left, right = own, other
+        # Where a local participant has no distinction, use the outside
+        # reading. A completely empty level cannot displace an earlier choice.
+        candidate = select(count != 0, left, right)
+        known = (count != 0) | ((peers[i] != 0) if i < len(peers) else False)
+        if i:
+            candidate = select(known, candidate, decision)
+            left = select(known, left, decision)
+            right = select(known, right, decision)
+        decision = candidate
+        chain.append((own, other, decision))
+        if i + 1 < depth:
+            observation = select(own == other, 0, select(other, observation, -observation))
+    return decision, evidence, chain

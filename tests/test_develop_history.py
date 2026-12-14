@@ -63,6 +63,20 @@ def test_policy_compares_a_local_rule_to_advice_about_that_rule():
         assert choose_rule(torch.tensor([future]), torch.tensor(b), lower)[0].item()
 
 
+def test_orthogonal_energy_cannot_erase_a_decisive_vote():
+    # p=(1,1,0), q=(.5,0,0). Adding a large orthogonal component
+    # preserves q's advantage of 1/4 over predicting no movement.
+    # Subtracting FP32 squared losses used to turn this into a tie.
+    old = torch.tensor([[[1., 0., 0.]]])
+    last = torch.tensor([[[1., 1., 0.]]])
+    past = torch.zeros(3, dtype=torch.int32)
+    lower = torch.zeros((1, 3), dtype=torch.int32)
+    for energy in (0., 100_000.):
+        actual = torch.tensor([[[.5, 0., energy]]])
+        _, _, evidence, _ = compare_moves(old, last, old*0, actual, past, lower)
+        assert evidence.tolist() == [[1, 0, 0]]
+
+
 def test_chunking_rejected_suffix_and_branch_replay_are_causal():
     moves = [(.5,.1),(1.,.7),(.5,.2),(.4,.1),(.6,0.),(1.,1.),(0.,0.)]
     whole = DevelopHistory(1, 8, "cpu", park=True)
@@ -195,3 +209,55 @@ def test_fused_bf16_matches_reference_and_graph_replay(n, width):
         assert torch.equal(h.stage[0,:,3:], expected[3])
         h.commit(1)
     assert h.cursor == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_graph_and_tensor_agree_on_verified_history_after_partial_acceptance():
+    # Deterministic BF16 movements with near-ties. Vary the kept prefix of
+    # every four-row draft, then restore the snapshot into a fresh reader.
+    layers, n, width = 8, 4, 4096
+    gen = torch.Generator(device="cuda").manual_seed(821)
+    values = torch.empty((layers+1, 1, n, width), device="cuda", dtype=torch.bfloat16)
+
+    def fill():
+        samples = torch.randn(values.shape, device="cuda", generator=gen)
+        values.copy_((samples * .01).cumsum(0).bfloat16())
+
+    def execute(h):
+        h.begin(values[0])
+        old, last = values[0].float(), values[1].float()
+        outputs = []
+        for i in range(layers):
+            delta, result = h.step(i, old, last, values[i], values[i+1])
+            outputs.append(result)
+            old, last = last, delta
+        return torch.cat(outputs)
+
+    fill()
+    fused = DevelopHistory(layers, n, "cuda", park=True)
+    tensor = DevelopHistory(layers, n, "cuda", park=True)
+    assert fused.kernel is not None, fused.kernel_error
+    tensor.kernel = None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            execute(fused)
+            execute(tensor)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = execute(fused)
+    for tick in range(104):
+        fill()
+        expected = execute(tensor)
+        graph.replay()
+        assert torch.equal(actual, expected), tick
+        assert torch.equal(fused.stage, tensor.stage), tick
+        keep = tick % n + 1
+        fused.commit(keep)
+        tensor.commit(keep)
+    prefix = fused.snapshot(260)
+    assert torch.equal(prefix, tensor.snapshot(260))
+    restored = DevelopHistory(layers, n, "cuda", prefix=prefix)
+    assert torch.equal(restored.state, tensor.state)

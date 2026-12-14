@@ -883,12 +883,12 @@ extern "C" __global__ void mirror_fractal_ring_q1_step_f32(
 _MIRROR_CUDA_SOURCE += r"""
 // One CTA per short verification window. All threads see the same prefix.
 // Scratch, including speculative rows, is separate from committed history.
-__device__ __forceinline__ float develop_sum(float x, float* lane_sum) {
+__device__ __forceinline__ double develop_sum(double x, double* lane_sum) {
     int t = threadIdx.x;
     for (int k=16; k; k>>=1) x += __shfl_down_sync(0xffffffffu,x,k);
     if ((t&31)==0) lane_sum[t/32]=x;
     __syncthreads();
-    float y = (t&31)<8 ? lane_sum[t&31] : 0.f;
+    double y = (t&31)<8 ? lane_sum[t&31] : 0.;
     for (int k=4; k; k>>=1) y += __shfl_down_sync(0xffffffffu,y,k);
     y = __shfl_sync(0xffffffffu,y,0);
     __syncthreads();
@@ -899,7 +899,7 @@ extern "C" __global__ void develop_contact_bf16(
     const float* a, const float* b, const unsigned short* x, const unsigned short* y,
     const int* scores, int* lower, signed char* stage, float* d, unsigned short* out,
     int rows, int width) {
-    __shared__ float sums[8];
+    __shared__ double sums[8];
     __shared__ int state[3], prior[2];
     const int t = threadIdx.x;
     if (t<3) state[t] = scores[t];
@@ -907,46 +907,44 @@ extern "C" __global__ void develop_contact_bf16(
         int start=row*width;
         if (t<2) prior[t]=lower[row*3+t];
         __syncthreads();
-        float aa=0.f, bb=0.f, ab=0.f, dd=0.f;
+        // Votes affect future positions. Make the same comparisons as
+        // compare_moves without rounding two large squared losses to FP32.
+        double aa=0., bb=0., ab=0., dd=0., da=0., db=0.;
         for (int j=t; j<width; j+=256) {
             int i=start+j;
             float m=bf16_to_f32(y[i])-bf16_to_f32(x[i]);
             d[i]=m;
-            aa+=a[i]*a[i]; bb+=b[i]*b[i]; ab+=a[i]*b[i]; dd+=m*m;
+            double u=a[i], v=b[i], w=m;
+            aa+=u*u; bb+=v*v; ab+=u*v; dd+=w*w; da+=w*u; db+=w*v;
         }
         aa=develop_sum(aa,sums);
         bb=develop_sum(bb,sums);
         ab=develop_sum(ab,sums);
         dd=develop_sum(dd,sums);
-        float alpha=aa>0.f ? ab/aa : 0.f;
-        float beta=bb>0.f ? ab/bb : 0.f;
-        float lp=0.f, lq=0.f, dp=0.f, dq=0.f;
-        for (int j=t; j<width; j+=256) {
-            int i=start+j;
-            float p=alpha*b[i], q=beta*a[i];
-            float ep=d[i]-p, eq=d[i]-q;
-            lp+=ep*ep; lq+=eq*eq; dp+=d[i]*p; dq+=d[i]*q;
-        }
-        lp=develop_sum(lp,sums);
-        lq=develop_sum(lq,sums);
-        dp=develop_sum(dp,sums);
-        dq=develop_sum(dq,sums);
-        bool valid=aa>0.f && bb>0.f && isfinite(aa) && isfinite(bb)
-                   && isfinite(lp) && isfinite(lq) && isfinite(dd);
-        int vote=valid && (lp<dd || lq<dd) ? int(lp>lq)-int(lp<lq) : 0;
+        da=develop_sum(da,sums);
+        db=develop_sum(db,sums);
+        double alpha=aa>0. ? ab/aa : 0.;
+        double beta=bb>0. ? ab/bb : 0.;
+        double ip=alpha*(2.*db-__dmul_rn(alpha,bb));
+        double iq=beta*(2.*da-__dmul_rn(beta,aa));
+        bool valid=aa>0. && bb>0. && isfinite(aa) && isfinite(bb)
+                   && isfinite(ip) && isfinite(iq) && isfinite(dd);
+        int vote=valid && (ip>0. || iq>0.) ? int(iq>ip)-int(iq<ip) : 0;
         bool local=state[0]>0, peer=prior[0] ? prior[0]>0 : local;
         int transfer=local==peer ? 0 : (peer ? vote : -vote);
         bool trust=state[1]>0, joint=prior[1] ? prior[1]>0 : trust;
         int review=trust==joint ? 0 : (joint ? transfer : -transfer);
         bool reverse=(state[2]>0 ? joint : trust) ? peer : local;
-        float loss=reverse ? lq : lp;
-        float gain=valid && dd>loss ? (dd-loss)/(dd+loss) : 0.f;
-        float scale=dd>0.f ? (reverse ? dq : dp)/dd : 0.f;
+        double improvement=reverse ? iq : ip;
+        float gain=valid && improvement>0. && 2.*dd>improvement ?
+                   float(improvement/(2.*dd-improvement)) : 0.f;
+        float scale=dd>0. ? float((reverse ? beta*da : alpha*db)/dd) : 0.f;
         int invalid=0;
         for (int j=t; j<width; j+=256) {
             int i=start+j;
-            float p=reverse ? beta*a[i] : alpha*b[i];
-            unsigned short c=f32_to_bf16_rne(bf16_to_f32(y[i])+gain*(p-scale*d[i]));
+            float p=__fmul_rn(float(reverse ? beta : alpha),reverse ? a[i] : b[i]);
+            float seam=__fsub_rn(p,__fmul_rn(scale,d[i]));
+            unsigned short c=f32_to_bf16_rne(__fadd_rn(bf16_to_f32(y[i]),__fmul_rn(gain,seam)));
             invalid |= (c & 0x7f80u)==0x7f80u;
             out[i]=gain>0.f ? c : y[i];
         }

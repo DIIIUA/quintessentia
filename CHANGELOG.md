@@ -5,6 +5,7 @@
 - **Generation.** Original remains the default. Experimental Develop can change the residual stream before the next decoder block. It evaluates two directions, learns when to borrow lower-layer evidence and reviews that choice on later positions. Trained weights stay fixed. Only verified positions count towards the next turn.
 - **Context.** Prefix reuse and pause/resume check the generation mode. Compaction runs in isolation. Stream handling covers split reasoning markers and interrupted summaries. KV capacity accounts for placement units, restore space and RAM-backed temporary files.
 - **Execution.** Delivery feedback can run in active, shadow or off mode independently of Develop. Short contiguous BF16 windows have a fused CUDA path. Develop uses ordered passes where overlapping execution cannot preserve the evidence order.
+- **Numerical stability.** Both Develop implementations compare the improvement over zero movement directly using double-precision dot products. This keeps small differences from disappearing when the movement has a large unrelated component.
 - **Validation.** Added CPU contract coverage for packet storage, cleanup, graph windows and context boundaries. The [ablation](benchmarks/develop_hierarchy.py) tests whether the review affects logits. Improvements in reasoning or speed on trained checkpoints remain unproven.
 - Upgrading from 2.4.6 also includes the desktop and engine changes recorded under the 2.4.7 draft below.
 

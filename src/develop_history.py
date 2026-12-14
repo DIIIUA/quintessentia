@@ -51,7 +51,9 @@ def compare_moves(old, last, x, y, past, lower):
     No agreement can override the current no-movement baseline.
     """
     def dot(a, b):
-        return (a*b).sum(-1, keepdim=True)
+        # The sign of a comparison survives in the KV prefix. Avoid
+        # subtracting nearly equal FP32 norms of high-dimensional rows.
+        return (a.double() * b).sum(-1, keepdim=True)
 
     def ratio(a, b):
         return a / torch.where(b > 0, b, 1.)
@@ -60,21 +62,24 @@ def compare_moves(old, last, x, y, past, lower):
     norm = dot(old, old)
     last_norm = dot(last, last)
     overlap = dot(old, last)
-    p = ratio(overlap, norm) * last
-    q = ratio(overlap, last_norm) * old
+    alpha = ratio(overlap, norm)
+    beta = ratio(overlap, last_norm)
     base = dot(d, d)
-    ep, eq = d - p, d - q
-    lp, lq = dot(ep, ep), dot(eq, eq)
+    db, da = dot(d, last), dot(d, old)
+    # improvement(f) = ||d||² - ||d-f||² = 2<d,f> - ||f||²
+    ip = alpha * (2 * db - alpha * last_norm)
+    iq = beta * (2 * da - beta * norm)
     valid = ((norm > 0) & (last_norm > 0) & torch.isfinite(norm) & torch.isfinite(last_norm)
-             & torch.isfinite(lp) & torch.isfinite(lq) & torch.isfinite(base))
-    vote = torch.where(valid & (torch.minimum(lp, lq) < base),
-                       torch.sign(lp - lq), 0.).reshape(-1).to(torch.int32)
+             & torch.isfinite(ip) & torch.isfinite(iq) & torch.isfinite(base))
+    vote = torch.where(valid & (torch.maximum(ip, iq) > 0),
+                       torch.sign(iq - ip), 0.).reshape(-1).to(torch.int32)
     use_q, evidence, effects = choose_rule(vote, past, lower)
     use_q = use_q.reshape(base.shape)
-    forecast = torch.where(use_q, q, p)
-    loss = torch.where(use_q, lq, lp)
-    gain = ratio(base - loss, base + loss)
-    seam = forecast - d * ratio(dot(d, forecast), base)
+    forecast = torch.where(use_q, beta, alpha).float() * torch.where(use_q, old, last)
+    improvement = torch.where(use_q, iq, ip)
+    gain = ratio(improvement, 2 * base - improvement).float()
+    scale = ratio(torch.where(use_q, beta * da, alpha * db), base)
+    seam = forecast - d * scale.float()
     candidate = (y.float() + gain * seam).to(y.dtype)
     ok = valid & (gain > 0) & torch.isfinite(candidate).all(-1, keepdim=True)
     return d, torch.where(ok, candidate, y), evidence, effects

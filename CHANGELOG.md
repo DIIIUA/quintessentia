@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.0 — 2026-12-15
+
+- **Develop.** Track the direction, order and strength of earlier evidence through local and higher-level decisions. The tensor and fused CUDA paths share the representation. A new request separates the history used by attention from the beginning of the current decision process. Pause and resume preserve the relevant boundary.
+- **Verified values, experimental Python API.** Stateless greedy calls can submit one prefill value to a trusted local verifier. Only explicit confirmation ends decoding early. Ordinary generation continues after rejection. The first output row is the default for this option. Earlier layer readouts are available for comparison. [Contract and limitations](guides/VERIFIED_OUTCOME.md) · [Описание на русском](guides/VERIFIED_OUTCOME_RU.md).
+- **Scope.** Chat defaults and trained weights are unchanged. Internal agreement alone does not establish correctness. No general shortcut for free-form answers or reasoning is enabled.
+
 ## 2.5.0 — 2026-12-14
 
 - **Shared decision rule.** Forecast delivery and Develop now use the same recursive comparison with independent measurements. A witnessed disagreement can create another level of review. Per-block statistics distinguish evidence from actual changes in decisions. Hardware measurements stay within the delivery planner.

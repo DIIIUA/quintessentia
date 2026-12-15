@@ -47,15 +47,20 @@ def test_policy_compares_a_local_rule_to_advice_about_that_rule():
     lower = torch.tensor([[1,1,0]], dtype=torch.int32)
     def apply(past, movement):
         return compare_moves(*sample([movement]), torch.tensor(past, dtype=torch.int32), lower)
-    a, b = [0,-1,0], [0,-1,1]
+    # An absent local reading cannot stand in for an actual preference for p.
+    a, b = [-1,-1,0], [-1,-1,1]
     assert torch.equal(apply(a, (.5,.1))[1], sample([(.5,.1)])[-1])
     _, result, evidence, effects = apply(b, (.5,.1))
     assert not torch.equal(result, sample([(.5,.1)])[-1])
-    assert evidence.tolist() == [[1,1,1]]
-    assert effects.tolist() == [[True, True, True, True, True, True]]
+    # The same measured difference in squared errors reaches every depth.
+    d = torch.tensor([.5, .1]).double()
+    gap = ((d-1)**2).sum() - ((d-torch.tensor([.5,0.]))**2).sum()
+    torch.testing.assert_close(evidence, gap.expand(1,3), rtol=0, atol=1e-14)
+    # Levels 1 and 2 keep the local direction. Level 3 reverses it.
+    assert effects.tolist() == [[True, True, True, False, False, True]]
     # A contrary outcome makes the same transfer lose its authority.
     _, _, contrary, _ = apply(b, (1.,1.))
-    assert contrary.tolist() == [[-1,-1,-1]]
+    assert contrary.tolist() == [[-1.25,-1.25,-1.25]]
     revoked = (torch.tensor(b)+contrary[0]).tolist()
     assert torch.equal(apply(revoked, (.5,.1))[1], apply(a, (.5,.1))[1])
     # Current outcomes never choose their own rule.
@@ -65,7 +70,8 @@ def test_policy_compares_a_local_rule_to_advice_about_that_rule():
 
 def test_orthogonal_energy_cannot_erase_a_decisive_vote():
     # p=(1,1,0), q=(.5,0,0). Adding a large orthogonal component
-    # preserves q's advantage of 1/4 over predicting no movement.
+    # preserves q's advantage of 1/4 over predicting no movement
+    # and 1.25 over p.
     # Subtracting FP32 squared losses used to turn this into a tie.
     old = torch.tensor([[[1., 0., 0.]]])
     last = torch.tensor([[[1., 1., 0.]]])
@@ -74,7 +80,7 @@ def test_orthogonal_energy_cannot_erase_a_decisive_vote():
     for energy in (0., 100_000.):
         actual = torch.tensor([[[.5, 0., energy]]])
         _, _, evidence, _ = compare_moves(old, last, old*0, actual, past, lower)
-        assert evidence.tolist() == [[1, 0, 0]]
+        assert evidence.tolist() == [[1.25, 0, 0]]
 
 
 def test_chunking_rejected_suffix_and_branch_replay_are_causal():
@@ -101,7 +107,8 @@ def test_scale_permutation_and_absent_information():
     lower = torch.zeros(3,3,dtype=torch.int32)
     _, a, votes, _ = compare_moves(*xs, state, lower)
     _, b, rotated, _ = compare_moves(*(x.flip(-1)*2 for x in xs), state, lower)
-    assert torch.equal(votes, rotated)
+    # The action is covariant, and the margin has units of squared motion.
+    assert torch.equal(4*votes, rotated)
     torch.testing.assert_close(a.flip(-1)*2, b)
     for old in [xs[0]*0, xs[0]*float('nan')]:
         _, b, votes, _ = compare_moves(old,*xs[1:],state,lower)
@@ -173,7 +180,7 @@ def test_nonuniform_tree_is_independent_of_chunk_boundaries_and_restores_every_d
     assert not full.support.triu(1).any()
     assert (full.support[:, 1:] <= full.support[:, :-1]).all()
     assert full.support[:, 3:].sum() > 0
-    assert full.stats()["bytes_per_position"] == 16
+    assert full.stats()["bytes_per_position"] == 80  # 8 blocks × (2 sign bytes + 8 magnitude)
 
 
 def test_outside_opinion_and_next_review_can_reverse_the_same_action():
@@ -194,7 +201,92 @@ def test_outside_opinion_and_next_review_can_reverse_the_same_action():
     external = torch.tensor([[1, 1, 1, 1, 1]], dtype=torch.int32)
     assert choose_rule(torch.tensor([0]), tie, external)[0].item()
     external[0, -1] = -1
+    # There was no dispute at the first level. Later readings cannot
+    # substitute an unobserved opposite choice.
+    choice, evidence, _ = choose_rule(torch.tensor([-1]), tie, external)
+    assert choice.item() and evidence.tolist() == [[-1, 0, 0, 0, 0]]
+    external[0, 0] = -1
     assert not choose_rule(torch.tensor([0]), tie, external)[0].item()
+
+
+def test_new_question_drops_old_direction_order_and_strength_but_keeps_kv_coordinates():
+    outputs = []
+    for previous in ([(.5, .1)] * 8, [(1., 1.)] * 8):
+        prior = DevelopHistory(1, 8, "cpu", park=True)
+        run(prior, previous)
+        archive = prior.snapshot(8)
+        current = DevelopHistory(1, 8, "cpu", prefix=archive, strategy_start=8, park=True)
+        assert current.cursor == 8 and current.restored == 0
+        assert not any(x.any() for x in current.order.tensors())
+        outputs.append(run(current, [(.5, .1), (1., .7)]))
+        assert torch.equal(archive, current.snapshot(10)[:8])
+        paused = DevelopHistory(1, 8, "cpu", prefix=current.snapshot(10), strategy_start=8)
+        assert paused.restored == 2
+        for a, b in zip(current.order.tensors(), paused.order.tensors()):
+            assert torch.equal(a, b)
+    assert torch.equal(*outputs)
+
+
+def test_pause_inside_context_replays_only_this_request_then_clears_all_levels():
+    old = DevelopHistory(1, 8, "cpu", park=True)
+    run(old, [(1., 1.)] * 3)
+    replay = DevelopHistory(1, 8, "cpu", prefix=old.snapshot(3), strategy_start=7, park=True)
+    run(replay, [(.5, .1)] * 2)
+    paused = DevelopHistory(1, 8, "cpu", prefix=replay.snapshot(5), strategy_start=7,
+                            replay_from=replay.replay_from, park=True)
+    assert paused.restored == 2
+    assert torch.equal(paused.state, replay.state)
+    with pytest.raises(ValueError, match="boundary"):
+        paused.commit(3)
+    run(paused, [(1., 1.)] * 2)
+    assert paused.cursor == 7
+    assert not any(x.any() for x in (*paused.order.tensors(), paused.counts))
+    assert torch.equal(run(paused, [(.5, .1)]), run(DevelopHistory(1, 8, "cpu"), [(.5, .1)]))
+
+
+def test_new_request_resets_both_warm_and_replayed_history(engine, monkeypatch):
+    options = dict(OPTIONS, relation_mode="develop", seed=602)
+    answer = list(engine.stream_chat(MESSAGES, **options))[-1]["answer_text"]
+    messages = MESSAGES + [dict(role="assistant", content=answer),
+                           dict(role="user", content="Reverse that rule. " * 4)]
+    observed = []
+    begin = DevelopHistory.begin
+    def capture(h, y):
+        if h.cursor == h.strategy_start:
+            observed.append((h.cursor, [bool(x.any()) for x in h.order.tensors()]))
+        return begin(h, y)
+    monkeypatch.setattr(DevelopHistory, "begin", capture)
+    for reuse in (True, False):
+        options["use_session_cache"] = reuse
+        end = list(engine.stream_chat(messages, **options))[-1]["metrics"]
+        h = end["relations"]["history"]
+        assert (h["cached_positions"] > 0) == reuse
+        assert h["cached_positions"] == end["cached_prefix_tokens"]
+        assert h["restored_positions"] == 0
+        assert 0 < h["strategy_start"] < end["prompt_tokens"] - 1
+        assert observed == [(h["strategy_start"], [False]*4)]
+        observed.clear()
+        engine.reset_session()
+
+
+def test_second_question_pause_keeps_its_votes_only(engine):
+    options = dict(OPTIONS, relation_mode="develop", seed=602)
+    answer = list(engine.stream_chat(MESSAGES, **options))[-1]["answer_text"]
+    messages = MESSAGES + [dict(role="assistant", content=answer),
+                           dict(role="user", content="Reverse that rule. " * 5)]
+    def cancel():
+        h = getattr(engine, "_develop_history", None)
+        return h is not None and h.cursor >= h.strategy_start+32
+    with pytest.raises(GenerationCancelled):
+        list(engine.stream_chat(messages, pause_id="second", cancel_check=cancel, **options))
+    cache = engine._paused_turn.cache
+    start, cached = cache.develop_start, len(cache.fed)
+    assert 0 < start < cached
+    end = list(engine.stream_chat(messages, resume_id="second", **options))[-1]["metrics"]
+    h = end["relations"]["history"]
+    assert h["strategy_start"] == start
+    assert h["cached_positions"] == cached
+    assert h["restored_positions"] == cached-start
 
 
 def test_pause_restores_only_verified_history_and_mode(engine):
@@ -242,7 +334,7 @@ def test_fused_bf16_matches_reference_and_graph_replay(n, width):
     stream = torch.cuda.Stream()
     h = DevelopHistory(1, n, "cuda", park=True)
     assert h.kernel is not None, h.kernel_error
-    h.state[0].fill_(1)
+    h.order.commit_(torch.ones((1,1,1), device="cuda", dtype=torch.int32))
     def body():
         h.begin(values[-1])
         h.lower.fill_(-1)
@@ -257,11 +349,12 @@ def test_fused_bf16_matches_reference_and_graph_replay(n, width):
     for _ in range(3):
         for dest, src in zip(values, inputs()):
             dest.copy_(src)
-        expected = compare_moves(*values, h.state[0], torch.full_like(h.lower,-1))
+        expected = compare_moves(*values, h.order[0], torch.full_like(h.lower,-1))
         graph.replay()
         torch.testing.assert_close(d, expected[0])
         torch.testing.assert_close(result.float(),expected[1].float(),rtol=.008,atol=1.e-5)
-        assert torch.equal(h.stage[0,:,:1], expected[2])
+        assert torch.equal(h.stage[0,:,:1], expected[2].sign())
+        torch.testing.assert_close(h.strength[0], expected[2][:,0].abs(), rtol=1e-12, atol=1e-12)
         assert torch.equal(h.stage[0,:,1:], expected[3])
         h.commit(1)
     assert h.cursor == 3
@@ -317,3 +410,6 @@ def test_graph_and_tensor_agree_on_verified_history_after_partial_acceptance():
     assert torch.equal(prefix, tensor.snapshot(260))
     restored = DevelopHistory(layers, n, "cuda", prefix=prefix)
     assert torch.equal(restored.state, tensor.state)
+    for restart, fast, reference in zip(restored.order.tensors(), fused.order.tensors(),
+                                        tensor.order.tensors()):
+        assert torch.equal(restart, reference) and torch.equal(fast, reference)

@@ -18,13 +18,22 @@ def test_same_comparison_at_every_depth_with_different_units():
         cases = list(product((-1, 0, 1), repeat=3))
         batch = torch.tensor(cases, dtype=torch.int32)
         chosen, rows, _ = choose_rule(batch[:, 0], torch.tensor(history), batch[:, 1:])
-        scores = list(history)
+        streams = [[(1 if s > 0 else -1)] * abs(s) for s in history]
+        def direction(stream):
+            # Independent scalar reference. Compare the ordered locations
+            # of wins only when the two participants have equal support.
+            if not stream:
+                return 0
+            return sum(stream) or sum(i*v for i,v in enumerate(stream)) or stream[-1]
         for i, (vote, *peers) in enumerate(cases):
-            decision, evidence, _ = compare_scales(vote, scores, peers)
+            scores = [direction(s) for s in streams]
+            decision, evidence, _ = compare_scales(vote, scores, peers, abstain=True)
             assert bool(chosen[i]) == decision and rows[i].tolist() == evidence
-            scaled, lifted, _ = compare_scales(vote/8, [s/8 for s in scores], peers)
+            scaled, lifted, _ = compare_scales(vote/8, [s/8 for s in scores], peers, abstain=True)
             assert scaled == decision and lifted == [x/8 for x in evidence]
-            scores = [s + x for s, x in zip(scores, evidence)]
+            for stream, value in zip(streams, evidence):
+                if value:
+                    stream.append(value)
     # The recurrence is independent of the three levels in the runtime.
     # Replacing the outer comparison with its result must commute.
     for depth in range(2, 8):

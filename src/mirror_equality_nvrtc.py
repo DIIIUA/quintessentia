@@ -895,15 +895,25 @@ __device__ __forceinline__ double develop_sum(double x, double* lane_sum) {
     return y;
 }
 
+// Same ordered reduction as OrderedVotes. A balanced pair is not a cold start.
+__device__ __forceinline__ double develop_read(double sum, double moment, double last) {
+    return sum ? sum : (moment ? moment : last);
+}
+
 extern "C" __global__ void develop_contact_bf16(
     const float* a, const float* b, const unsigned short* x, const unsigned short* y,
-    const int* scores, int* lower, signed char* stage, float* d, unsigned short* out,
+    const double* scores, const int* support, const double* moments, const double* latest,
+    double* lower, int* lower_n, double* lower_m, double* lower_last,
+    signed char* stage, double* strength, float* d, unsigned short* out,
     int rows, int width, int levels, int depth) {
     __shared__ double sums[8];
-    extern __shared__ int state[];
-    __shared__ int chosen;
+    extern __shared__ double sequence[];
+    double *state=sequence, *n=state+depth, *m=n+depth, *last=m+depth;
+    __shared__ int chosen, informed;
     const int t = threadIdx.x;
-    for(int k=t;k<depth;k+=256) state[k]=scores[k];
+    for(int k=t;k<depth;k+=256) {
+        state[k]=scores[k]; n[k]=support[k]; m[k]=moments[k]; last[k]=latest[k];
+    }
     __syncthreads();
     for (int row=0; row<rows; ++row) {
         int start=row*width;
@@ -925,21 +935,29 @@ extern "C" __global__ void develop_contact_bf16(
         db=develop_sum(db,sums);
         double alpha=aa>0. ? ab/aa : 0.;
         double beta=bb>0. ? ab/bb : 0.;
-        double ip=alpha*(2.*db-__dmul_rn(alpha,bb));
-        double iq=beta*(2.*da-__dmul_rn(beta,aa));
+        double ip=__dmul_rn(alpha,2.*db-__dmul_rn(alpha,bb));
+        double iq=__dmul_rn(beta,2.*da-__dmul_rn(beta,aa));
         bool valid=aa>0. && bb>0. && isfinite(aa) && isfinite(bb)
                    && isfinite(ip) && isfinite(iq) && isfinite(dd);
-        int vote=valid && (ip>0. || iq>0.) ? int(iq>ip)-int(iq<ip) : 0;
+        double margin=iq-ip;
+        double vote=valid && isfinite(margin) && (ip>0. || iq>0.) ? margin : 0.;
         // Same comparison as scale_decision.compare_scales. A block can
         // see completed preceding blocks, never this block's current vote.
         if(t==0) {
             signed char* dst=stage+row*(2*levels+3);
-            int* exterior=lower+row*levels;
+            double* exterior=lower+row*levels;
+            // A disagreement transports the complete signed improvement.
+            // Its absolute value is common to all nonzero levels of this row.
+            strength[row]=fabs(vote);
             bool left=false, right=true, decision=false;
             bool local=false, first_review=false;
             for(int k=0;k<depth;++k) {
-                int count=state[k], peer_count=exterior[k];
-                bool own=count>0, other=peer_count ? peer_count>0 : own;
+                int j=row*levels+k;
+                double count=develop_read(state[k],m[k],last[k]);
+                double peer_count=develop_read(exterior[k],lower_m[j],lower_last[j]);
+                if(!k) informed=count || peer_count;
+                bool own=count ? count>0 : peer_count>0;
+                bool other=peer_count ? peer_count>0 : own;
                 bool prev=decision;
                 bool a=own ? right : left;
                 bool b=other ? right : left;
@@ -949,8 +967,16 @@ extern "C" __global__ void develop_contact_bf16(
                 if(!k) local=own;
                 if(k<=1) first_review=decision;
                 dst[levels+3+k]=(decision!=(k ? prev : own));
-                dst[k]=vote;
-                state[k]+=vote;
+                dst[k]=int(vote>0.)-int(vote<0.);
+                if(vote) {
+                    state[k]+=vote;
+                    m[k]+=__dmul_rn(++n[k],vote);
+                    last[k]=vote;
+                }
+                // Append this block's inclusive prefix after earlier blocks.
+                lower_m[j]+=m[k]+__dmul_rn(double(lower_n[j]),state[k]);
+                if(n[k]) lower_last[j]=last[k];
+                lower_n[j]+=int(n[k]);
                 exterior[k]+=state[k];
                 vote*=int(other)-int(own);
             }
@@ -962,7 +988,7 @@ extern "C" __global__ void develop_contact_bf16(
         __syncthreads();
         bool reverse=chosen;
         double improvement=reverse ? iq : ip;
-        float gain=valid && improvement>0. && 2.*dd>improvement ?
+        float gain=informed && valid && improvement>0. && 2.*dd>improvement ?
                    float(improvement/(2.*dd-improvement)) : 0.f;
         float scale=dd>0. ? float((reverse ? beta*da : alpha*db)/dd) : 0.f;
         int invalid=0;

@@ -94,9 +94,11 @@ class DevelopState:
         self.history = None
         self._clear()
 
-    def enable_history(self, capacity, device, *, prefix=None, park=False):
+    def enable_history(self, capacity, device, *, prefix=None, park=False,
+                       strategy_start=0, replay_from=None):
         from .develop_history import DevelopHistory
-        self.history = DevelopHistory(len(self.layers)-2, capacity, device, prefix=prefix, park=park)
+        self.history = DevelopHistory(len(self.layers)-2, capacity, device, prefix=prefix, park=park,
+                                      strategy_start=strategy_start, replay_from=replay_from)
 
     def _clear(self):
         self.old = self.last = None

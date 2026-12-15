@@ -17,12 +17,13 @@ def _sealed(past, current):
 
 
 def compare_scales(observation, history, peers, *, prior=_sealed, select=_select,
-                   fallback=False):
+                   fallback=False, abstain=False):
     """Return the decision, observations to commit, and readings at each depth.
 
     Scalars use an already sealed history. For a chunk of tensor observations,
     prior adds only earlier rows. No device synchronization is required.
-    Missing evidence can retain a local default without adding a synthetic vote.
+    The scheduler can keep its explicit baseline. In Develop, a missing
+    local reading cannot compete with the only informed participant.
     """
     depth = len(history)
     if not depth or len(peers) < depth - 1:
@@ -38,6 +39,10 @@ def compare_scales(observation, history, peers, *, prior=_sealed, select=_select
         if i == 0 and fallback:
             own = select(count == 0, True, own)
         other = select(peers[i] != 0, peers[i] > 0, own) if i < len(peers) else own
+        if abstain:
+            # A single reading supplies the action but no comparison about
+            # the origin of the action. Keep this true at *every* depth.
+            own = select(count != 0, own, other)
         if i:
             left, right = select(own, right, left), select(other, right, left)
         else:
@@ -53,5 +58,7 @@ def compare_scales(observation, history, peers, *, prior=_sealed, select=_select
         decision = candidate
         chain.append((own, other, decision))
         if i + 1 < depth:
+            # Preserve the caller's units, including fractional margins.
+            # Only the orientation may change on a disagreement.
             observation = select(own == other, 0, select(other, observation, -observation))
     return decision, evidence, chain

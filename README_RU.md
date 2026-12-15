@@ -50,12 +50,14 @@ Quintessentia объединяет **локальный движок** для п
 
 ## Скачать Desktop
 
-| Платформа | Установщики v2.5.0 |
+| Платформа | Установщики v2.6.0 |
 |:--|:--|
-| **Windows x64** | [Установщик .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia_2.5.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.5.0/Quintessentia-2.5.0-1.x86_64.rpm) |
+| **Windows x64** | [Установщик .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia-2.6.0-1.x86_64.rpm) |
 
-**Первый запуск устанавливает движок.** Выберите Windows, WSL или Linux, CPU/CUDA и папку моделей. Desktop загрузит отдельный Python, установит движок этого релиза, проверит вычисления и предложит небольшую проверочную модель 135M. Для зависимостей нужен интернет; системный Python настраивать не требуется. Готовые локальные и удалённые движки тоже можно подключать. [Установка и первый запуск →](guides/INSTALLATION_RU.md) [Состав релиза и контрольные суммы →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.5.0)
+**Первый запуск устанавливает движок.** Выберите Windows, WSL или Linux, CPU/CUDA и папку моделей. Desktop загрузит отдельный Python, установит движок этого релиза, проверит вычисления и предложит небольшую проверочную модель 135M. Для зависимостей нужен интернет; системный Python настраивать не требуется. Готовые локальные и удалённые движки тоже можно подключать. [Установка и первый запуск →](guides/INSTALLATION_RU.md) [Состав релиза и контрольные суммы →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.6.0)
+
+**Python API** · [Проверяемый короткий ответ](guides/VERIFIED_OUTCOME_RU.md) позволяет приложению подтвердить одно значение сразу после префилла. Обычный чат работает как прежде.
 
 <details>
 <summary><strong>Посмотреть первый запуск</strong></summary>

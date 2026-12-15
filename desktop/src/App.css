@@ -133,8 +133,9 @@
 .chatitem input[type="checkbox"] { flex:0 0 auto; }
 .chat-head { flex-wrap:wrap; }
 button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
-html, #root { height: 100%; margin: 0; }
-body { height: calc(100% / var(--ui-scale, 1)); margin: 0; background: var(--bg); overflow: hidden; }
+/* The layout engine already accounts for body zoom in percentage heights. */
+html, body, #root { height: 100%; margin: 0; }
+body { background: var(--bg); overflow: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
 ::placeholder { color: var(--muted); opacity: 1; }
 h1 { font-size: 20px; font-weight: 600; margin: 0; }
@@ -155,12 +156,13 @@ p { margin: 0; }
 .self-end { align-self: flex-end; }
 
 /* ---------- layout ---------- */
-.app { display: grid; grid-template-columns: 220px 1fr; height: 100%; }
-.side { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px 10px; }
+.app { display: grid; grid-template-columns: 220px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: 100%; }
+.side { min-height: 0; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px 10px; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px; }
 .brand img { width: 34px; height: 34px; border-radius: 9px; box-shadow: var(--shadow-sm); }
 .brand b { display: block; font-size: 15px; letter-spacing: -0.01em; }
 .brand small { color: var(--muted); font-size: 11px; }
+.side nav { overflow-y: auto; min-height: 0; }
 nav { display: flex; flex-direction: column; gap: 2px; }
 nav button { position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 0; background: none; border-radius: 9px; color: var(--muted); cursor: pointer; text-align: left; transition: background 140ms ease, color 140ms ease; }
 nav button:hover { background: var(--panel-2); color: var(--text); }
@@ -169,9 +171,8 @@ nav button.on::before { content: ""; position: absolute; left: 0; top: 7px; bott
 .nav-sep { height: 1px; margin: 7px 10px; background: var(--line); opacity: 0.7; }
 .side-foot { margin-top: auto; padding: 8px; }
 
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .screen { flex: 1; min-height: 0; overflow: auto; }
-.statusbar { display: flex; gap: 18px; padding: 6px 16px; border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; }
 
 .page { padding: 24px 28px 34px; display: flex; flex-direction: column; gap: 16px; max-width: 1160px; width: 100%; margin: 0 auto; }
 .screen-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
@@ -291,7 +292,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .agent-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel-2); font-size: 12px; cursor: pointer; color: var(--muted); transition: border-color 140ms ease, color 140ms ease, background 140ms ease; }
 .agent-pill.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .agent-pill input { display: none; }
-/* live stats panel inside the chat */
+/* Shared generation, GPU and context counters */
 .live { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; padding: 8px 26px; border-bottom: 1px solid var(--line); background: var(--panel); font-variant-numeric: tabular-nums; }
 .live-group { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .live-group + .live-group { padding-left: 22px; border-left: 1px solid var(--line); }
@@ -344,10 +345,6 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .chat-layout .chat .screen-head .btn { padding: 5px 10px; font-size: 13px; }
 .chat-layout .chat .field-inline span { font-size: 11px; }
 .chat-layout .chat .field-inline input { width: 64px; padding: 4px 6px; }
-.chat-layout .live { padding: 6px 18px; gap: 6px 14px; }
-.chat-layout .live-group { gap: 12px; }
-.chat-layout .live-group + .live-group { padding-left: 14px; }
-.chat-layout .live-spark { width: 64px; }
 .chat-layout .chat-log, .chat-layout .composer { padding-left: 18px; padding-right: 18px; }
 @media (max-width: 1180px) { .chatlist { width: 190px; } }
 .drawer-back { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: flex; justify-content: flex-end; z-index: 20; }
@@ -377,7 +374,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .menu-field input { width: 76px; padding: 4px 6px; }
 
 /* collapsible main menu */
-.app.nav-min { grid-template-columns: 56px 1fr; }
+.app.nav-min { grid-template-columns: 56px minmax(0, 1fr); }
 .app.nav-min .brand div, .app.nav-min nav button span, .app.nav-min .side-foot .pill { display: none; }
 .app.nav-min .brand { justify-content: center; padding: 4px 0 18px; }
 .app.nav-min nav button { justify-content: center; padding: 9px 0; }
@@ -385,21 +382,42 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .side-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .app.nav-min .side-foot { justify-content: center; }
 
-/* generation + GPU + context stats in the bottom bar (never clips text at any width or zoom) */
-.statusbar { align-items: center; gap: 10px 14px; flex-wrap: wrap; }
-.sb-model { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; }
-.sb-live[hidden] { display: none; }
-.sb-live { flex: 1 1 auto; min-width: 0; overflow: visible; padding: 3px 10px; border-radius: 6px; background: var(--panel-2); }
-.statusbar .live { display: flex; flex-wrap: wrap; align-items: center; column-gap: 14px; row-gap: 3px; padding: 0; border: 0; background: none; }
-.statusbar .live-group { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; min-width: 0; padding: 0; border: 0; }
-.statusbar .live-group + .live-group { padding-left: 10px; border-left: 1px solid var(--line); }
-.statusbar .stat { flex-direction: row; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
-.statusbar .stat small { font-size: 10px; letter-spacing: 0.02em; }
-.statusbar .stat b, .statusbar .stat.big b { font-size: 12px; color: var(--text); }
+@media (max-height: 720px) {
+  .side nav button, .app.nav-min .side nav button { padding-block: 5px; }
+  .side .brand, .app.nav-min .side .brand { padding-block: 0 8px; }
+  .side .nav-sep { margin-block: 4px; }
+}
+
+/* The footer owns its row. Only the screen and the navigation scroll. */
+.statusbar {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 196px) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+.sb-meta { min-width: 0; display: grid; gap: 2px; padding-left: 4px; }
+.sb-identity, .sb-connection { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.sb-model, .sb-connection > span:last-child { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.sb-model { font-weight: 600; color: var(--text); }
+.sb-live { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); padding: 6px 12px; }
+.statusbar .live { gap: 5px 16px; padding: 0; border: 0; background: none; }
+.statusbar .live-group { min-width: 0; max-width: 100%; gap: 5px 12px; padding: 0; border: 0; }
+.statusbar .live-group > .muted { overflow-wrap: anywhere; }
+.statusbar .stat { flex: none; flex-direction: row; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
+.statusbar .stat small { font-size: 10.5px; letter-spacing: 0.02em; }
+.statusbar .stat b { font-size: 12px; }
 .statusbar .stat.big b { color: var(--accent); }
 .statusbar .meter, .statusbar .live-spark { display: none; }
-.statusbar .live-phase { min-width: 0; font-size: 12px; white-space: nowrap; }
-.statusbar .refresh { padding: 0 6px; font-size: 10px; white-space: nowrap; }
+.statusbar .live-phase { min-width: 0; white-space: nowrap; }
+.statusbar .live-phase:not(.on) i { background: var(--muted); }
+.statusbar .refresh { padding: 1px 7px; white-space: nowrap; }
+
 
 /* editing in place */
 .edit-box { display: flex; flex-direction: column; gap: 6px; width: min(780px, 100%); }
@@ -558,7 +576,6 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .setup-log { max-height: 260px; overflow: auto; margin-top: 16px; }
 .setup-ready { margin-top: 16px; padding: 12px 16px; border-radius: 10px; border: 1px solid var(--line); border-left: 3px solid var(--accent); background: var(--panel-2); }
 .setup-ready p { overflow-wrap: anywhere; }
-.sb-live[hidden] { display: none; }
 
 /* ---------- Wave 2 UX & polish additions ---------- */
 .setup-page { max-width: 920px; }
@@ -567,7 +584,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .variant-choice { margin-top: 12px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); }
 .timeout-line { padding: 4px 18px; border-bottom: 1px solid var(--line); background: var(--panel); font-variant-numeric: tabular-nums; }
 
-.toast-stack { position: fixed; right: 20px; bottom: 42px; z-index: 120; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 40px)); pointer-events: none; }
+.toast-stack { position: absolute; right: 16px; bottom: 12px; z-index: 120; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 40px)); pointer-events: none; }
 .toast { pointer-events: auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 10px 12px 10px 14px; border-radius: 10px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-left: 3px solid var(--accent); box-shadow: var(--shadow-md); font-size: 13px; line-height: 1.4; cursor: pointer; animation: toast-in 150ms ease-out; }
 .toast.ok { border-left-color: var(--ok); color: var(--text); }
 .toast.warn { border-left-color: var(--warn); color: var(--text); }

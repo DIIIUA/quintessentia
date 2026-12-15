@@ -3,7 +3,7 @@ import { EngineConfig } from "../config";
 import { ChatMeta, Turn, deleteChatFile, loadChat, loadIndex, newMeta, restoreChatFile, saveChat, saveIndex, searchChats, titleFrom } from "../chats";
 import { streamChat } from "../api";
 import { EngineState } from "../useEngine";
-import { GpuState } from "../useGpu";
+import type { PublishStats } from "./StatusBar";
 import { useT } from "../i18n";
 import { toast } from "../toast";
 import { Chat } from "./Chat";
@@ -11,13 +11,11 @@ import { Chat } from "./Chat";
 /** Chat list + the open chat + the instructions panel. */
 export function ChatWorkspace(props: {
   engine: EngineState;
-  gpu: GpuState;
+  onStats: PublishStats;
   cfg: EngineConfig;
   catalogActive?: boolean;
   onCfg: (c: EngineConfig) => void;
   onBusy: (b: boolean) => void;
-  gpuRefresh: number;
-  onCycleGpuRefresh: () => void;
   onOpenServer?: () => void;
 }) {
   const t = useT();
@@ -394,15 +392,13 @@ export function ChatWorkspace(props: {
         cfg={props.cfg}
         onCfg={props.onCfg}
         engine={props.engine}
-        gpu={props.gpu}
+        onStats={props.onStats}
         listOpen={listOpen}
         onToggleList={toggleList}
         onBusy={(b) => {
           setBusy(b);
           props.onBusy(b);
         }}
-        gpuRefresh={props.gpuRefresh}
-        onCycleGpuRefresh={props.onCycleGpuRefresh}
         meta={meta}
         globalInstructions={props.cfg.instructions || ""}
         onTurns={onTurns}

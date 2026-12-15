@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.1 — 2026-12-15
+
+- **Desktop monitor.** The live panel now has a dedicated row across the bottom of all eight screens, including offline setup. It stays in the window at every interface scale (90%, 100%, 110% and 125%). The navigation and page scroll above the panel. Changing tabs keeps the live counters visible.
+- **Scope.** Desktop layout only. Inference, model files and server settings are unchanged.
+
 ## 2.6.0 — 2026-12-15
 
 - **Develop.** Track the direction, order and strength of earlier evidence through local and higher-level decisions. The tensor and fused CUDA paths share the representation. A new request separates the history used by attention from the beginning of the current decision process. Pause and resume preserve the relevant boundary.

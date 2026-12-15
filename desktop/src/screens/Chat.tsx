@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { exportMarkdown, isNative } from "../native";
 import { toast } from "../toast";
 import { UserAttentionType, getCurrentWindow } from "@tauri-apps/api/window";
@@ -8,8 +7,8 @@ import { ChatMessage, resetSession, stopGeneration, streamChat, switchQ1 } from 
 import { EngineState } from "../useEngine";
 import { IconClip, IconMenu, IconMic, IconSend, IconStop, IconVolumeOff } from "../icons";
 import { useT } from "../i18n";
-import { GpuState } from "../useGpu";
-import { LiveRun, LiveStats, idleRun } from "./LiveStats";
+import type { PublishStats } from "./StatusBar";
+import { LiveRun, idleRun } from "./LiveStats";
 
 import { Attachment, ChatMeta, SUMMARY_ACK, SUMMARY_USER, Turn, Variant, loadChat, saveChat, uid, withAttachments } from "../chats";
 import { Piece } from "../harmony";
@@ -65,12 +64,10 @@ const variantOf = (t: Turn): Variant => {
 
 export function Chat({
   engine,
-  gpu,
+  onStats,
   listOpen,
   onToggleList,
   onBusy,
-  gpuRefresh,
-  onCycleGpuRefresh,
   meta,
   globalInstructions,
   onTurns,
@@ -82,12 +79,10 @@ export function Chat({
   catalogActive = true,
 }: {
   engine: EngineState;
-  gpu: GpuState;
+  onStats: PublishStats;
   listOpen: boolean;
   onToggleList: () => void;
   onBusy: (busy: boolean) => void;
-  gpuRefresh: number;
-  onCycleGpuRefresh: () => void;
   /** The open chat. */
   meta: ChatMeta;
   globalInstructions: string;
@@ -200,8 +195,6 @@ export function Chat({
       window.removeEventListener("keydown", onKey);
     };
   }, [menuOpen, modelPicker]);
-  const [statusSlot, setStatusSlot] = useState<HTMLElement | null>(null);
-  useEffect(() => setStatusSlot(document.getElementById("statusbar-live")), []);
   const savedTurns = useRef("");
   const [busy, setBusy] = useState(false);
   const [maxTokens, setMaxTokens] = useState<number>(() => {
@@ -249,6 +242,7 @@ export function Chat({
     let alive = true;
     dirtyDraftRef.current = false;
     setLoadedId(null);
+    setLive(idleRun);
     loadChat(meta.id).then((c) => {
       if (!alive) return;
       const loadedTurns = c.turns || [];
@@ -815,6 +809,12 @@ export function Chat({
     return undefined;
   })();
 
+  // A background tab still streams. A different chat starts with no previous run.
+  useLayoutEffect(() => {
+    if (loadedId === meta.id) onStats(live, lastMetrics);
+    else onStats(idleRun);
+  }, [live, lastMetrics, loadedId, meta.id, onStats]);
+
   const hasInstructions = !!(globalInstructions.trim() || meta.instructions?.trim());
 
   async function exportChat() {
@@ -939,7 +939,6 @@ export function Chat({
         </div>
       </header>
 
-      {/* Generation stats live in the window's bottom line, in one row. */}
       {modelPicker && (
         <div className="banner row wrap">
           <select aria-label={t("Model")} value={cfg.model || ""} onChange={e => onCfg({ ...cfg, model: e.target.value || null })}>
@@ -1007,18 +1006,6 @@ export function Chat({
         </div>
       )}
       {busy && requestStarted > 0 && options.requestTimeoutS > 0 && <div className="small muted timeout-line">{t("Request timeout")}: {Math.max(0, Math.ceil(options.requestTimeoutS - (Date.now() - requestStarted) / 1000))} s</div>}
-      {statusSlot &&
-        createPortal(
-          <LiveStats
-            run={live}
-            gpu={gpu}
-            engineInfo={engine.info}
-            lastMetrics={lastMetrics}
-            gpuRefresh={gpuRefresh}
-            onCycleGpuRefresh={onCycleGpuRefresh}
-          />,
-          statusSlot,
-        )}
 
       {compacting != null && (
         <div className="banner">

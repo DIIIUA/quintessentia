@@ -5,11 +5,12 @@ import { Json } from "./api";
 import { GPU_REFRESH_CHOICES, loadGpuRefresh, saveGpuRefresh, useGpu } from "./useGpu";
 import { EngineConfig, loadConfig, saveConfig } from "./config";
 import { LangContext, translate } from "./i18n";
-import { IconChat, IconDoctor, IconLock, IconModels, IconMonitor, IconServer, IconSettings, IconSetup, IconWorkbench } from "./icons";
+import { IconChat, IconDoctor, IconModels, IconMonitor, IconServer, IconSettings, IconSetup, IconWorkbench } from "./icons";
 import { ToastHost } from "./toast";
 import { ChatWorkspace } from "./screens/ChatWorkspace";
 import { Models } from "./screens/Models";
 import { Settings } from "./screens/Settings";
+import { StatusBar, createChatStats } from "./screens/StatusBar";
 import { Monitor } from "./screens/Monitor";
 import { Server, StatusPill } from "./screens/Server";
 import { Doctor } from "./screens/Doctor";
@@ -51,7 +52,7 @@ export default function App() {
   });
   const { state, history } = useEngine();
   const [generating, setGenerating] = useState(false);
-  // GPU is read only when someone looks at it: the chat's bottom line or the Monitor tab.
+  const [chatStats] = useState(createChatStats);
   // The engine's own `gpu` (GPU of the machine that generates) wins over the local NVML reading.
   const [gpuRefresh, setGpuRefresh] = useState<number>(loadGpuRefresh);
   // The bottom block is on every tab, so the GPU is always read (2 s when idle, faster while generating).
@@ -118,9 +119,7 @@ export default function App() {
 
   // Interface size, independent of the system scale.
   useEffect(() => {
-    const scale = cfg.ui_scale || 1;
-    document.documentElement.style.setProperty("--ui-scale", String(scale));
-    document.body.style.zoom = String(scale);
+    document.body.style.zoom = String(cfg.ui_scale || 1);
   }, [cfg.ui_scale]);
 
   const updateCfg = (c: EngineConfig) => {
@@ -188,12 +187,10 @@ export default function App() {
               <ChatWorkspace
                 catalogActive={tab === "chat"}
                 engine={state}
-                gpu={gpu}
+                onStats={chatStats.publish}
                 cfg={cfg}
                 onCfg={updateCfg}
                 onBusy={setGenerating}
-                gpuRefresh={gpuRefresh}
-                onCycleGpuRefresh={cycleGpuRefresh}
                 onOpenServer={() => setTab("server")}
               />
             </div>
@@ -205,35 +202,17 @@ export default function App() {
             {tab === "doctor" && <Doctor engine={state} cfg={cfg} />}
             <div className="keep" hidden={tab !== "workbench"}><Workbench cfg={cfg} onCfg={updateCfg} busy={busy} /></div>
           </div>
-          <footer className="statusbar">
-            <span className="sb-model" title={state.info?.model_id || ""}>{state.info?.model_id || t("no model loaded")}</span>
-            {state.status === "online" && state.info?.engine?.execution_device && (
-              <span
-                className={`sb-dev ${String(state.info.engine.execution_device).startsWith("cpu") ? "warn" : ""}`}
-                title={
-                  String(state.info.engine.execution_device).startsWith("cpu")
-                    ? t("Running on CPU")
-                    : `${t("Runs on")}: ${state.info.engine.execution_device}`
-                }
-              >
-                {String(state.info.engine.execution_device).startsWith("cpu") ? "CPU" : "CUDA"}
-              </span>
-            )}
-            {/* The chat (always mounted) puts its generation + GPU stats here; shown on every tab. */}
-            <span id="statusbar-live" className="sb-live" hidden={tab === "setup" && state.status !== "online"} />
-            {cfg.require_auth && <span className="row" title={t("Key protection")} aria-label={t("Key protection")}><IconLock small /></span>}
-            <span className="grow" />
-            <span>
-              {state.status === "online"
-                ? t("connected")
-                : state.status === "connecting"
-                  ? t("connecting…")
-                  : t("no connection: {e}", { e: t(state.error) })}
-            </span>
-          </footer>
+          <ToastHost />
         </main>
+        <StatusBar
+          engine={state}
+          chatStats={chatStats}
+          gpu={gpu}
+          gpuRefresh={gpuRefresh}
+          onCycleGpuRefresh={cycleGpuRefresh}
+          requireAuth={cfg.require_auth}
+        />
       </div>
-      <ToastHost />
     </TelemetryCtx.Provider>
     </LangContext.Provider>
   );

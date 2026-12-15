@@ -50,12 +50,12 @@ The native desktop includes scoped tool approvals and a request journal. Externa
 
 ## Download Desktop
 
-| Platform | Installers for v2.6.0 |
+| Platform | Installers for v2.6.1 |
 |:--|:--|
-| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia_2.6.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.0/Quintessentia-2.6.0-1.x86_64.rpm) |
+| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia-2.6.1-1.x86_64.rpm) |
 
-**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.6.0)
+**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.6.1)
 
 **Python API** · [Verified single-value inference](guides/VERIFIED_OUTCOME.md) lets a local application check a proposed value before further decoding. Chat defaults are unchanged.
 

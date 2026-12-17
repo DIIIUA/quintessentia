@@ -14,6 +14,9 @@ OPTIONS = dict(use_session_cache=True, enable_thinking=False, max_new_tokens=6, 
 @pytest.fixture(params=["off","lookup"])
 def engine(request, tmp_path, monkeypatch):
     from test_cpu_independence import tiny_checkpoint
+    # Shared fixture for the historical v5-v32 controller and its cache
+    # contracts. Default/selective requests use a separate fixture.
+    monkeypatch.setenv("QUINTESSENTIA_DEVELOP_TRANSFER", "rooted")
     monkeypatch.setenv("QUINTESSENTIA_HUD_TELEMETRY", str(tmp_path / "hud.json"))
     monkeypatch.setenv("QUINTESSENTIA_KV_DISK_DIR", str(tmp_path / "kv"))
     monkeypatch.setenv("QUINTESSENTIA_TOKEN_LEDGER_DIR", str(tmp_path / "sessions"))

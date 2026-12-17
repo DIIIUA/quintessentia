@@ -1327,7 +1327,9 @@ class QuintessentiaModel:
             emb_norm = getattr(emb_mod, "embed_norm", None) or getattr(emb_mod, "norm", None)
             if callable(emb_norm):
                 embeds = emb_norm(embeds)
-        return embeds
+        source = getattr(self, "_develop_source_history", None)
+        project = getattr(source, "project_read", None)
+        return embeds if project is None else project(source.cursor, embeds)
 
     def _compute_per_layer_inputs(self, step_tokens: torch.Tensor) -> Optional[torch.Tensor]:
         """Computes Gemma-4 Per-Layer Embeddings via lazy row lookup without keeping PLE tables in VRAM."""
@@ -1364,6 +1366,9 @@ class QuintessentiaModel:
                       return_all_logits: bool = False) -> Tuple[torch.Tensor, Any]:
         if self._failed or self.model is None:
             raise RuntimeError("Model is closed or failed; create a new runtime")
+        source = getattr(self, "_develop_source_history", None)
+        if source is not None and source.scope is not None:
+            source.scope.stage(source.cursor, step_tokens)
         if (past_key_values is None and self.device.type == 'cpu'
                 and getattr(self, '_cache_kwarg', 'past_key_values') in ('past_key_values', 'cache')
                 and getattr(self, '_supports_use_cache', True)):

@@ -900,19 +900,33 @@ __device__ __forceinline__ double develop_read(double sum, double moment, double
     return sum ? sum : (moment ? moment : last);
 }
 
+// Same deciding statistic and denominator as OrderedVotes.authority().
+__device__ __forceinline__ double develop_fraction(double reading, double sum, double moment,
+                                                    double mass, double mass_moment) {
+    double scale=(!sum && moment) ? mass_moment : mass;
+    double value=fabs(reading);
+    return value>0. && isfinite(value) && isfinite(scale) ? value/fmax(value,scale) : 0.;
+}
+
 extern "C" __global__ void develop_contact_bf16(
     const float* a, const float* b, const unsigned short* x, const unsigned short* y,
     const double* scores, const int* support, const double* moments, const double* latest,
+    const double* masses, const double* mass_moments,
     double* lower, int* lower_n, double* lower_m, double* lower_last,
-    signed char* stage, double* strength, float* d, unsigned short* out,
-    int rows, int width, int levels, int depth) {
+    double* lower_mass, double* lower_mass_m,
+    signed char* stage, double* strength, double* transfer, float* d, unsigned short* out,
+    const double* root, signed char* trace,
+    int rows, int width, int levels, int depth, int bounded) {
     __shared__ double sums[8];
     extern __shared__ double sequence[];
     double *state=sequence, *n=state+depth, *m=n+depth, *last=m+depth;
+    double *mass=last+depth, *mass_m=mass+depth;
+    __shared__ double applied;
     __shared__ int chosen, informed;
     const int t = threadIdx.x;
     for(int k=t;k<depth;k+=256) {
         state[k]=scores[k]; n[k]=support[k]; m[k]=moments[k]; last[k]=latest[k];
+        mass[k]=masses[k]; mass_m[k]=mass_moments[k];
     }
     __syncthreads();
     for (int row=0; row<rows; ++row) {
@@ -951,6 +965,8 @@ extern "C" __global__ void develop_contact_bf16(
             strength[row]=fabs(vote);
             bool left=false, right=true, decision=false;
             bool local=false, first_review=false;
+            double fl=1., fr=1., force=1.;
+            signed char* path = root ? trace+row*levels : nullptr;
             for(int k=0;k<depth;++k) {
                 int j=row*levels+k;
                 double count=develop_read(state[k],m[k],last[k]);
@@ -958,9 +974,22 @@ extern "C" __global__ void develop_contact_bf16(
                 if(!k) informed=count || peer_count;
                 bool own=count ? count>0 : peer_count>0;
                 bool other=peer_count ? peer_count>0 : own;
+                // Save the local orientation while these two paths differ.
+                // The final winner can only be read after the outer review.
+                if(path) path[k]=(left!=right && (count || peer_count)) ? (other ? 1 : -1) : 0;
                 bool prev=decision;
                 bool a=own ? right : left;
                 bool b=other ? right : left;
+                // Carry force across adjacent reviews only while the two
+                // choices still differ. No repeated votes for one witness.
+                if(left!=right && (!k || count || peer_count)) {
+                    double here=develop_fraction(count,state[k],m[k],mass[k],mass_m[k]);
+                    double peer=develop_fraction(peer_count,exterior[k],lower_m[j],lower_mass[j],lower_mass_m[j]);
+                    double fa=fmin(count ? here : peer, own ? fr : fl);
+                    double fb=fmin(peer_count ? peer : here, other ? fr : fl);
+                    fl=fa; fr=fb;
+                    force=count ? fl : fr;
+                }
                 if(k && !count && !peer_count) a=b=decision;
                 left=a; right=b;
                 decision=count ? left : right;
@@ -971,25 +1000,47 @@ extern "C" __global__ void develop_contact_bf16(
                 if(vote) {
                     state[k]+=vote;
                     m[k]+=__dmul_rn(++n[k],vote);
+                    mass[k]+=fabs(vote);
+                    mass_m[k]+=__dmul_rn(n[k],fabs(vote));
                     last[k]=vote;
                 }
                 // Append this block's inclusive prefix after earlier blocks.
                 lower_m[j]+=m[k]+__dmul_rn(double(lower_n[j]),state[k]);
+                lower_mass_m[j]+=mass_m[k]+__dmul_rn(double(lower_n[j]),mass[k]);
+                lower_mass[j]+=mass[k];
                 if(n[k]) lower_last[j]=last[k];
                 lower_n[j]+=int(n[k]);
                 exterior[k]+=state[k];
                 vote*=int(other)-int(own);
             }
+            if(path) {
+                bool orientation=decision;
+                force=1.;
+                for(int k=0;k<depth && path[k];++k) {
+                    bool other=path[k]>0;
+                    double ref=root[k];
+                    bool agree=(ref>0.)==orientation;
+                    double cap=ref==0. ? double(k>0) : (agree ? fabs(ref) : 0.);
+                    force=fmin(force,cap);
+                    path[k]=ref==0. ? 2 : (agree ? 1 : -1);
+                    orientation=orientation==other;
+                }
+            }
+            transfer[row]=force;
+            applied=(bounded || root) ? force : 1.;
             chosen=decision;
             dst[levels]=decision;
             dst[levels+1]=decision!=local;
             dst[levels+2]=decision!=first_review;
         }
         __syncthreads();
+        // Read-only analysis requests no corrected hidden state. All lanes
+        // take this branch together after publishing the observation.
+        if (out == nullptr) continue;
         bool reverse=chosen;
         double improvement=reverse ? iq : ip;
         float gain=informed && valid && improvement>0. && 2.*dd>improvement ?
-                   float(improvement/(2.*dd-improvement)) : 0.f;
+                   float(applied*(improvement/(2.*dd-improvement))) : 0.f;
         float scale=dd>0. ? float((reverse ? beta*da : alpha*db)/dd) : 0.f;
         int invalid=0;
         for (int j=t; j<width; j+=256) {
@@ -1020,8 +1071,8 @@ _LOCK = threading.Lock()
 _DEVICE_MODULES: Dict[int, Dict[bytes, ctypes.c_void_p]] = {}
 
 
-def _compile_or_load_mirror_ptx(major: int, minor: int, nvrtc) -> bytes:
-    src_bytes = _MIRROR_CUDA_SOURCE.encode("utf-8")
+def _compile_or_load_mirror_ptx(major: int, minor: int, nvrtc, source=None) -> bytes:
+    src_bytes = (_MIRROR_CUDA_SOURCE if source is None else source).encode("utf-8")
     digest = hashlib.sha256(src_bytes).hexdigest()[:16]
     PTX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = PTX_CACHE_DIR / f"mirror_equality_sm{major}{minor}_{digest}.ptx"
@@ -1035,7 +1086,8 @@ def _compile_or_load_mirror_ptx(major: int, minor: int, nvrtc) -> bytes:
         raise RuntimeError(f"nvrtcCreateProgram(mirror_equality) failed with error {rc}")
     try:
         arch_flag = f"--gpu-architecture=compute_{major}{minor}".encode("utf-8")
-        opts = (ctypes.c_char_p * 2)(arch_flag, b"--use_fast_math")
+        # Separate modules for operations which must retain PyTorch rounding.
+        opts = (ctypes.c_char_p * 2)(arch_flag, b"--use_fast_math" if source is None else b"--fmad=false")
         rc = nvrtc.nvrtcCompileProgram(prog, 2, opts)
         if rc != 0:
             log_sz = ctypes.c_size_t()
@@ -1062,33 +1114,37 @@ def _compile_or_load_mirror_ptx(major: int, minor: int, nvrtc) -> bytes:
 
 
 def get_mirror_kernels(device: torch.device):
+    return _load_module(device, _DEVICE_MODULES, _MIRROR_KERNEL_NAMES, None)
+
+
+def _load_module(device, modules, names, source):
     dev_idx = 0 if device.index is None else int(device.index)
     nvcuda, nvrtc = _load_driver_and_nvrtc()
-    cached = _DEVICE_MODULES.get(dev_idx)
+    cached = modules.get(dev_idx)
     if cached is not None:
         return nvcuda, cached
 
     with _LOCK:
-        cached = _DEVICE_MODULES.get(dev_idx)
+        cached = modules.get(dev_idx)
         if cached is not None:
             return nvcuda, cached
         with torch.cuda.device(dev_idx):
             _ = torch.empty(1, device=f"cuda:{dev_idx}")
             major, minor = torch.cuda.get_device_capability(dev_idx)
-            ptx = _compile_or_load_mirror_ptx(major, minor, nvrtc)
+            ptx = _compile_or_load_mirror_ptx(major, minor, nvrtc, source)
             ptx_buf = ctypes.create_string_buffer(ptx)
             mod = ctypes.c_void_p()
             rc = nvcuda.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(ptx_buf, ctypes.c_void_p))
             if rc != 0:
                 raise RuntimeError(f"cuModuleLoadData(mirror_equality) failed with CUresult={rc}")
             funcs: Dict[bytes, ctypes.c_void_p] = {"_module": mod}
-            for name in _MIRROR_KERNEL_NAMES:
+            for name in names:
                 fn = ctypes.c_void_p()
                 rc = nvcuda.cuModuleGetFunction(ctypes.byref(fn), mod, name)
                 if rc != 0:
                     raise RuntimeError(f"cuModuleGetFunction({name!r}) failed with CUresult={rc}")
                 funcs[name] = fn
-            _DEVICE_MODULES[dev_idx] = funcs
+            modules[dev_idx] = funcs
             return nvcuda, funcs
 
 

@@ -182,6 +182,25 @@ def plan_kv_cache(
         if hasattr(wrapper, "_kv_chunk_cap"):
             wrapper._kv_chunk_cap = cap
     safe_kv_vram = max(0, headroom - prefill_ws)
+    review = getattr(wrapper, "_open_review", None)
+    if review is not None:
+        review.budget(safe_kv_vram-total_prealloc_need, kv_per_tok, rec_bytes, os_guard)
+    # Optional independent reading must fit *in addition* to the ordinary
+    # request, never displacing KV, staging buffers or the driver reserve.
+    view = getattr(getattr(wrapper, "_develop_history", None), "conditional", None)
+    contact = getattr(wrapper, "_selective_contact", None)
+    if contact is not None and contact.reason == "armed":
+        # Main answer plus one immutable boundary and a disposable branch.
+        # The boundary shares its initial append-only keys with the prompt.
+        room = safe_kv_vram - total_prealloc_need
+        contact.room = room
+        contact.budget(toks, per_layer_kv, n_full, rec_bytes, kv_layer_sizes)
+    if view is not None:
+        view.room = safe_kv_vram - total_prealloc_need
+        view.extra = total_prealloc_need + rec_bytes
+        if getattr(view, "extra_tokens", 0):
+            longer, _ = kv_layer_sizes(toks + view.extra_tokens, per_layer_kv)
+            view.extra = max(per_layer_need, longer) * n_full + rec_bytes
 
     # Case 1: All full-attention layers fit directly in GDDR6 with PreallocatedGPUDynamicLayer!
     from src.rssf_dynamic_operators import is_rssf_balance_enabled, observe_kv_placement_balance
@@ -401,6 +420,52 @@ def _same_device(a: torch.device | None, b: torch.device | None) -> bool:
     return ia == ib
 
 
+class DecodeKVReads:
+    """Prefix loads submitted by the offloaded layers in one decode loop.
+
+    Count the source payload once per K/V pair, excluding newly appended rows,
+    promotion, D2H, and GPU-to-GPU staging copies. No CUDA synchronization.
+    """
+
+    def __init__(self, cache):
+        self.layers = [layer for layer in getattr(cache, "layers", ()) or ()
+                       if hasattr(layer, "_decode_kv_reads")]
+        self.slots = getattr(getattr(cache, "_staging_pool", None), "num_slots", 0)
+        self.loads = {}
+        self.reused = 0
+        for layer in self.layers:
+            layer._decode_kv_reads = self
+
+    def record(self, layer, n, path, pinned=False):
+        disk = layer._disk_layer
+        if disk is not None:
+            source = "disk_int8" if disk.quant_int8 else "disk"
+            stride = disk.bytes_per_token
+        else:
+            source = "pinned" if pinned else "pageable"
+            k, v = layer._cpu_k, layer._cpu_v
+            stride = k.shape[0] * k.shape[2] * (
+                k.shape[3] * k.element_size() + v.shape[3] * v.element_size())
+        key = (source, path)
+        calls, payload = self.loads.get(key, (0, 0))
+        self.loads[key] = calls + 1, payload + int(n * stride)
+
+    def finish(self):
+        for layer in self.layers:
+            layer._decode_kv_reads = None
+        result = {
+            "offloaded_layers": len(self.layers),
+            "staging_slots": self.slots if self.layers else 0,
+            "prefix_loads": sum(c for c, _ in self.loads.values()),
+            "source_bytes": sum(b for _, b in self.loads.values()),
+            "prefetched_updates": self.reused,
+            "loads": [{"source": source, "path": path, "count": count, "bytes": size}
+                      for (source, path), (count, size) in sorted(self.loads.items())],
+        }
+        self.layers.clear()
+        return result
+
+
 def _build_kv_classes():
     from transformers.cache_utils import DynamicCache, DynamicLayer
     _shared_same_device = _same_device
@@ -599,6 +664,7 @@ def _build_kv_classes():
             self._disk_l3_store = disk_l3_store
             self._disk_host_staging = disk_host_staging
             self._start_on_disk = bool(start_on_disk)
+            self._decode_kv_reads = None
             self._disk_layer: DiskKVLayerFile | None = None
             self.device = target_device
             self._cpu_k: torch.Tensor | None = None
@@ -1005,6 +1071,8 @@ def _build_kv_classes():
                         torch.cuda.empty_cache()
                     return
                 lf.read_into_gpu_slices(n, gk, gv, host_staging=self._disk_host_staging)
+                if self._decode_kv_reads is not None:
+                    self._decode_kv_reads.record(self, n, "prefetch")
                 self._gpu_k_buf = gk
                 self._gpu_v_buf = gv
                 self._prefetched_len = n
@@ -1023,6 +1091,8 @@ def _build_kv_classes():
             nb = self._cpu_k.is_pinned()
             gk[:, :n, :, :].copy_(self._cpu_k[:, :n, :, :], non_blocking=nb)
             gv[:, :n, :, :].copy_(self._cpu_v[:, :n, :, :], non_blocking=nb)
+            if self._decode_kv_reads is not None:
+                self._decode_kv_reads.record(self, n, "prefetch", nb)
             self._gpu_k_buf = gk
             self._gpu_v_buf = gv
             self._prefetched_len = n
@@ -1044,6 +1114,9 @@ def _build_kv_classes():
             k_new_bshd = key_states.transpose(1, 2).contiguous()
             v_new_bshd = value_states.transpose(1, 2).contiguous()
 
+            if (self._decode_kv_reads is not None and old_len and self._gpu_k_buf is not None
+                    and self._prefetched_len == old_len and self._same_device(self._gpu_k_buf.device, dev)):
+                self._decode_kv_reads.reused += 1
             if self._disk_layer is not None:
                 self._disk_layer.write_tokens(old_len, k_new_bshd, v_new_bshd)
                 if old_len == 0:
@@ -1066,6 +1139,8 @@ def _build_kv_classes():
                         gv[:, :old_len, :, :].copy_(self._gpu_v_buf[:, :old_len, :, :])
                     else:
                         self._disk_layer.read_into_gpu_slices(old_len, gk, gv, host_staging=self._disk_host_staging)
+                        if self._decode_kv_reads is not None:
+                            self._decode_kv_reads.record(self, old_len, "demand")
                     gk[:, old_len:new_len, :, :].copy_(k_new_bshd)
                     gv[:, old_len:new_len, :, :].copy_(v_new_bshd)
                     out_k = gk[:, :new_len, :, :].transpose(1, 2)
@@ -1102,6 +1177,8 @@ def _build_kv_classes():
                     nb_h2d = self._cpu_k.is_pinned() and dev.type == "cuda"
                     gk[:, :old_len, :, :].copy_(self._cpu_k[:, :old_len, :, :], non_blocking=nb_h2d)
                     gv[:, :old_len, :, :].copy_(self._cpu_v[:, :old_len, :, :], non_blocking=nb_h2d)
+                    if self._decode_kv_reads is not None:
+                        self._decode_kv_reads.record(self, old_len, "demand", nb_h2d)
                 gk[:, old_len:new_len, :, :].copy_(k_new_bshd)
                 gv[:, old_len:new_len, :, :].copy_(v_new_bshd)
                 out_k = gk[:, :new_len, :, :].transpose(1, 2)

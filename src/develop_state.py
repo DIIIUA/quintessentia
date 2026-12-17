@@ -89,23 +89,37 @@ class DevelopState:
         if len(self.layers)<3 or len(set(map(id,self.layers))) != len(self.layers):
             raise ValueError("Develop requires three or more distinct residual blocks. Use original for this model.")
         self.handles=[]
+        self.scope_engine = None
         self.readings=[]
         self.seen=False
         self.history = None
         self._clear()
 
     def enable_history(self, capacity, device, *, prefix=None, park=False,
-                       strategy_start=0, replay_from=None):
+                       strategy_start=0, replay_from=None, bounded_transfer=False,
+                       rooted=False, user_span=None, shared=False, coupled=False, linked=False, scoped=False):
         from .develop_history import DevelopHistory
         self.history = DevelopHistory(len(self.layers)-2, capacity, device, prefix=prefix, park=park,
-                                      strategy_start=strategy_start, replay_from=replay_from)
+                                      strategy_start=strategy_start, replay_from=replay_from,
+                                      bounded_transfer=bounded_transfer, rooted=rooted,
+                                      user_span=user_span, shared=shared, coupled=coupled, linked=linked,
+                                      scoped=scoped)
 
     def _clear(self):
         self.old = self.last = None
         self.next = 0
 
+    def bind_scope(self, engine, scope):
+        if scope is not None:
+            self.history.scope = scope
+            self.scope_engine = engine
+            engine._develop_source_history = self.history
+
     def install(self):
         try:
+            if self.history is not None and self.history.linked:
+                from .source_attention import attach
+                attach(self.layers, self.history, self.handles, self.scope_engine)
             for index,layer in enumerate(self.layers):
                 self.handles.append(layer.register_forward_hook(self._hook(index),with_kwargs=True))
         except BaseException:
@@ -124,18 +138,19 @@ class DevelopState:
                     or x.ndim < 2 or x.shape != y.shape or x.device != y.device):
                 raise ValueError("Develop requires matching hidden state coordinates")
             result = y
-            if index == 0 and self.history is not None:
-                self.history.begin(y)
+            history = getattr(self.history, "reading", None) or self.history
+            if index == 0 and history is not None:
+                history.begin(y)
             if index < 2:
                 delta = y.float() - x.float()
             else:
                 if any(t.device != y.device or t.shape != y.shape for t in (self.old,self.last)):
                     raise ValueError("Develop cannot transport across a change of residual space")
-                if self.history is None:
+                if history is None:
                     delta, result = forward_step(self.old, self.last, x, y)
                 else:
-                    delta, result = self.history.step(index-2, self.old, self.last, x, y)
-                if not self.seen and not (y.is_cuda and torch.cuda.is_current_stream_capturing()):
+                    delta, result = history.step(index-2, self.old, self.last, x, y)
+                if result is not y and not self.seen and not (y.is_cuda and torch.cuda.is_current_stream_capturing()):
                     # First eager forward only. Scalar counters never feed back into inference.
                     count = (result != y).any(-1).sum()
                     self.readings.append((index,count.detach(),y.numel()//y.shape[-1]))
@@ -158,6 +173,13 @@ class DevelopState:
                     sampler_override=False)
 
     def close(self):
+        view = getattr(self.history, "conditional", None)
+        if view is not None:
+            view.release("disposed")
+        if self.scope_engine is not None:
+            if getattr(self.scope_engine, "_develop_source_history", None) is self.history:
+                self.scope_engine._develop_source_history = None
+            self.scope_engine = None
         for handle in self.handles:
             handle.remove()
         self.handles.clear()

@@ -1070,6 +1070,14 @@ class RollingDenseGraphs:
             diagnostics['cudagraph_fallback_reason'] = str(exc)[:240]
 
     def ensure(self,past,cursor,token,remaining,native_ready):
+        history = getattr(self.unified, "_develop_history", None)
+        scope = getattr(history, "scope", None)
+        view = getattr(history, "conditional", None)
+        if ((scope is not None and scope.status == "open") or
+                (view is not None and view.phase == "active")):
+            # A per-row condition is still allowed to change within this
+            # verification. A captured static mask cannot represent that.
+            return None, None
         active = self.mtp if self.mtp is not None else self.plain
         required = 1
         if self.mtp is not None:

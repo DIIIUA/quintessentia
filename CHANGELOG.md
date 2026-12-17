@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.7.0 — 2026-12-17
+
+- **Selective Develop.** Original remains the default. Develop uses the native prefill path and can ask the same model to reconsider a conflicting prediction for supported constraints. Set `QUINTESSENTIA_DEVELOP_TRANSFER=weighted` for the previous Develop behavior.
+- **Optional review.** Added experimental short-answer checks and incremental review, both off by default. They can add latency and introduce errors. See [scope and controls](guides/ENGINE_REFERENCE.md#original-and-develop).
+- **Context diagnostics.** Decode metrics report how much offloaded KV data the engine requests again. These counters describe logical copies and do not measure physical PCIe bandwidth.
+
 ## 2.6.1 — 2026-12-15
 
 - **Desktop monitor.** The live panel now has a dedicated row across the bottom of all eight screens, including offline setup. It stays in the window at every interface scale (90%, 100%, 110% and 125%). The navigation and page scroll above the panel. Changing tabs keeps the live counters visible.

@@ -738,8 +738,11 @@ def install_quintessentia_multirow_unifications(
                 def make_sa_fwd(orig_sf):
                     def _safwd(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, **kwargs):
                         B, S, _ = hidden_states.shape
+                        # A linked prefill mask must reach the normal attention
+                        # implementation even for a 2-4 position final chunk.
                         if (
-                            B == 1
+                            not kwargs.pop("_linked_mask", False)
+                            and B == 1
                             and 2 <= S <= 4
                             and past_key_values is not None
                             and past_key_values.get_seq_length() > 0
@@ -1468,6 +1471,7 @@ class QuintessentiaKVPrefixSession:
     def __init__(self, *, disk_l3_store: Any = None):
         self.relation_mode = "original"
         self.develop_prefix = None
+        self.develop_user_span = None
         self.develop_start = 0
         self.develop_replay_from = 0
         self.fed: list[int] = []
@@ -1497,6 +1501,7 @@ class QuintessentiaKVPrefixSession:
     def reset(self) -> None:
         self._close_parked_disk_files()
         self.develop_prefix = None
+        self.develop_user_span = None
         self.develop_start = 0
         self.develop_replay_from = 0
         self.fed = []
@@ -3154,6 +3159,61 @@ class QuintessentiaUnifiedEngine:
         self.graph_attention = graph_attention
         from src.relational_state import check_mode
         self.relation_mode = check_mode(relation_mode)
+        # Bind the operator for this engine's lifetime. A hot environment
+        # change must never reinterpret a paused prefix or captured graph.
+        transfer = os.environ.get("QUINTESSENTIA_DEVELOP_TRANSFER", "selective")
+        self._selective_transfer = transfer == "selective"
+        self._selective_contact = None
+        self._open_review = None
+        self.open_review_policy = os.environ.get("QUINTESSENTIA_OPEN_REVIEW", "off")
+        if self.open_review_policy not in ("selective", "always", "off", "incremental"):
+            raise ValueError("QUINTESSENTIA_OPEN_REVIEW must be selective, always, incremental or off")
+        self.open_review_tokens = int(os.environ.get("QUINTESSENTIA_OPEN_REVIEW_TOKENS", "256"))
+        if self.open_review_tokens < 1:
+            raise ValueError("QUINTESSENTIA_OPEN_REVIEW_TOKENS must be positive")
+        self._endpoint_develop_transfer = transfer == "endpoint"
+        self._meeting_develop_transfer = transfer == "meeting"
+        self._probe_develop_transfer = self._meeting_develop_transfer or transfer == "probe"
+        self._prefix_develop_transfer = self._probe_develop_transfer or transfer == "prefix"
+        self._revisit_develop_transfer = self._prefix_develop_transfer or transfer == "revisit"
+        self._evidence_develop_transfer = self._revisit_develop_transfer or transfer == "evidence"
+        self._reciprocal_develop_transfer = self._evidence_develop_transfer or transfer == "reciprocal"
+        self._roles_develop_transfer = self._reciprocal_develop_transfer or transfer == "roles"
+        self._grounded_develop_transfer = self._roles_develop_transfer or transfer == "grounded"
+        self._develop_prefill = (os.environ.get("QUINTESSENTIA_DEVELOP_PREFILL", "natural")
+                                 if self._grounded_develop_transfer else "natural")
+        if self._develop_prefill not in ("natural", "boundary", "matrix"):
+            raise ValueError("QUINTESSENTIA_DEVELOP_PREFILL must be natural, boundary or matrix")
+        self._directed_develop_transfer = self._grounded_develop_transfer or transfer == "directed"
+        self._common_develop_transfer = self._directed_develop_transfer or transfer == "common"
+        self._contact_develop_transfer = self._common_develop_transfer or transfer == "contact"
+        self._adjacent_develop_transfer = self._contact_develop_transfer or transfer == "adjacent"
+        self._precise_develop_transfer = self._adjacent_develop_transfer or transfer in ("retained_fp32", "endpoint")
+        self._retain_develop_transfer = self._precise_develop_transfer or transfer == "retained"
+        self._witness_develop_transfer = self._retain_develop_transfer or transfer == "witness"
+        if self._witness_develop_transfer:
+            transfer = "paths"
+        self._path_develop_transfer = transfer == "paths"
+        if self._path_develop_transfer:
+            transfer = "successors"
+        self._successor_develop_transfer = transfer == "successors"
+        self._transition_develop_transfer = transfer in ("transitions", "successors")
+        if self._transition_develop_transfer:
+            transfer = "event"
+        self._event_develop_transfer = transfer == "event"
+        self._review_develop_transfer = transfer in ("review", "event")
+        self._conditional_develop_transfer = transfer in ("conditional", "review", "event")
+        if self._conditional_develop_transfer:
+            transfer = "scoped"
+        if transfer not in ("selective", "weighted", "bounded", "rooted", "shared", "coupled", "linked", "scoped"):
+            raise ValueError("QUINTESSENTIA_DEVELOP_TRANSFER must be selective, weighted, bounded, rooted, shared, coupled, linked, scoped, conditional, review, event, transitions, successors, paths, witness, retained, retained_fp32, endpoint, adjacent, contact, common, directed, grounded, roles, reciprocal, evidence, revisit, prefix, probe or meeting")
+        self._bounded_develop_transfer = transfer == "bounded"
+        self._rooted_develop_transfer = transfer in ("rooted", "shared", "coupled", "linked", "scoped")
+        self._shared_develop_transfer = transfer in ("shared", "coupled", "linked", "scoped")
+        self._coupled_develop_transfer = transfer in ("coupled", "linked", "scoped")
+        self._linked_develop_transfer = transfer in ("linked", "scoped")
+        self._scoped_develop_transfer = transfer == "scoped"
+        self._develop_dialogue = os.environ.get("QUINTESSENTIA_DEVELOP_DIALOGUE", "on") != "off"
         self._turn_relations = None
         from src.execution_feedback import MODES
         if execution_feedback not in MODES:
@@ -4155,8 +4215,8 @@ class QuintessentiaUnifiedEngine:
         """Adapts the prefill chunk size via calibrated workspace need + RSSF EC/FDS/8-force balance."""
         base = max(1, min(int(self.prefill_chunk_tokens), getattr(self, "_kv_chunk_cap", self.prefill_chunk_tokens)))
         history = getattr(self, "_develop_history", None)
-        if history is not None and history.cursor < history.strategy_start:
-            base = min(base, history.strategy_start - history.cursor)
+        if history is not None:
+            base = history.limit_prefill(base)
         prior = getattr(self, "_turn_feedback", None)
         keep_observing = prior is not None and prior.mode != "off" and prior.prefill.previous is not None
         if (remaining_tokens <= 128 and not keep_observing) or self.engine is None or getattr(self.engine, "device", None) is None:
@@ -5478,6 +5538,23 @@ class QuintessentiaUnifiedEngine:
                     offload_layer_count=n_offload,
                     disk_l3_store=disk_l3_store if disk_l3_store is not None else self._get_kv_disk_l3_store(),
                 )
+        forward = self.engine._forward_step
+        contact = getattr(self, "_selective_contact", None)
+        if contact is not None:
+            contact.prepare(self, past, start)
+            if contact.observer is not None:
+                forward = contact.reflect(self, forward, start)
+        history = getattr(self, "_develop_history", None)
+        view = getattr(history, "conditional", None)
+        if view is not None:
+            view.prepare(self, past is not None)
+            if view.phase == "active":
+                from functools import partial
+                forward = partial(view.forward, self)
+        if (getattr(self, "_precise_develop_transfer", False)
+                and getattr(getattr(history, "shared", None), "retain", False)):
+            from src.binary_halving_q1 import precise_head_forward
+            forward = precise_head_forward(forward, getattr(self.engine.model, "lm_head", None), history)
         picked = -1
         phase_ref = ["prefill"]
         self._wavefront_windows = []
@@ -5528,7 +5605,7 @@ class QuintessentiaUnifiedEngine:
                         capture = (outcome.capture(self.engine.model) if outcome is not None and b == n
                                    else contextlib.nullcontext())
                         with capture:
-                            logits, past = self.engine._forward_step(
+                            logits, past = forward(
                                 step,
                                 past_key_values=past,
                                 prefetch_next=(b < n or max_new_tokens > 1),
@@ -5541,6 +5618,11 @@ class QuintessentiaUnifiedEngine:
                         if t_anchor is not None:
                             logits = t_anchor.on_prefill_end(self, past, logits)
                         picked = self._sample_next_token(logits[0], gen_history)
+                        if contact is not None and contact.reason == "armed":
+                            picked = contact.begin(self, past, picked)
+                        review = getattr(self, "_open_review", None)
+                        if review is not None:
+                            review.capture(past)
                         if outcome is not None:
                             check("prefill")
                             token = outcome.propose(self.engine.model, self.tokenizer, logits[0], eos_ids, picked)
@@ -5569,7 +5651,7 @@ class QuintessentiaUnifiedEngine:
                            "backbone_passes": 0,
                            "kv_offloaded": bool(getattr(past, "is_quintessentia_offloaded", False)),
                            "kv_gpu_layers": int(getattr(past, "gpu_kv_layer_count", 0)),
-                           "kv_offloaded_layers": int(getattr(past, "offloaded_layer_count", 0))}
+                           "kv_offloaded_layers": int(getattr(past, "offloaded_kv_layer_count", 0))}
                     return
                 if pause is not None:
                     check("decode")
@@ -5578,7 +5660,7 @@ class QuintessentiaUnifiedEngine:
                 passes = 0
                 cursor = n
                 phase_ref[0] = "decode"
-                from .kv_offload import transition_kv_cache_to_decode
+                from .kv_offload import DecodeKVReads, transition_kv_cache_to_decode
                 transition_kv_cache_to_decode(
                     past,
                     self,
@@ -5650,6 +5732,7 @@ class QuintessentiaUnifiedEngine:
                 self._sync_compute()
                 t_dec0 = time.perf_counter()
                 moe_split_thr = float(os.environ.get("QUINTESSENTIA_MOE_SPLIT_MASS", str(self.moe_split_mass_threshold)))
+                kv_reads = DecodeKVReads(past)
                 try:
                     while generated < max_new_tokens:
                         if stop_on_eos and picked in eos_ids:
@@ -5672,7 +5755,7 @@ class QuintessentiaUnifiedEngine:
                             if moe_graph_runner is not None:
                                 moe_graph_runner.close(sync_back=True)
                                 moe_graph_runner = None
-                            logits, past = self.engine._forward_step(
+                            logits, past = forward(
                                 torch.tensor([[picked]], dtype=torch.long),
                                 past_key_values=past,
                                 prefetch_next=(generated + 1 < max_new_tokens),
@@ -5686,7 +5769,10 @@ class QuintessentiaUnifiedEngine:
                             logits = t_anchor.transform_logits(logits, past, generated)
                             t_anchor.on_step_committed(past, 1)
                         fds_prep = fds_mon.prepare_logits(logits[0]) if fds_mon is not None else None
+                        previous_id = picked
                         picked = self._sample_next_token(logits[0], gen_history)
+                        if contact is not None and contact.frozen is not None:
+                            picked = contact.step(self, previous_id, picked)
                         if fds_mon is not None and fds_prep is not None:
                             fds_mon.commit_token(fds_prep, picked)
                         if graph_runner is None and moe_graph_runner is None:
@@ -5699,6 +5785,7 @@ class QuintessentiaUnifiedEngine:
                             pause.commit(past, cursor)
                         yield {"kind": "tokens", "new_ids": [picked]}
                 finally:
+                    decode_kv_reads = kv_reads.finish()
                     graph_session.close()
                     self._diagnostics['cudagraph_windows'] = {
                         'events':list(graph_session.events),'counters':dict(graph_counts)}
@@ -5727,6 +5814,7 @@ class QuintessentiaUnifiedEngine:
             "decode_s": dec_s,
             "decode_tokens": max(0, generated - 1),
             "backbone_passes": passes,
+            "decode_kv_reads": decode_kv_reads,
             "spec_gate": {"overall_accept_rate_pct": 0.0, "mtp_accept_rate_pct": 0.0,
                           **({"cudagraph_windows": list(graph_session.events)}
                              if getattr(self, "graph_attention", "sdpa") == "tiled" else {})},
@@ -6034,6 +6122,9 @@ class QuintessentiaUnifiedEngine:
         pause_owner: str = "",
         relation_mode: str | None = None,
         outcome: VerifiedOutcome | None = None,
+        analysis_window: int = 0,
+        analysis_level: int = 1,
+        review_sections: tuple[str, str, str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Streams UTF-8-safe `thinking` and `answer` deltas, followed by a `done` telemetry packet.
 
@@ -6045,13 +6136,28 @@ class QuintessentiaUnifiedEngine:
 
         For a stateless, greedy, single-value task, a local VerifiedOutcome
         can confirm one prefill proposal. Other requests decode normally.
+        In direct reciprocal, evidence, revisit, prefix, probe or meeting Develop, review_sections declares three
+        line prefixes for a provisional claim, a check, and a conclusion.
+        Evidence additionally requires an admissible refutation in the
+        declared strict-order problem before switching the output reading.
+        It neither edits the prompt nor requires a particular output token.
         """
         proposal = PrefillOutcome(outcome) if outcome is not None else None
+        observer = None
+        if analysis_window:
+            from src.strategy_observer import StrategyObserver
+            observer = StrategyObserver(analysis_window, analysis_level)
         from src.relational_state import check_mode
         requested = check_mode(getattr(self, "relation_mode", "original") if relation_mode is None else relation_mode)
         # Tool availability belongs to the chat template, not the decoder mode.
         # Keep isolated summaries on the original operator.
         effective_mode = "original" if compaction else requested
+        selective = effective_mode == "develop" and getattr(self, "_selective_transfer", False)
+        contact = None
+        review = None
+        if review_sections is not None and effective_mode == "develop":
+            from .provisional_read import validate
+            validate(review_sections)
         development = None
         # The client owns each summary. Never reuse or park its prompt, including on retry.
         if compaction:
@@ -6104,12 +6210,17 @@ class QuintessentiaUnifiedEngine:
                 raise ValueError("max_new_tokens must be >= 0 (0 = unlimited until EOS)")
             unlimited_tokens = (max_new_tokens is None) or (int(max_new_tokens) == 0)
             plan_reserve_tokens = 4096 if unlimited_tokens else int(max_new_tokens)
-            if effective_mode == "develop":
+            if effective_mode == "develop" and not selective:
                 from src.develop_state import DevelopState
                 development = DevelopState(self.engine.model)
             # Token text can be replayed. Recurrent state, MTP and KV are
             # valid only for the forward operator that produced them.
-            if use_session_cache and getattr(self.session, "relation_mode", "original") != effective_mode:
+            # Later K/V can contain a conditional read. An exact paused
+            # continuation owns those rows. A fresh question cannot use them.
+            previous_source = getattr(getattr(self.session, "develop_user_span", None), "source", None)
+            if use_session_cache and (
+                    getattr(self.session, "relation_mode", "original") != effective_mode
+                    or (previous_source is not None and previous_source.blocked and resume is None)):
                 self.session.reset()
                 self._session_router_evidence = None
                 self._session_thought_anchor = None
@@ -6155,12 +6266,121 @@ class QuintessentiaUnifiedEngine:
                                   self._develop_request_start(
                                       messages, resume.prompt if resume is not None else prompt_ids,
                                       cached_len, enable_thinking))
+                user_span = None
+                if self._rooted_develop_transfer:
+                    from .develop_root import locate_user
+                    user_span = locate_user(
+                        self.tokenizer, messages, resume.prompt if resume is not None else prompt_ids,
+                        thinking=enable_thinking, tools=tools, choice=tool_choice, cached=cached_len,
+                        previous=getattr(self.session, "develop_user_span", None),
+                        dialogue=self._develop_dialogue and not compaction,
+                        linked=getattr(self, "_linked_develop_transfer", False),
+                        scoped=getattr(self, "_scoped_develop_transfer", False))
+                    # On a cold pass the question must always start from the
+                    # same history boundary, regardless of *later* messages.
+                    # Otherwise a tool suffix can change how the same user
+                    # tokens are chunked and which system votes reach them.
+                    # Exact pauses preserve their own boundary and working votes.
+                    if not paused_kv and user_span is not None:
+                        strategy_start = max(cached_len, user_span.start)
                 development.enable_history(
                     max(int(self.prefill_chunk_tokens), int(getattr(self, "max_drafts", 0)) + 1, 64),
                     self.engine.device, prefix=prefix, park=use_session_cache,
+                    bounded_transfer=self._bounded_develop_transfer,
+                    rooted=self._rooted_develop_transfer, user_span=user_span,
+                    shared=self._shared_develop_transfer,
+                    coupled=self._coupled_develop_transfer,
+                    linked=getattr(self, "_linked_develop_transfer", False),
+                    scoped=getattr(self, "_scoped_develop_transfer", False),
                     strategy_start=strategy_start,
                     replay_from=self.session.develop_replay_from if paused_kv else None)
                 self._develop_history = development.history
+                if development.history.scoped:
+                    from .source_scope import make_scope
+                    development.bind_scope(self.engine, make_scope(
+                        self.tokenizer, messages, user_span, prompt_ids, cached_len))
+                    if (getattr(self, "_conditional_develop_transfer", False)
+                            and (development.history.scope is not None or
+                                 getattr(self, "_event_develop_transfer", False))
+                            and not (use_session_cache or compaction or tools or tool_choice or resume
+                                     or cached_len or enable_thinking or observer or self.fast_qwen
+                                     or self.speculator or self.prefill_wavefront
+                                     or self.thought_anchor_enabled or active_anchor_ref is not None
+                                     or getattr(self.model_source, "_expert_loader", None) is not None
+                                     or getattr(getattr(self.engine, "progressive", None), "gpu_enabled", False)
+                                     or getattr(self.engine, "_cache_kwarg", None) not in ("cache", "past_key_values"))):
+                        if (getattr(self, "_transition_develop_transfer", False)
+                                and user_span is not None and outcome is None):
+                            development.history.enable_transitions(
+                                successors=getattr(self, "_successor_develop_transfer", False),
+                                retain=getattr(self, "_retain_develop_transfer", False),
+                                reciprocal=getattr(self, "_reciprocal_develop_transfer", False))
+                        if development.history.scope is not None:
+                            from .conditional_read import ConditionalRead, requirement
+                            request = requirement(self.tokenizer, messages, development.history,
+                                                  review=getattr(self, "_review_develop_transfer", False))
+                            if request is not None:
+                                development.history.conditional = ConditionalRead(request, user_span.source.blocked)
+                        elif getattr(self, "_event_develop_transfer", False) and outcome is None:
+                            from .event_read import attach
+                            room = 0
+                            if getattr(self, "_path_develop_transfer", False) and not unlimited_tokens:
+                                limit = getattr(getattr(self, "plan", None), "max_context_tokens", 0)
+                                room = max(0, int(limit or 0) - len(prompt_ids) - plan_reserve_tokens)
+                            policy = getattr(self, "_develop_prefill", "natural")
+                            alignment = {}
+                            if getattr(self, "_grounded_develop_transfer", False) and policy != "natural":
+                                alignment["prefill_policy"] = policy
+                            attach(development.history, self.tokenizer, messages, prompt_ids, path_room=room,
+                                   witness=getattr(self, "_witness_develop_transfer", False),
+                                   endpoint=getattr(self, "_endpoint_develop_transfer", False),
+                                   adjacent=getattr(self, "_adjacent_develop_transfer", False),
+                                   contact_review=getattr(self, "_contact_develop_transfer", False),
+                                   common=getattr(self, "_common_develop_transfer", False),
+                                   directed=getattr(self, "_directed_develop_transfer", False),
+                                   grounded=getattr(self, "_grounded_develop_transfer", False),
+                                   roles=getattr(self, "_roles_develop_transfer", False), **alignment)
+                        # Reserve a second reading only within the window already
+                        # budgeted by plan_kv_cache. Never replace a source view.
+                        h = development.history
+                        if (review_sections is not None and h.reciprocal
+                                and getattr(h, "conditional", None) is None
+                                and h.scope is None and not paused_kv and not pause_id
+                                and not unlimited_tokens and 0 < max_new_tokens <= 2048
+                                and messages and messages[-1].get("role") == "user"):
+                            if getattr(self, "_evidence_develop_transfer", False):
+                                from .review_evidence import EvidenceRead, declared_task
+                                task = declared_task(messages, review_sections)
+                                if task is not None and getattr(self, "_revisit_develop_transfer", False):
+                                    from .revisit_read import RevisitRead, operands
+                                    limit = getattr(getattr(self, "plan", None), "max_context_tokens", 0)
+                                    spare = int(limit or 0) - len(prompt_ids) - plan_reserve_tokens
+                                    parts = operands(self.tokenizer, messages[-1]["content"], task, spare)
+                                    if parts is not None:
+                                        reader = RevisitRead
+                                        if (getattr(self, "_prefix_develop_transfer", False)
+                                                and sampling_cfg.is_greedy_plain):
+                                            from .prefix_read import PrefixRead
+                                            reader = PrefixRead
+                                            if getattr(self, "_probe_develop_transfer", False):
+                                                from .question_probe import ProbeRead
+                                                reader = ProbeRead
+                                                if getattr(self, "_meeting_develop_transfer", False):
+                                                    from .meeting_read import MeetingRead
+                                                    from functools import partial
+                                                    reader = partial(MeetingRead.build, spare=spare)
+                                        h.conditional = reader(self.tokenizer, review_sections,
+                                                               prompt_ids, task, parts)
+                                elif task is not None:
+                                    h.conditional = EvidenceRead(self.tokenizer, review_sections, len(prompt_ids), task)
+                            else:
+                                from .provisional_read import ProvisionalRead
+                                h.conditional = ProvisionalRead(self.tokenizer, review_sections, len(prompt_ids))
+                if observer is not None:
+                    if self._shared_develop_transfer and observer.level > development.history.shared.width:
+                        raise ValueError("analysis_level exceeds shared centre depth")
+                    observer.bind(development.history.layers, self.engine.device)
+                    development.history.observer = observer
                 development.install()
             gb = getattr(self, "generation_balance", None)
             if gb is not None:
@@ -6249,6 +6469,53 @@ class QuintessentiaUnifiedEngine:
             self._resumed_output_ids = tuple(restored)
             tracker = getattr(self, "survivor_tracker", None)
             feedback.network.begin_paths(tracker, active_anchor_ref)
+            if selective:
+                from .selective_contact import Contact
+                limit = int(getattr(self.plan, "max_context_tokens", 0) or 0)
+                contact = Contact(self.tokenizer, len(prompt_ids), limit)
+                self._selective_contact = contact
+                contact.observer = observer
+                if (not (tools or tool_choice or started_in_think or enable_thinking
+                         or restored or cached_len or pause_id or resume_id or unlimited_tokens
+                         or self.fast_qwen or (self.speculator is not None and review_sections)
+                         or self.prefill_wavefront
+                         or self.thought_anchor_enabled or active_anchor_ref is not None
+                         or self.enable_fds_monitor or os.environ.get("QUINTESSENTIA_FDS_MONITOR")=="1"
+                         or getattr(self.model_source, "_expert_loader", None) is not None
+                         or getattr(getattr(self.engine, "progressive", None), "gpu_enabled", False))
+                        and sampling_cfg.is_greedy_plain and stop_on_eos
+                        and self.plan.full_residency and not getattr(self.plan,"streamed_lm_head",False)
+                        and getattr(self.engine,"_cache_kwarg",None) in ("cache","past_key_values")):
+                    contact.plan(messages, review_sections)
+                policy = getattr(self, "open_review_policy", "off")
+                if (policy != "off" and contact.kind == "native" and not review_sections
+                        and (policy != "incremental" or (
+                            sampling_cfg.is_greedy_plain and not started_in_think
+                            and not enable_thinking and not unlimited_tokens and observer is None))
+                        and not (restored or resume_id or tools or tool_choice or proposal
+                                 or self.fast_qwen or self.prefill_wavefront
+                                 or self.thought_anchor_enabled or active_anchor_ref is not None
+                                 or self.enable_fds_monitor or os.environ.get("QUINTESSENTIA_FDS_MONITOR")=="1"
+                                 or getattr(self.model_source, "_expert_loader", None) is not None
+                                 or getattr(getattr(self.engine,"progressive",None),"gpu_enabled",False))
+                        and stop_on_eos and isinstance(splitter, _IncrementalThinkSplitter)
+                        and (self.plan.full_residency or self.engine.device.type == "cpu")
+                        and not getattr(self.plan, "streamed_lm_head", False)
+                        and getattr(self.engine, "_cache_kwarg", None) in ("cache","past_key_values")
+                        and messages and isinstance(messages[-1], dict)
+                        and messages[-1].get("role") == "user"
+                        and all(isinstance(m,dict) and set(m)=={"role","content"}
+                                and m["role"] in ("user","assistant","system")
+                                and isinstance(m["content"],str) for m in messages)):
+                    if policy == "incremental":
+                        from .incremental_review import IncrementalReview
+                        review = IncrementalReview(self, prompt_ids, limit, eff_max_new,
+                                                   started_in_think, policy, check)
+                    else:
+                        from .open_review import OpenReview
+                        review = OpenReview(self, len(prompt_ids), limit, eff_max_new,
+                                            started_in_think, policy, check)
+                    self._open_review = review
             allow_proposal = (
                 proposal is not None and not (use_session_cache or compaction or tools or tool_choice
                     or started_in_think or enable_thinking or restored or cached_len or pause_id or resume_id)
@@ -6274,6 +6541,8 @@ class QuintessentiaUnifiedEngine:
                 **({"outcome": proposal} if allow_proposal else {}),
             )
             del past_kv
+            if review is not None:
+                inner = review.stream(inner, use_session_cache)
             events = feedback.decode.measure(inner)
             if restored:
                 # Replace the partial assistant message, including a possibly
@@ -6286,6 +6555,8 @@ class QuintessentiaUnifiedEngine:
                     if new_ids and not ev.get("replayed"):
                         feedback.network.committed_paths(tracker, active_anchor_ref)
                     raw_gen_ids.extend(new_ids)
+                    if observer is not None:
+                        observer.emitted(len(new_ids), ev.get("replayed", False), len(raw_gen_ids))
                     emitted_delta = False
                     for tid in new_ids:
                         if tid not in eos_ids:
@@ -6375,6 +6646,7 @@ class QuintessentiaUnifiedEngine:
                     if extra > 0:
                         history.commit(extra)
                     self.session.develop_prefix = history.snapshot(len(self.session.fed))
+                    self.session.develop_user_span = history.user_span
                     self.session.develop_start = history.strategy_start
                     self.session.develop_replay_from = history.replay_from
                 from .tool_calling import normalize_messages, parse_tool_calls, tools_signature
@@ -6458,6 +6730,8 @@ class QuintessentiaUnifiedEngine:
                 "kv_offloaded_layers": int(final_info.get("kv_offloaded_layers", 0)),
                 "kv_promoted_layers": int(final_info.get("kv_promoted_layers", 0)),
             }
+            if "decode_kv_reads" in final_info:
+                metrics["decode_kv_reads"] = final_info["decode_kv_reads"]
             if proposal is not None:
                 metrics["early_outcome"] = proposal.report()
                 if proposal.accepted:
@@ -6581,8 +6855,32 @@ class QuintessentiaUnifiedEngine:
                 metrics["compaction"] = True
                 metrics["compaction_kv"] = {"disk_layers_at_finish": spill_layers, "disk_bytes_at_finish": spill_bytes}
             metrics["execution_feedback"] = feedback.stats()
+            if observer is not None:
+                metrics["analysis"] = observer.report(len(raw_gen_ids), len(restored))
             metrics["relations"] = (development.stats(len(raw_gen_ids)) if development is not None
                                     else {"mode": "original"})
+            if contact is not None:
+                metrics["relations"] = contact.report()
+                if review is not None:
+                    metrics["relations"]["open_review"] = dict(review.metrics)
+                    if policy == "incremental":
+                        metrics["relations"]["sampler_override"] = review.metrics["used"]
+                    else:
+                        metrics["relations"]["sampler_override"] = review.metrics["changed"]
+                    if review.metrics["buffered_tokens"]:
+                        # Releasing a held reply in small chunks does not
+                        # measure individual model decoding intervals.
+                        clock = metrics["execution_feedback"]["decode"]
+                        clock.update(buffered_output=True, per_token_intervals_observable=False,
+                                     wall_decode_tok_s=None)
+                    self._open_review = None
+                elif policy != "off":
+                    metrics["relations"]["open_review"] = {
+                        "policy": policy, "status": "formal" if contact.kind != "native" else "ineligible",
+                        "changed": False,
+                    }
+                contact.close()
+                self._selective_contact = None
             if effective_mode != requested:
                 metrics["relations"].update(requested=requested, reason="compaction")
             if development is not None:
@@ -6624,6 +6922,10 @@ class QuintessentiaUnifiedEngine:
         finally:
             history = getattr(self, "_develop_history", None)
             self._develop_history = None
+            if contact is not None:
+                contact.close()
+                self._selective_contact = None
+            self._open_review = None
             if development is not None:
                 development.close()
             self._turn_relations = None
@@ -6656,6 +6958,7 @@ class QuintessentiaUnifiedEngine:
                                 if history.cursor == len(paused_cache.fed):
                                     paused_cache.relation_mode = effective_mode
                                     paused_cache.develop_prefix = history.snapshot(history.cursor)
+                                    paused_cache.develop_user_span = history.user_span
                                     paused_cache.develop_start = history.strategy_start
                                     paused_cache.develop_replay_from = history.replay_from
                                 else:

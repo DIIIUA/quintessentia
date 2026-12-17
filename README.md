@@ -46,16 +46,18 @@ The native desktop includes scoped tool approvals and a request journal. Externa
 
 ### Two ways to generate
 
-**Original** is the default. **Develop** lets previous decoder movements influence the next block while keeping trained weights fixed. It can change answers. Try `--relation-mode develop` with `chat` or `serve`. [How it works and how to compare results](guides/ENGINE_REFERENCE.md#original-and-develop). This experiment has no established quality or speed advantage.
+**Original** is the default. Experimental **Develop** checks a limited set of explicit constraints before accepting a greedy prediction. It can ask the same frozen model to reconsider a conflict using a private continuation. Unsupported requests keep normal generation. Use `--relation-mode develop` in `chat` or `serve`. [Scope, costs and controls](guides/ENGINE_REFERENCE.md#original-and-develop).
+
+For an experimental second check of short, free-form replies in Develop, set `QUINTESSENTIA_OPEN_REVIEW=selective` before startup. It delays visible answers and can make mistakes. [How a revision is accepted](guides/ENGINE_REFERENCE.md#free-form-review).
 
 ## Download Desktop
 
-| Platform | Installers for v2.6.1 |
+| Platform | Installers for v2.7.0 |
 |:--|:--|
-| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_x64_en-US.msi) |
-| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia_2.6.1_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.6.1/Quintessentia-2.6.1-1.x86_64.rpm) |
+| **Windows x64** | [Setup .exe](https://github.com/DIIIUA/quintessentia/releases/download/v2.7.0/Quintessentia_2.7.0_x64-setup.exe) · [MSI](https://github.com/DIIIUA/quintessentia/releases/download/v2.7.0/Quintessentia_2.7.0_x64_en-US.msi) |
+| **Linux x86_64** | [AppImage](https://github.com/DIIIUA/quintessentia/releases/download/v2.7.0/Quintessentia_2.7.0_amd64.AppImage) · [Debian / Ubuntu](https://github.com/DIIIUA/quintessentia/releases/download/v2.7.0/Quintessentia_2.7.0_amd64.deb) · [RPM](https://github.com/DIIIUA/quintessentia/releases/download/v2.7.0/Quintessentia-2.7.0-1.x86_64.rpm) |
 
-**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.6.1)
+**First launch installs the engine for you.** Choose native Windows, WSL or Linux, select CPU/CUDA and a model folder. Desktop obtains an isolated Python, installs this release’s engine, checks the backend and offers an optional 135M test model. Internet is required for dependencies; no system Python setup is needed. Existing local and remote engines remain selectable. [First-launch guide →](guides/INSTALLATION.md) [Release notes, checksums and scope →](https://github.com/DIIIUA/quintessentia/releases/tag/v2.7.0)
 
 **Python API** · [Verified single-value inference](guides/VERIFIED_OUTCOME.md) lets a local application check a proposed value before further decoding. Chat defaults are unchanged.
 

@@ -264,7 +264,7 @@ def test_new_request_resets_both_warm_and_replayed_history(engine, monkeypatch):
         assert h["cached_positions"] == end["cached_prefix_tokens"]
         assert h["restored_positions"] == 0
         assert 0 < h["strategy_start"] < end["prompt_tokens"] - 1
-        assert observed == [(h["strategy_start"], [False]*4)]
+        assert observed == [(h["strategy_start"], [False]*6)]
         observed.clear()
         engine.reset_session()
 
@@ -291,18 +291,21 @@ def test_second_question_pause_keeps_its_votes_only(engine):
 
 def test_pause_restores_only_verified_history_and_mode(engine):
     options = dict(OPTIONS, relation_mode="develop")
+    def after_user_chunk():
+        h = getattr(engine, "_develop_history", None)
+        return h is not None and h.cursor >= h.strategy_start + 32
     with pytest.raises(GenerationCancelled):
         list(engine.stream_chat(MESSAGES, pause_id="step",
-             cancel_check=lambda: getattr(getattr(engine, "_pause_point", None), "cursor", 0) >= 32, **options))
+             cancel_check=after_user_chunk, **options))
     cache = engine._paused_turn.cache
     prefix = cache.develop_prefix.clone()
-    assert len(prefix) == len(cache.fed) == 32
+    assert len(prefix) == len(cache.fed) == cache.develop_start + 32
     assert engine._develop_history is None
     end = list(engine.stream_chat(MESSAGES,resume_id="step",**options))[-1]
     stats = end["metrics"]["relations"]["history"]
     assert stats["restored_positions"] == 32
-    assert stats["committed_positions"] + 32 == len(engine.session.fed)
-    assert torch.equal(prefix,engine.session.develop_prefix[:32])
+    assert stats["committed_positions"] + len(prefix) == len(engine.session.fed)
+    assert torch.equal(prefix,engine.session.develop_prefix[:len(prefix)])
     assert engine._develop_history is None
     if engine.session.can_truncate_parked_prefix():
         assert engine.session.truncate_parked_prefix(17)
@@ -361,10 +364,12 @@ def test_fused_bf16_matches_reference_and_graph_replay(n, width):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_graph_and_tensor_agree_on_verified_history_after_partial_acceptance():
+@pytest.mark.parametrize("bounded,rooted,n", [(False,False,4), (True,False,4),
+                                              (False,True,4), (False,True,128)])
+def test_graph_and_tensor_agree_on_verified_history_after_partial_acceptance(bounded,rooted,n):
     # Deterministic BF16 movements with near-ties. Vary the kept prefix of
     # every four-row draft, then restore the snapshot into a fresh reader.
-    layers, n, width = 8, 4, 4096
+    layers, width = 8, 4096
     gen = torch.Generator(device="cuda").manual_seed(821)
     values = torch.empty((layers+1, 1, n, width), device="cuda", dtype=torch.bfloat16)
 
@@ -383,8 +388,8 @@ def test_graph_and_tensor_agree_on_verified_history_after_partial_acceptance():
         return torch.cat(outputs)
 
     fill()
-    fused = DevelopHistory(layers, n, "cuda", park=True)
-    tensor = DevelopHistory(layers, n, "cuda", park=True)
+    fused = DevelopHistory(layers, n, "cuda", park=True, bounded_transfer=bounded, rooted=rooted)
+    tensor = DevelopHistory(layers, n, "cuda", park=True, bounded_transfer=bounded, rooted=rooted)
     assert fused.kernel is not None, fused.kernel_error
     tensor.kernel = None
     stream = torch.cuda.Stream()
@@ -397,18 +402,29 @@ def test_graph_and_tensor_agree_on_verified_history_after_partial_acceptance():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         actual = execute(fused)
-    for tick in range(104):
+    for tick in range(104 if n == 4 else 5):
         fill()
+        if rooted:
+            # The replay must read the current root, not a captured host value.
+            roots = torch.randint(-3,4,(layers,layers),device="cuda",generator=gen).double()/3
+            for h in (tensor, fused):
+                h.root.copy_(roots)
         expected = execute(tensor)
         graph.replay()
         assert torch.equal(actual, expected), tick
+        if rooted:
+            assert torch.equal(fused.trace, tensor.trace), tick
         assert torch.equal(fused.stage, tensor.stage), tick
-        keep = tick % n + 1
+        assert torch.equal(fused.transfer, tensor.transfer), tick
+        keep = tick % n + 1 if n == 4 else (1, 128, 17, 113, 1)[tick]
         fused.commit(keep)
         tensor.commit(keep)
     prefix = fused.snapshot(260)
+    if rooted:
+        assert torch.equal(fused.contacts,tensor.contacts)
+        assert fused.contacts[1].sum() > 0
     assert torch.equal(prefix, tensor.snapshot(260))
-    restored = DevelopHistory(layers, n, "cuda", prefix=prefix)
+    restored = DevelopHistory(layers, n, "cuda", prefix=prefix, bounded_transfer=bounded)
     assert torch.equal(restored.state, tensor.state)
     for restart, fast, reference in zip(restored.order.tensors(), fused.order.tensors(),
                                         tensor.order.tensors()):

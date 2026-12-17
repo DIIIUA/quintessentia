@@ -270,6 +270,51 @@ _DIFF_Q1_GEMV_FN: Optional[Callable[..., Any]] = None
 _Q1_PREFILL_SCRATCH: Dict[int, torch.Tensor] = {}
 _Q1_PREFILL_SCRATCH_ELEMS = 16 * 1024 * 1024  # 32 MiB reusable BF16 tile buffer across all Q1 layers
 _PREFILL_SCOPE = ContextVar("q1_prefill_scope", default=(0, None))
+_PRECISE_HEAD = ContextVar("q1_precise_head", default=None)
+_PREFIX_MATRIX = ContextVar("q1_prefix_matrix", default=None)
+
+
+@dataclass
+class PrefixMatrix:
+    rows: int
+    capacity: int
+    calls: int = 0
+    active: bool = True
+
+
+@contextmanager
+def prefix_matrix_scope(rows: int, capacity: int):
+    """Stabilize GEMM dimensions for one auxiliary chunk, never token positions."""
+    if not 0 < rows <= capacity:
+        raise ValueError("Invalid auxiliary projection width")
+    plan = PrefixMatrix(rows, capacity)
+    token = _PREFIX_MATRIX.set(plan)
+    try:
+        yield plan
+    finally:
+        plan.active = False  # a copied context cannot outlive the forward
+        _PREFIX_MATRIX.reset(token)
+
+
+def precise_head_forward(forward, head, history):
+    """Keep the packet accumulator for this head only, inside a synchronous step."""
+    if not (isinstance(head, BinaryHalvingQ1Linear) and head.layer_idx == -1
+            and head.proj_name == "lm_head" and head.mirror_diff_tol is None
+            and head.micro_agent_tol is None and head.packed_pkt is not None):
+        return forward
+
+    def step(*args, **kwargs):
+        scope = [head, 0]
+        token = _PRECISE_HEAD.set(scope)
+        try:
+            result = forward(*args, **kwargs)
+            history.precise_outputs += scope[1]
+            return result
+        finally:
+            scope[0] = None  # invalidate any copied context as well
+            _PRECISE_HEAD.reset(token)
+
+    return step
 
 
 @contextmanager
@@ -729,6 +774,20 @@ class BinaryHalvingQ1Linear(nn.Module):
                 base_tol=self.micro_agent_tol, bias=self.bias)
             self.micro_agent_calls += 1
             return y_out
+        plan = _PREFIX_MATRIX.get()
+        if (plan is not None and plan.active and flat.shape[0] == plan.rows
+                and plan.rows < plan.capacity and plan.capacity >= 8
+                and self.layer_idx >= 0 and self.proj_name != "lm_head"
+                and self.mirror_diff_tol is None and self.micro_agent_tol is None
+                and self.group_size in (16, 32, 64)
+                and self.in_features <= _Q1_PREFILL_SCRATCH_ELEMS
+                and _PREFILL_SCOPE.get()[1] is None):
+            # The operator is row-local. Neither additional rows nor the
+            # storage of their outputs may propagate into higher levels.
+            aligned = F.pad(flat, (0, 0, 0, plan.capacity - plan.rows))
+            result = self._forward_cuda_prefill_gemm(aligned, p_use)
+            plan.calls += 1
+            return result[:plan.rows].clone()
         if (0 < flat.shape[0] < 8 and flat.shape[0] == _PREFILL_SCOPE.get()[0]
                 and self.layer_idx >= 0 and self.proj_name != "lm_head"
                 and self.mirror_diff_tol is None and self.micro_agent_tol is None
@@ -759,7 +818,10 @@ class BinaryHalvingQ1Linear(nn.Module):
             )
             return y_out
         if self.packed_pkt is not None and p_use <= 7 and self.in_features <= 32768:
-            y_out = torch.empty((flat.shape[0], self.out_features), dtype=torch.bfloat16, device=flat.device)
+            scope = _PRECISE_HEAD.get() if self.layer_idx == -1 and flat.shape[0] == 1 else None
+            precise = scope is not None and scope[0] is self
+            y_out = torch.empty((flat.shape[0], self.out_features),
+                                dtype=torch.float32 if precise else torch.bfloat16, device=flat.device)
             launch_ideal_q1_pkt_gemv(
                 flat if flat.is_contiguous() else flat.contiguous(),
                 self.packed_pkt,
@@ -770,6 +832,8 @@ class BinaryHalvingQ1Linear(nn.Module):
                 plane_count=p_use,
                 bias=self.bias,
             )
+            if precise:
+                scope[1] += 1
             return y_out
         y_out = torch.empty((flat.shape[0], self.out_features), dtype=torch.bfloat16, device=flat.device)
         launch_ideal_q1_fwht_gemv(

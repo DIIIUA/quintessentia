@@ -718,6 +718,9 @@ class GeneralSpeculation:
                     offload_layer_count=n_offload,
                     disk_l3_store=compaction_store,
                 )
+        contact = getattr(u, "_selective_contact", None)
+        if contact is not None:
+            contact.prepare(u, past, cached_prefix_len)
         native_ready = self.native is not None and self.native.resume(cached_prefix_len, prompt_ids[cached_prefix_len])
         cursor = cached_prefix_len
         native_rows = 0
@@ -752,6 +755,13 @@ class GeneralSpeculation:
                         if anchor is not None:
                             logits = anchor.on_prefill_end(u, past, logits)
                         picked = u._sample_next_token(logits[0], gen_history)
+                        # Only the verified first prediction participates.
+                        # No draft gets a vote and no hidden draft is replayed.
+                        if contact is not None and contact.reason == "armed" and contact.prop is not None:
+                            picked = contact.begin(u, past, picked)
+                        review = getattr(u, "_open_review", None)
+                        if review is not None:
+                            review.capture(past)
                     del logits
                     if native_ready:
                         next_tokens = prompt_ids[a+1:b+1] if b < n_prompt else prompt_ids[a+1:b]+[picked]
@@ -775,7 +785,7 @@ class GeneralSpeculation:
                     pause.writing()
                 generated, passes = 1, 0
                 phase[0] = "decode"
-                from quintessentia_cli.kv_offload import transition_kv_cache_to_decode
+                from quintessentia_cli.kv_offload import DecodeKVReads, transition_kv_cache_to_decode
                 transition_kv_cache_to_decode(
                     past,
                     u,
@@ -791,6 +801,7 @@ class GeneralSpeculation:
                     self.capturing = False
                     mtp_graph,plain_graph = graph_session.ensure(past,cursor,picked,max_new_tokens,native_ready)
                 u._sync_compute()
+                kv_reads = DecodeKVReads(past)
                 started = time.perf_counter()
                 try:
                  while generated < max_new_tokens and not (stop_on_eos and picked in eos):
@@ -1160,6 +1171,7 @@ class GeneralSpeculation:
                         pause.commit(past, cursor)
                     yield {"kind": "tokens", "new_ids": emitted}
                 finally:
+                    decode_kv_reads = kv_reads.finish()
                     graph_session.close()
                 u._sync_compute()
                 decode_s = time.perf_counter()-started
@@ -1175,6 +1187,7 @@ class GeneralSpeculation:
                 yield {"kind": "final_state", "all_ids": all_ids, "past": past, "last_fed_h": None,
                        "consumed_tokens": cursor, "prefill_ms": prefill_ms, "decode_s": decode_s,
                        "decode_tokens": generated-1, "backbone_passes": passes, "spec_gate": metrics,
+                       "decode_kv_reads": decode_kv_reads,
                        "kv_offloaded": bool(getattr(past, "is_quintessentia_offloaded", False)),
                        "kv_gpu_layers": int(getattr(past, "gpu_kv_layer_count", 0)),
                        "kv_offloaded_layers": int(getattr(past, "offloaded_kv_layer_count", 0)),
